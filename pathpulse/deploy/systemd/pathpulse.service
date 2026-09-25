@@ -1,0 +1,35 @@
+[Unit]
+Description=PathPulse TCP flight recorder
+After=network.target
+Documentation=https://github.com/henhen0505/pathpulse
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/pathpulse run
+Restart=on-failure
+RestartSec=5
+
+User=pathpulse
+Group=pathpulse
+
+AmbientCapabilities=CAP_BPF CAP_PERFMON
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON
+NoNewPrivileges=yes
+
+ProtectSystem=strict
+ReadWritePaths=/run/pathpulse
+RuntimeDirectory=pathpulse
+RuntimeDirectoryMode=0755
+
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+[Install]
+WantedBy=multi-user.target

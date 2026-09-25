@@ -1,0 +1,43 @@
+[Unit]
+Description=PathPulse collector (HTTPS ingest + dashboard)
+After=network.target postgresql.service
+Documentation=https://github.com/henhen0505/pathpulse
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/pathpulse-collector serve \
+    --tls-cert /etc/pathpulse-collector/tls/cert.pem \
+    --tls-key  /etc/pathpulse-collector/tls/key.pem
+Restart=on-failure
+RestartSec=5
+
+User=pathpulse-collector
+Group=pathpulse-collector
+
+# DSN lives in an EnvironmentFile (root:pathpulse-collector 0640, never committed).
+EnvironmentFile=/etc/pathpulse-collector/env
+
+# No special capabilities needed -- this is a plain network service.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+
+ProtectSystem=strict
+ReadWritePaths=/run/pathpulse-collector
+RuntimeDirectory=pathpulse-collector
+RuntimeDirectoryMode=0755
+
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+# main.go shutdownTimeout = 15s; give it a few seconds of margin.
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
