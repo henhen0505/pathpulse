@@ -1,0 +1,227 @@
+package main
+
+import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"pathpulse/internal/aggregate"
+)
+
+const testWindowNS = uint64(5 * time.Second)
+
+// topBody builds a /api/v1/top response. startNS == 0 mimics a daemon whose
+// aggregator has not opened a window yet (Aggregator.Current() returns a
+// zero Window until the first event).
+func topBody(startNS uint64, edges ...aggregate.RankedEdge) topResponse {
+	var r topResponse
+	if startNS != 0 {
+		r.Window.StartNS = startNS
+		r.Window.EndNS = startNS + testWindowNS
+	}
+	r.Ranked = edges
+	return r
+}
+
+// topBounds builds an edge-less /api/v1/top response with explicit bounds.
+func topBounds(startNS, endNS uint64) topResponse {
+	var r topResponse
+	r.Window.StartNS, r.Window.EndNS = startNS, endNS
+	return r
+}
+
+func rankedEdge(addr string, port uint16, tgid uint32, attempts uint64) aggregate.RankedEdge {
+	return aggregate.RankedEdge{
+		Key: aggregate.EdgeKey{
+			TGID:            tgid,
+			Command:         "pathpulse-bench",
+			DestinationAddr: addr,
+			DestinationPort: port,
+		},
+		Stats: aggregate.EdgeStats{Attempts: attempts},
+	}
+}
+
+func splitTarget(t *testing.T, target string) (string, uint16) {
+	t.Helper()
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		t.Fatalf("split %q: %v", target, err)
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		t.Fatalf("parse port %q: %v", portStr, err)
+	}
+	return host, uint16(port)
+}
+
+// fakeReply is one scripted HTTP response. status 0 means 200 with body
+// JSON-encoded; any other status is sent as a plain-text error.
+type fakeReply struct {
+	status int
+	body   any
+}
+
+func okReply(body any) fakeReply { return fakeReply{body: body} }
+
+func errReply(status int) fakeReply { return fakeReply{status: status} }
+
+// script returns a reply function that serves replies in order and fails
+// the test if called more times than scripted.
+func script(t *testing.T, name string, replies ...fakeReply) func(int) fakeReply {
+	return func(call int) fakeReply {
+		if call >= len(replies) {
+			t.Errorf("%s: unexpected call #%d (script has %d)", name, call+1, len(replies))
+			return errReply(http.StatusInternalServerError)
+		}
+		return replies[call]
+	}
+}
+
+// fakeDaemon stands in for `pathpulse run`'s loopback HTTP API. Each
+// endpoint's reply function receives the 0-based call index for that
+// endpoint; a nil function makes the endpoint 404.
+type fakeDaemon struct {
+	t       *testing.T
+	srv     *httptest.Server
+	metrics func(call int) fakeReply
+	top     func(call int) fakeReply
+
+	mu           sync.Mutex
+	metricsCalls int
+	topCalls     int
+}
+
+func newFakeDaemon(t *testing.T, metrics, top func(call int) fakeReply) *fakeDaemon {
+	t.Helper()
+	d := &fakeDaemon{t: t, metrics: metrics, top: top}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/metrics", d.serveMetrics)
+	mux.HandleFunc("/api/v1/top", d.serveTop)
+	d.srv = httptest.NewServer(mux)
+	t.Cleanup(d.srv.Close)
+	return d
+}
+
+func (d *fakeDaemon) URL() string { return d.srv.URL }
+
+func (d *fakeDaemon) calls() (metrics, top int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.metricsCalls, d.topCalls
+}
+
+func (d *fakeDaemon) serveMetrics(w http.ResponseWriter, r *http.Request) {
+	if d.metrics == nil {
+		http.NotFound(w, r)
+		return
+	}
+	d.mu.Lock()
+	call := d.metricsCalls
+	d.metricsCalls++
+	d.mu.Unlock()
+	writeReply(d.t, w, d.metrics(call))
+}
+
+func (d *fakeDaemon) serveTop(w http.ResponseWriter, r *http.Request) {
+	if d.top == nil {
+		http.NotFound(w, r)
+		return
+	}
+	// The daemon treats limit<=0 as "no limit" (aggregate.Rank); anything
+	// else would truncate the ranked list the sampler sums over.
+	if got := r.URL.Query().Get("limit"); got != "0" {
+		d.t.Errorf("/api/v1/top limit = %q, want \"0\"", got)
+	}
+	if _, err := time.ParseDuration(r.URL.Query().Get("window")); err != nil {
+		d.t.Errorf("/api/v1/top window %q does not parse: %v", r.URL.Query().Get("window"), err)
+	}
+	d.mu.Lock()
+	call := d.topCalls
+	d.topCalls++
+	d.mu.Unlock()
+	writeReply(d.t, w, d.top(call))
+}
+
+func writeReply(t *testing.T, w http.ResponseWriter, reply fakeReply) {
+	if reply.status != 0 && reply.status != http.StatusOK {
+		http.Error(w, "scripted failure", reply.status)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(reply.body); err != nil {
+		t.Errorf("encode scripted reply: %v", err)
+	}
+}
+
+// rawServer serves one fixed status/body at path, for decode-error cases
+// the typed fakeDaemon can't produce.
+func rawServer(t *testing.T, path string, status int, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			t.Errorf("request path = %q, want %q", r.URL.Path, path)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// closedAddr returns a loopback address with no listener behind it, so a
+// dial gets an immediate connection refused.
+func closedAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	return addr
+}
+
+// countingListener accepts and closes connections, signalling one value on
+// the returned channel per accepted connection.
+func countingListener(t *testing.T) (string, <-chan struct{}) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	accepted := make(chan struct{}, 4096)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+			accepted <- struct{}{}
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln.Addr().String(), accepted
+}
+
+// waitAccepts blocks until n accepts arrive on ch, failing after a generous
+// safety timeout so a broken dialer fails the test instead of hanging it.
+func waitAccepts(t *testing.T, ch <-chan struct{}, n int, what string) {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for i := 0; i < n; i++ {
+		select {
+		case <-ch:
+		case <-deadline:
+			t.Fatalf("%s: got %d accepted connections, want %d", what, i, n)
+		}
+	}
+}

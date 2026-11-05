@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"regexp"
 	"time"
@@ -88,15 +89,25 @@ func run(ctx context.Context, args []string, stdout io.Writer) (returnErr error)
 		}
 	}
 
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+
 	source, err := pathbpf.Open()
 	if err != nil {
+		log.Error("startup: bpf source open failed", "err", err)
 		return err
 	}
+	log.Info("startup: bpf source opened")
 	defer func() {
 		// Safe only once engine.Run has returned (see below): its
 		// shutdown-boundary doc guarantees pipelineG has fully drained by
 		// then, matching step 10 of ADR 0005's shutdown sequence.
-		returnErr = errors.Join(returnErr, source.Close())
+		closeErr := source.Close()
+		if closeErr != nil {
+			log.Error("shutdown: source.Close failed", "step", 10, "err", closeErr)
+		} else {
+			log.Info("shutdown: source.Close called", "step", 10)
+		}
+		returnErr = errors.Join(returnErr, closeErr)
 	}()
 
 	// A locally derived, cancelable context -- rather than using ctx
@@ -111,7 +122,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) (returnErr error)
 	enricher := enrich.NewCachingEnricher(resolver, enrichmentCacheTTL, enrichmentCacheMax)
 	go resolver.StartScanning(runCtx, cgroupScanInterval)
 
-	var opts []agent.Option
+	opts := []agent.Option{agent.WithLogger(log)}
 	var sdr *sender.Sender
 	if *collectorURL != "" {
 		runID, err := batch.NewRunID()
@@ -119,6 +130,9 @@ func run(ctx context.Context, args []string, stdout io.Writer) (returnErr error)
 			return fmt.Errorf("generating run_id: %w", err)
 		}
 		fmt.Fprintf(stdout, "pathpulse run: collector output enabled, run_id=%s\n", runID)
+		// agent_id and run_id are identifiers, not secrets; the bearer token
+		// (collectorTokenValue) is never logged here or anywhere else.
+		log.Info("startup: collector output enabled", "collector_url", *collectorURL, "agent_id", *agentID, "run_id", runID)
 
 		sdr, err = sender.New(sender.Config{
 			URL:     *collectorURL,
@@ -129,6 +143,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) (returnErr error)
 			return fmt.Errorf("configuring collector sender: %w", err)
 		}
 		opts = append(opts, agent.WithBatchOutput(*agentID, runID, sdr))
+	} else {
+		log.Info("startup: collector output disabled")
 	}
 
 	engine := agent.NewEngine(source, enricher, *window, aggregate.DefaultMaxEdges, opts...)
@@ -148,8 +164,15 @@ func run(ctx context.Context, args []string, stdout io.Writer) (returnErr error)
 		if senderDone == nil {
 			return nil
 		}
+		log.Info("shutdown: sender BeginDrain called", "step", 9)
 		sdr.BeginDrain()
-		return <-senderDone
+		err := <-senderDone
+		if err != nil {
+			log.Error("shutdown: sender.Run returned", "err", err)
+		} else {
+			log.Info("shutdown: sender.Run returned")
+		}
+		return err
 	}
 
 	engineDone := make(chan error, 1)

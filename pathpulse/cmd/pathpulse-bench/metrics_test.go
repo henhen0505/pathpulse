@@ -1,0 +1,419 @@
+package main
+
+import (
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"pathpulse/internal/aggregate"
+)
+
+func TestMetricsDelta(t *testing.T) {
+	tests := []struct {
+		name      string
+		pre, post map[string]uint64
+		key       string
+		want      int64
+	}{
+		{"increase", map[string]uint64{"k": 10}, map[string]uint64{"k": 25}, "k", 15},
+		{"unchanged", map[string]uint64{"k": 7}, map[string]uint64{"k": 7}, "k", 0},
+		{"missing from both", map[string]uint64{"other": 1}, map[string]uint64{"other": 9}, "k", 0},
+		{"nil maps", nil, nil, "k", 0},
+		{"missing from pre counts from zero", map[string]uint64{}, map[string]uint64{"k": 4}, "k", 4},
+		// metricsDelta does not clamp: a counter that disappears or resets
+		// (daemon restart) comes back as a negative delta, and the caller
+		// sees it as-is.
+		{"missing from post", map[string]uint64{"k": 4}, map[string]uint64{}, "k", -4},
+		{"counter reset", map[string]uint64{"k": 1000}, map[string]uint64{"k": 3}, "k", -997},
+		{"large counters", map[string]uint64{"k": 1 << 40}, map[string]uint64{"k": 1<<40 + 7}, "k", 7},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := metricsDelta(tt.pre, tt.post, tt.key); got != tt.want {
+				t.Errorf("metricsDelta(%v, %v, %q) = %d, want %d", tt.pre, tt.post, tt.key, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSubtractFloor(t *testing.T) {
+	tests := []struct {
+		a, b, want uint64
+	}{
+		{5, 3, 2},
+		{3, 3, 0},
+		{3, 5, 0},
+		{0, 0, 0},
+		{0, 1, 0},
+		{math.MaxUint64, 0, math.MaxUint64},
+		{0, math.MaxUint64, 0},
+		{math.MaxUint64, math.MaxUint64 - 1, 1},
+	}
+	for _, tt := range tests {
+		if got := subtractFloor(tt.a, tt.b); got != tt.want {
+			t.Errorf("subtractFloor(%d, %d) = %d, want %d", tt.a, tt.b, got, tt.want)
+		}
+	}
+}
+
+func TestFetchMetrics(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		want    map[string]uint64
+		wantErr string
+	}{
+		{
+			name:   "ok",
+			status: http.StatusOK,
+			body:   `{"bpf_ring_reserve_failed": 3, "go_queue_overflow": 0, "uptime_seconds": 12}`,
+			want:   map[string]uint64{"bpf_ring_reserve_failed": 3, "go_queue_overflow": 0, "uptime_seconds": 12},
+		},
+		{
+			name:   "max uint64 survives",
+			status: http.StatusOK,
+			body:   `{"k": 18446744073709551615}`,
+			want:   map[string]uint64{"k": math.MaxUint64},
+		},
+		{name: "empty object", status: http.StatusOK, body: `{}`, want: map[string]uint64{}},
+		{name: "non-200", status: http.StatusServiceUnavailable, body: "engine stopped", wantErr: "status 503"},
+		{name: "truncated json", status: http.StatusOK, body: `{"k": `, wantErr: "decode /metrics"},
+		{name: "not an object", status: http.StatusOK, body: `[1, 2]`, wantErr: "decode /metrics"},
+		{name: "negative value", status: http.StatusOK, body: `{"k": -1}`, wantErr: "decode /metrics"},
+		{name: "fractional value", status: http.StatusOK, body: `{"k": 1.5}`, wantErr: "decode /metrics"},
+		{name: "string value", status: http.StatusOK, body: `{"k": "1"}`, wantErr: "decode /metrics"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := rawServer(t, "/metrics", tt.status, tt.body)
+			got, err := fetchMetrics(srv.Client(), srv.URL)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("fetchMetrics error = %v, want containing %q", err, tt.wantErr)
+				}
+				if got != nil {
+					t.Errorf("fetchMetrics returned %v alongside an error, want nil", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("fetchMetrics: %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("fetchMetrics = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFetchDaemonDown(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	url := srv.URL
+	srv.Close()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	if _, err := fetchMetrics(client, url); err == nil || !strings.Contains(err.Error(), "GET /metrics") {
+		t.Errorf("fetchMetrics against a closed server: err = %v, want a GET /metrics error", err)
+	}
+	if _, err := fetchTop(client, url, 5*time.Second); err == nil || !strings.Contains(err.Error(), "GET /api/v1/top") {
+		t.Errorf("fetchTop against a closed server: err = %v, want a GET /api/v1/top error", err)
+	}
+}
+
+func TestFetchMetricsTimeout(t *testing.T) {
+	// The handler blocks until the client gives up and the server cancels
+	// the request context, so srv.Close in cleanup does not hang.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := fetchMetrics(&http.Client{Timeout: 50 * time.Millisecond}, srv.URL)
+	if err == nil || !strings.Contains(err.Error(), "GET /metrics") {
+		t.Fatalf("fetchMetrics against a hung server: err = %v, want a GET /metrics timeout error", err)
+	}
+}
+
+func TestFetchTop(t *testing.T) {
+	want := topBody(1_000,
+		rankedEdge("127.0.0.1", 9000, 42, 12),
+		rankedEdge("10.0.0.7", 443, 43, 3),
+	)
+	want.Ranked[0].Stats.Failed = 2
+	want.Ranked[0].Score = 2
+	d := newFakeDaemon(t, nil, script(t, "top", okReply(want)))
+
+	got, err := fetchTop(d.srv.Client(), d.URL(), 30*time.Second)
+	if err != nil {
+		t.Fatalf("fetchTop: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("fetchTop = %+v, want %+v", got, want)
+	}
+}
+
+func TestFetchTopWindowParam(t *testing.T) {
+	windows := []time.Duration{
+		5 * time.Second,
+		30 * time.Second,
+		1500 * time.Millisecond,
+		90 * time.Second,
+		2 * time.Hour,
+	}
+	for _, window := range windows {
+		t.Run(window.String(), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/v1/top" {
+					t.Errorf("path = %q, want /api/v1/top", r.URL.Path)
+				}
+				got, err := time.ParseDuration(r.URL.Query().Get("window"))
+				if err != nil {
+					t.Errorf("window param %q does not parse: %v", r.URL.Query().Get("window"), err)
+				} else if got != window {
+					t.Errorf("window param = %v, want %v", got, window)
+				}
+				if l := r.URL.Query().Get("limit"); l != "0" {
+					t.Errorf("limit param = %q, want \"0\" (unlimited)", l)
+				}
+				_, _ = w.Write([]byte(`{"window":{"start_ns":1,"end_ns":2},"ranked":[]}`))
+			}))
+			t.Cleanup(srv.Close)
+
+			if _, err := fetchTop(srv.Client(), srv.URL, window); err != nil {
+				t.Fatalf("fetchTop: %v", err)
+			}
+		})
+	}
+}
+
+func TestFetchTopErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{"bad request", http.StatusBadRequest, "invalid window", "status 400"},
+		{"engine stopped", http.StatusServiceUnavailable, "engine stopped", "status 503"},
+		{"truncated json", http.StatusOK, `{"window": {"start_ns": 1`, "decode /api/v1/top"},
+		{"ranked wrong type", http.StatusOK, `{"window": {}, "ranked": {"a": 1}}`, "decode /api/v1/top"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := rawServer(t, "/api/v1/top", tt.status, tt.body)
+			_, err := fetchTop(srv.Client(), srv.URL, 5*time.Second)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("fetchTop error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestFetchTopNullRanked(t *testing.T) {
+	srv := rawServer(t, "/api/v1/top", http.StatusOK, `{"window": {"start_ns": 0, "end_ns": 0}, "ranked": null}`)
+	got, err := fetchTop(srv.Client(), srv.URL, 5*time.Second)
+	if err != nil {
+		t.Fatalf("fetchTop: %v", err)
+	}
+	if len(got.Ranked) != 0 || got.Window.StartNS != 0 || got.Window.EndNS != 0 {
+		t.Errorf("fetchTop = %+v, want empty window and no edges", got)
+	}
+}
+
+const samplerDest = "127.0.0.1:9000"
+
+// dst is a ranked edge for samplerDest with the given Attempts.
+func dst(attempts uint64) aggregate.RankedEdge {
+	return rankedEdge("127.0.0.1", 9000, 4242, attempts)
+}
+
+// TestTopSampler checks the window-rollover accounting: attempts already in
+// the window open at Prime are netted out, each rotated-away window
+// contributes the last sum a poll saw for it, and Finish adds the still-open
+// window.
+func TestTopSampler(t *testing.T) {
+	tests := []struct {
+		name  string
+		prime topResponse
+		polls []topResponse
+		want  uint64
+	}{
+		{
+			name:  "no polls",
+			prime: topBody(100, dst(40)),
+			want:  0,
+		},
+		{
+			name:  "single window nets out baseline",
+			prime: topBody(100, dst(40)),
+			polls: []topResponse{topBody(100, dst(45)), topBody(100, dst(52))},
+			want:  12,
+		},
+		{
+			name:  "one rotation",
+			prime: topBody(100, dst(40)),
+			polls: []topResponse{topBody(100, dst(55)), topBody(200, dst(3)), topBody(200, dst(9))},
+			want:  (55 - 40) + 9,
+		},
+		{
+			name:  "two rotations",
+			prime: topBody(100, dst(40)),
+			polls: []topResponse{
+				topBody(100, dst(50)),
+				topBody(200, dst(30)),
+				topBody(200, dst(70)),
+				topBody(300, dst(4)),
+			},
+			want: (50 - 40) + 70 + 4,
+		},
+		{
+			// Attempts that landed in the baseline window after Prime but
+			// before its rotation, with no poll in between, are not seen.
+			// This is the per-rotation undercount runRatePoint bounds by
+			// polling every topSamplerPollInterval.
+			name:  "rotation before first poll",
+			prime: topBody(100, dst(40)),
+			polls: []topResponse{topBody(200, dst(6)), topBody(200, dst(8))},
+			want:  8,
+		},
+		{
+			name:  "prime before daemon has any window",
+			prime: topBody(0),
+			polls: []topResponse{topBody(100, dst(5)), topBody(100, dst(11))},
+			want:  11,
+		},
+		{
+			name:  "new window has no matching edges yet",
+			prime: topBody(100, dst(40)),
+			polls: []topResponse{topBody(100, dst(45)), topBody(200)},
+			want:  5,
+		},
+		{
+			name:  "sum below baseline floors at zero instead of wrapping",
+			prime: topBody(100, dst(40)),
+			polls: []topResponse{topBody(100, dst(30))},
+			want:  0,
+		},
+		{
+			name:  "sum below baseline then rotation",
+			prime: topBody(100, dst(40)),
+			polls: []topResponse{topBody(100, dst(30)), topBody(200, dst(7))},
+			want:  7,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			replies := []fakeReply{okReply(tt.prime)}
+			for _, p := range tt.polls {
+				replies = append(replies, okReply(p))
+			}
+			d := newFakeDaemon(t, nil, script(t, "top", replies...))
+			s := newTopSampler(d.srv.Client(), d.URL(), 30*time.Second, map[string]bool{samplerDest: true})
+
+			if err := s.Prime(); err != nil {
+				t.Fatalf("Prime: %v", err)
+			}
+			for i := range tt.polls {
+				if err := s.Poll(); err != nil {
+					t.Fatalf("Poll #%d: %v", i+1, err)
+				}
+			}
+			if got := s.Finish(); got != tt.want {
+				t.Errorf("Finish() = %d, want %d", got, tt.want)
+			}
+			if again := s.Finish(); again != tt.want {
+				t.Errorf("second Finish() = %d, want %d (Finish must not mutate state)", again, tt.want)
+			}
+			if _, topCalls := d.calls(); topCalls != len(replies) {
+				t.Errorf("top endpoint called %d times, want %d", topCalls, len(replies))
+			}
+		})
+	}
+}
+
+func TestTopSamplerFiltersDestinations(t *testing.T) {
+	window := func(start uint64, scale uint64) topResponse {
+		return topBody(start,
+			rankedEdge("127.0.0.1", 9000, 1, 5*scale),
+			rankedEdge("127.0.0.1", 9000, 2, 7*scale), // same destination, another process: summed
+			rankedEdge("127.0.0.2", 9000, 1, 3*scale), // second requested destination
+			rankedEdge("127.0.0.1", 9001, 1, 1000),    // other port
+			rankedEdge("10.0.0.1", 9000, 1, 1000),     // other address
+		)
+	}
+	d := newFakeDaemon(t, nil, script(t, "top",
+		okReply(topBody(0)),
+		okReply(window(100, 1)),
+		okReply(window(100, 2)),
+	))
+	dests := map[string]bool{"127.0.0.1:9000": true, "127.0.0.2:9000": true}
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, dests)
+
+	if err := s.Prime(); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := s.Poll(); err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+	}
+	if got, want := s.Finish(), uint64((5+7+3)*2); got != want {
+		t.Errorf("Finish() = %d, want %d", got, want)
+	}
+}
+
+func TestTopSamplerNoDestinations(t *testing.T) {
+	d := newFakeDaemon(t, nil, script(t, "top",
+		okReply(topBody(100, dst(40))),
+		okReply(topBody(100, dst(90))),
+	))
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, nil)
+	if err := s.Prime(); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	if err := s.Poll(); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got := s.Finish(); got != 0 {
+		t.Errorf("Finish() with no destinations = %d, want 0", got)
+	}
+}
+
+func TestTopSamplerPrimeError(t *testing.T) {
+	d := newFakeDaemon(t, nil, script(t, "top", errReply(http.StatusServiceUnavailable)))
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true})
+	if err := s.Prime(); err == nil || !strings.Contains(err.Error(), "status 503") {
+		t.Fatalf("Prime error = %v, want a status 503 error", err)
+	}
+}
+
+func TestTopSamplerPollErrorLeavesStateIntact(t *testing.T) {
+	d := newFakeDaemon(t, nil, script(t, "top",
+		okReply(topBody(100, dst(40))),
+		okReply(topBody(100, dst(50))),
+		errReply(http.StatusInternalServerError),
+		okReply(topBody(200, dst(6))),
+	))
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true})
+	if err := s.Prime(); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	if err := s.Poll(); err != nil {
+		t.Fatalf("Poll #1: %v", err)
+	}
+	if err := s.Poll(); err == nil {
+		t.Fatal("Poll #2: expected error from 500 response")
+	}
+	if err := s.Poll(); err != nil {
+		t.Fatalf("Poll #3: %v", err)
+	}
+	if got, want := s.Finish(), uint64((50-40)+6); got != want {
+		t.Errorf("Finish() = %d, want %d", got, want)
+	}
+}

@@ -510,6 +510,45 @@ implementation:
 capacity 12, drain deadline 5s vs `TimeoutStopSec`, backoff cap 15s
 (default, to be calibrated), retention 7 days, `MaxBytesReader` 4 MB.
 
+## Addendum: Week 5 SQL benchmark result (2026-09-27)
+
+The deferred acceptance target ("the 24-hour unhealthy-edge query completes
+within 250 ms over one million summary rows", PROJECT_SCOPE.md) and the
+deferred covering-index decision were measured against a disposable
+PostgreSQL 16 container (`~1.25M` `edge_summaries` rows, 125,000 batches,
+5 agents, 30-day span; generated on a Windows 11 host, container accessed
+from WSL2). Full methodology, generation script, and raw `EXPLAIN (ANALYZE,
+BUFFERS)` output are in `docs/benchmark-sql.md`.
+
+**Result: the query meets the 250 ms target on the existing schema, with no
+new index.** `QueryEdgeSummaries` (`internal/store/postgres/queries.go`) for
+one agent's 24-hour window, ranked by `failed + retransmits`, `LIMIT 100`:
+
+- Cold (immediately after a Postgres restart, `shared_buffers` empty):
+  **52.7 ms** execution time.
+- Warm (repeated runs, fully cached): **35-39 ms** execution time.
+
+The plan uses `idx_batches_agent_window` (bitmap index scan) to find the
+~900 matching batches, then `idx_edge_summaries_batch` (already present,
+`batch_id` only, no `INCLUDE`) via nested-loop index scan to pull their
+~9,000 edge rows, hash-aggregates, and top-N sorts. Both figures have 4-7x
+headroom under the 250 ms target at this row count.
+
+**Covering-index decision: do not add one.** The `(batch_id) INCLUDE (...)`
+index sketched above would need to include nearly every remaining column
+(`cgroup_id, command, destination_addr, destination_port, address_family,
+attempts, established, failed, retransmits, duration_min_ns, duration_max_ns,
+duration_sum_ns, duration_count`) to turn the nested-loop index scan into an
+index-only scan -- i.e. a near-duplicate copy of `edge_summaries`. That would
+double storage for this index and add write amplification to every ingest
+(`IngestBatch`'s `CopyFrom` is the hot path, running on every 5-second batch
+from every agent) to shave a query that is already 4-7x under budget. This is
+exactly the tradeoff ADR 0006 flagged as needing measurement before
+committing to it; the measurement says it is not justified at V1 volumes.
+Revisit if/when the 24-hour window's row count or agent count grows enough
+to erode the current headroom (re-run `docs/benchmark-sql.md`'s script at
+the new scale rather than guessing).
+
 ## Consequences
 
 - A new goroutine (`senderG`) joins the topology. The shutdown sequence

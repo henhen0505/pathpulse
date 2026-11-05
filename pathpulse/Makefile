@@ -1,4 +1,4 @@
-.PHONY: generate test test-race vet build build-collector check integration acceptance install install-collector
+.PHONY: generate test test-race vet build build-collector build-bench check integration acceptance install install-collector
 
 generate:
 	go generate ./internal/bpf
@@ -19,6 +19,12 @@ build: build-collector
 build-collector:
 	mkdir -p bin
 	CGO_ENABLED=0 go build -trimpath -o bin/pathpulse-collector ./cmd/pathpulse-collector
+
+# Test/benchmark tooling, not a release artifact: deliberately not a
+# dependency of `build` or `check`.
+build-bench:
+	mkdir -p bin
+	CGO_ENABLED=0 go build -trimpath -o bin/pathpulse-bench ./cmd/pathpulse-bench
 
 check: test test-race vet build
 

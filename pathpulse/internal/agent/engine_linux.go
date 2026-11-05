@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"sync/atomic"
 	"time"
 
@@ -54,6 +56,7 @@ type EventSource interface {
 type Engine struct {
 	source   EventSource
 	enricher enrich.Enricher
+	log      *slog.Logger
 
 	aggregator *aggregate.Aggregator
 
@@ -135,6 +138,16 @@ type SenderCounters interface {
 // exactly the batch-less engine of Weeks 1-3.
 type Option func(*Engine)
 
+// WithLogger sets the logger for operational diagnostics (default discards).
+// Mirrors internal/collector's and internal/sender's WithLogger. Only
+// lifecycle/rare/error events are logged, never per-event traffic (that
+// would defeat pipelineG's non-blocking guarantee, ADR 0005). Bearer tokens
+// are never logged by this package (it has none to log; see run_linux.go
+// for the daemon-level guarantee).
+func WithLogger(l *slog.Logger) Option {
+	return func(e *Engine) { e.log = l }
+}
+
 // WithBatchOutput enables batch production (ADR 0006): every completed
 // aggregation window is converted to a batch.Batch inside pipelineG and
 // offered non-blockingly to a bounded channel exposed by Batches(). sc may be
@@ -155,6 +168,7 @@ func NewEngine(source EventSource, enricher enrich.Enricher, window time.Duratio
 	e := &Engine{
 		source:        source,
 		enricher:      enricher,
+		log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
 		eventChan:     make(chan bpf.Event, eventChanCap),
 		topReqChan:    make(chan topRequest, topReqChanCap),
 		subscriberOps: make(chan subscriberOp, subscriberOpsCap),
@@ -165,6 +179,12 @@ func NewEngine(source EventSource, enricher enrich.Enricher, window time.Duratio
 		opt(e)
 	}
 	e.aggregator = aggregate.NewAggregatorWithLimit(window, nil, e.onWindowComplete, maxEdges)
+
+	fields := []any{"window", window, "max_edges", maxEdges, "batch_output", e.batchChan != nil}
+	if e.batchChan != nil {
+		fields = append(fields, "agent_id", e.agentID, "run_id", e.runID)
+	}
+	e.log.Info("agent: engine configured", fields...)
 	return e
 }
 
@@ -202,6 +222,7 @@ func (e *Engine) onWindowComplete(w aggregate.Window) {
 	b, err := e.convert(w)
 	if err != nil {
 		e.batchConvertErrors.Add(1)
+		e.log.Error("agent: batch conversion failed, window dropped", "sequence", e.batchSeq, "err", err)
 		return
 	}
 
@@ -209,6 +230,7 @@ func (e *Engine) onWindowComplete(w aggregate.Window) {
 	case e.batchChan <- b:
 	default:
 		e.batchesDropped.Add(1)
+		e.log.Warn("agent: batchChan overflow, batch dropped", "sequence", e.batchSeq)
 	}
 }
 
@@ -233,6 +255,7 @@ func (e *Engine) convert(w aggregate.Window) (b batch.Batch, err error) {
 func (e *Engine) Run(ctx context.Context) error {
 	e.startedAt = time.Now()
 	e.ready.Store(true)
+	e.log.Info("agent: engine started")
 
 	// source.Stop() is the trigger that makes readerG's blocking Read()
 	// eventually return ErrDrained (step 5). This goroutine's only job is
@@ -241,13 +264,19 @@ func (e *Engine) Run(ctx context.Context) error {
 	// constraint that those two must not select on ctx.Done().
 	go func() {
 		<-ctx.Done()
-		_ = e.source.Stop()
+		e.log.Info("shutdown: context canceled", "step", 2)
+		if err := e.source.Stop(); err != nil {
+			e.log.Error("shutdown: source.Stop failed", "step", 5, "err", err)
+		} else {
+			e.log.Info("shutdown: source.Stop called", "step", 5)
+		}
 	}()
 
 	go e.readerG()
 	e.pipelineG()
 
 	close(e.done)
+	e.log.Info("agent: engine stopped")
 	return nil
 }
 
@@ -259,6 +288,7 @@ func (e *Engine) readerG() {
 		event, err := e.source.Read()
 		if errors.Is(err, bpf.ErrDrained) {
 			close(e.eventChan)
+			e.log.Info("shutdown: readerG drained, eventChan closed", "step", 7)
 			return
 		}
 		if err != nil {
@@ -271,6 +301,7 @@ func (e *Engine) readerG() {
 		case e.eventChan <- event:
 		default:
 			e.queueOverflow.Add(1)
+			e.log.Warn("agent: eventChan overflow, event dropped")
 		}
 	}
 }
@@ -298,14 +329,17 @@ func (e *Engine) pipelineG() {
 				}
 			drained:
 				e.aggregator.Flush()
+				e.log.Info("shutdown: pipelineG flushed", "step", 8)
 				for _, ch := range subscribers {
 					close(ch)
 				}
+				e.log.Info("shutdown: subscribers closed", "step", 9, "count", len(subscribers))
 				// ADR 0006 step 8: only after the final Flush() window has
 				// been offered. The sender's Run ends when this closes and
 				// drains (the caller then calls BeginDrain).
 				if e.batchChan != nil {
 					close(e.batchChan)
+					e.log.Info("shutdown: batchChan closed")
 				}
 				return
 			}
