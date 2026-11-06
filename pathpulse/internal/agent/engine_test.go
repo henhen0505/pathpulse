@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -432,6 +433,7 @@ func TestHealthSnapshotJSON(t *testing.T) {
 		"go_sender_retries":               0,
 		"go_batches_drain_abandoned":      0,
 		"go_batches_convert_errors":       0,
+		"go_recursion_read_errors":        0,
 		"uptime_seconds":                  42,
 		"live_subscribers":                3,
 	}
@@ -836,5 +838,63 @@ func TestBatchOutputSenderDrainDeadline(t *testing.T) {
 	counters := sdr.Counters()
 	if counters.BatchesDrainAbandoned == 0 {
 		t.Error("BatchesDrainAbandoned = 0, want > 0 (collector always returns 503)")
+	}
+}
+
+// recursionSource adds the optional recursion-miss reader to mockSource.
+type recursionSource struct {
+	*mockSource
+	misses map[string]uint64
+	err    error
+}
+
+func (r *recursionSource) ReadRecursionMisses() (map[string]uint64, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r.misses, nil
+}
+
+func TestHealthSnapshotRecursionMisses(t *testing.T) {
+	t.Parallel()
+
+	base := newMockSource(nil, false)
+	base.stats = map[string]uint64{"ring_reserve_failed": 3}
+	source := &recursionSource{
+		mockSource: base,
+		misses:     map[string]uint64{"recursion_misses_connect_exit": 7, "recursion_misses_connect_entry": 0},
+	}
+	engine := NewEngine(source, &mockEnricher{}, time.Hour, aggregate.DefaultMaxEdges)
+
+	got := engine.HealthSnapshot().CounterMap()
+	if got["bpf_recursion_misses_connect_exit"] != 7 {
+		t.Errorf("bpf_recursion_misses_connect_exit = %d, want 7", got["bpf_recursion_misses_connect_exit"])
+	}
+	// A real zero must be reported as 0, not left out.
+	if v, ok := got["bpf_recursion_misses_connect_entry"]; !ok || v != 0 {
+		t.Errorf("bpf_recursion_misses_connect_entry = %d (present=%v), want 0 present", v, ok)
+	}
+	if got["bpf_ring_reserve_failed"] != 3 {
+		t.Errorf("bpf_ring_reserve_failed = %d, want 3", got["bpf_ring_reserve_failed"])
+	}
+
+	// A failed read leaves the keys absent instead of reporting 0.
+	source.err = errors.New("read failed")
+	got = engine.HealthSnapshot().CounterMap()
+	for name := range got {
+		if strings.HasPrefix(name, "bpf_recursion_misses_") {
+			t.Errorf("%s present after a failed read, want it absent", name)
+		}
+	}
+	if got["go_recursion_read_errors"] != 1 {
+		t.Errorf("go_recursion_read_errors = %d, want 1 after one failed read", got["go_recursion_read_errors"])
+	}
+
+	// A source without the optional reader reports none.
+	plain := NewEngine(newMockSource(nil, false), &mockEnricher{}, time.Hour, aggregate.DefaultMaxEdges)
+	for name := range plain.HealthSnapshot().CounterMap() {
+		if strings.HasPrefix(name, "bpf_recursion_misses_") {
+			t.Errorf("%s present for a source without recursion reporting", name)
+		}
 	}
 }

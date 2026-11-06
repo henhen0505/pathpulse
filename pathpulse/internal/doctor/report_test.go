@@ -39,3 +39,20 @@ func TestReportRenderIncludesFailureHint(t *testing.T) {
 		}
 	}
 }
+
+func TestSkippedCheckIsNotAFailure(t *testing.T) {
+	report := Report{Checks: []Check{
+		{Name: "one", Passed: true},
+		{Name: "load/attach", Skipped: true, Detail: "skipped"},
+	}}
+	if !report.Ready() {
+		t.Fatal("Ready() = false with only a skipped check")
+	}
+	var out bytes.Buffer
+	if err := report.Render(&out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "SKIP") || strings.Contains(out.String(), "PASS load/attach") {
+		t.Fatalf("render = %q, want SKIP for the skipped check", out.String())
+	}
+}

@@ -25,6 +25,9 @@ type HealthSnapshot struct {
 	SenderRetries         uint64
 	BatchesDrainAbandoned uint64
 	BatchConvertErrors    uint64
+	// RecursionReadErrors counts failed per-program recursion-miss reads; the
+	// bpf_recursion_misses_* keys are absent from that snapshot.
+	RecursionReadErrors uint64
 	// BPFStats holds Source.ReadStats()'s counters keyed by their
 	// unprefixed names (e.g. "ring_reserve_failed"); MarshalJSON adds the
 	// "bpf_" prefix ADR 0005's wire shape uses, keeping internal/bpf's
@@ -52,6 +55,7 @@ func (h HealthSnapshot) CounterMap() map[string]uint64 {
 	flat["go_sender_retries"] = h.SenderRetries
 	flat["go_batches_drain_abandoned"] = h.BatchesDrainAbandoned
 	flat["go_batches_convert_errors"] = h.BatchConvertErrors
+	flat["go_recursion_read_errors"] = h.RecursionReadErrors
 	return flat
 }
 

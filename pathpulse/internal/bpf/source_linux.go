@@ -42,6 +42,25 @@ type attachSpec struct {
 	program *ebpf.Program
 }
 
+// attachSpecs returns the programs in the order Open attaches them.
+//
+// The fentry program must be last. It is the only hook that creates a
+// metadata entry for a socket, and the fexit, state-change, and retransmit
+// hooks are what complete and delete those entries. If fentry went live first,
+// a connect already in flight could get an entry before the hooks that clean
+// it up existed; that entry would never be deleted. When the kernel later
+// reuses the same socket struct for another connection, the insert would
+// collide with the leftover entry and the new connection would be reported
+// under the dead connection's process identity.
+func attachSpecs(objects *connectObjects) []attachSpec {
+	return []attachSpec{
+		{name: "fexit/tcp_v4_connect", program: objects.PathpulseConnectExit},
+		{name: "tp_btf/inet_sock_set_state", program: objects.PathpulseStateChange},
+		{name: "tp_btf/tcp_retransmit_skb", program: objects.PathpulseRetransmit},
+		{name: "fentry/tcp_v4_connect", program: objects.PathpulseConnectEntry},
+	}
+}
+
 func Open() (*Source, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise memlock limit: %w", err)
@@ -58,12 +77,7 @@ func Open() (*Source, error) {
 		return nil, fmt.Errorf("open event ring buffer: %w", err)
 	}
 
-	specs := []attachSpec{
-		{name: "fentry/tcp_v4_connect", program: objects.PathpulseConnectEntry},
-		{name: "fexit/tcp_v4_connect", program: objects.PathpulseConnectExit},
-		{name: "tp_btf/inet_sock_set_state", program: objects.PathpulseStateChange},
-		{name: "tp_btf/tcp_retransmit_skb", program: objects.PathpulseRetransmit},
-	}
+	specs := attachSpecs(&objects)
 
 	links := make([]link.Link, 0, len(specs))
 	for _, spec := range specs {
@@ -112,11 +126,16 @@ func (s *Source) SetDeadline(deadline time.Time) {
 
 // Stop prevents new events by detaching first, then asks the reader to return
 // all already-committed records followed by ErrDrained.
+//
+// Links are closed in the reverse of attach order, so the fentry hook (attached
+// last) stops creating metadata entries before the hooks that complete them
+// are removed. Closing in attach order would leave a window where new entries
+// are still created but their outcomes can no longer be emitted.
 func (s *Source) Stop() error {
 	s.stopOnce.Do(func() {
 		var errs []error
-		for _, l := range s.links {
-			if err := l.Close(); err != nil {
+		for i := len(s.links) - 1; i >= 0; i-- {
+			if err := s.links[i].Close(); err != nil {
 				errs = append(errs, fmt.Errorf("detach tracing link: %w", err))
 			}
 		}
@@ -151,6 +170,34 @@ func (s *Source) ReadStats() (map[string]uint64, error) {
 			sum += v
 		}
 		result[name] = sum
+	}
+	return result, nil
+}
+
+// ReadRecursionMisses returns, per attached program, how many times the kernel
+// skipped running it because the same program was already active on that CPU
+// (for example an interrupt nesting inside it, or, under full preemption,
+// another task preempted inside it). A skipped fentry
+// loses that connect entirely; a skipped fexit or set_state hook can leave a
+// metadata entry behind. Keys are unprefixed, like ReadStats. The kernel counts
+// these skips even when bpf_stats_enabled is 0.
+func (s *Source) ReadRecursionMisses() (map[string]uint64, error) {
+	programs := []struct {
+		name    string
+		program *ebpf.Program
+	}{
+		{"recursion_misses_connect_entry", s.objects.PathpulseConnectEntry},
+		{"recursion_misses_connect_exit", s.objects.PathpulseConnectExit},
+		{"recursion_misses_state_change", s.objects.PathpulseStateChange},
+		{"recursion_misses_retransmit", s.objects.PathpulseRetransmit},
+	}
+	result := make(map[string]uint64, len(programs))
+	for _, p := range programs {
+		stats, err := p.program.Stats()
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", p.name, err)
+		}
+		result[p.name] = stats.RecursionMisses
 	}
 	return result, nil
 }

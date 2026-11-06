@@ -189,8 +189,10 @@ event-schema versions.
 
 ## Scope boundary: TTL/LRU applies to user space, not the kernel map
 
-The kernel-side metadata hash map's leak prevention is settled by ADR
-0003/0004 and already reviewed; Week 3 does not revisit it.
+The kernel-side metadata hash map has no expiry. ADR 0003/0004 cover its
+cleanup hooks and attach order; Week 3 does not revisit it. Stale entries can
+still be left by a skipped hook (ADR 0003, "Paths that can still leave a stale
+entry").
 "Stale-state cleanup" and "TTL/LRU policies" in the roadmap refer to two
 user-space caches only:
 

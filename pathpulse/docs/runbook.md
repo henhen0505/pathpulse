@@ -39,11 +39,12 @@ JSON keys (`internal/agent/health.go`).
 | Counter | Meaning | Nonzero/climbing indicates | Urgency |
 |---|---|---|---|
 | `bpf_ring_reserve_failed` | Kernel ring buffer had no space for a record | Kernel-side event loss; agent never saw these events at all | Investigate if climbing; urgent if climbing fast under normal load |
-| `bpf_metadata_miss` | Lookup into the kernel metadata map found no entry | An outcome/retransmit event arrived for a connection whose metadata was never inserted or was evicted | Investigate |
+| `bpf_metadata_miss` | Lookup into the kernel metadata map found no entry | An outcome/retransmit event arrived for a connection whose metadata was never inserted or was already removed. Expected sources: connects in flight while the hooks attach have no entry (a small bump at daemon start), and every retransmit on an inbound socket or a socket opened before the agent started counts, indefinitely. A steady climb on a host with inbound or long-lived traffic is therefore normal. A skipped fentry (see `bpf_recursion_misses_*`) also shows up here | Investigate only if it climbs faster than inbound/pre-agent retransmits explain |
 | `bpf_metadata_insert_ok` | Metadata map insert succeeded | Informational -- expected to track `bpf_connect_started_emitted` roughly 1:1 | Informational |
-| `bpf_metadata_insert_fail` | Metadata map insert failed (map full or race) | Kernel-side map pressure | Investigate if climbing |
+| `bpf_metadata_insert_fail` | Metadata map insert was rejected | Either the map is full, or a stale entry already holds this socket pointer. With a stale entry that has not yet claimed an outcome, the outcome is emitted under the stale entry's identity and the real one is lost; if the stale entry already claimed an outcome, nothing is emitted. Retransmits on that socket inherit the stale identity too, and the emitted tuple mixes the stale destination with the new source. With a full map, the connection gets no outcome. The counter does not tell the two apart. A stale entry reused by an inbound (accepted) socket moves no counter at all, so 0 here does not prove attribution is clean | Expected 0 on a healthy host. Urgent if not. Restarting the daemon clears the map (each start loads a new, unpinned map), but it does not remove the cause, and live connections lose attribution at the restart |
 | `bpf_outcome_emitted` | An established/failed outcome event was emitted | Informational (expected steady climb under traffic) | Informational |
-| `bpf_outcome_dropped` | An outcome could not be emitted (metadata miss or ring pressure) | Lost outcome attribution | Investigate |
+| `bpf_outcome_dropped` | An outcome could not be emitted because the kernel ring buffer had no space (ring pressure only; a metadata miss is counted in `bpf_metadata_miss`) | Lost outcome attribution | Investigate |
+| `bpf_recursion_misses_connect_entry`, `_connect_exit`, `_state_change`, `_retransmit` | Times the kernel skipped that program because the same program was already active on that CPU (an interrupt nesting inside it, or, under full preemption, another task preempted inside it; read from the kernel's per-program counter, which counts even with `bpf_stats_enabled=0`). Absent from `/metrics` if the read fails (`go_recursion_read_errors` counts the failures) | Non-zero means hook invocations were silently skipped. A skipped fentry loses that connect with no events (only `bpf_metadata_miss` moves). A skipped fexit or state-change hook moves no other counter and can leave a stale entry that later surfaces as `bpf_metadata_insert_fail` | Expected 0. Observed 0 under the WSL2 kernel's runtime default (`none`). Under full preemption with heavy contention, `connect_entry` reached 260 with no trampoline updates; `connect_exit` was non-zero only while trampoline updates ran (see section 5) |
 | `bpf_connect_started_emitted` | A connect-attempt event was emitted | Informational | Informational |
 | `bpf_retransmit_emitted` | A retransmit event was emitted | Informational under normal load; a sustained high rate on one edge is itself the diagnostic signal `pathpulse top` surfaces | Informational unless correlated with an incident |
 
@@ -56,6 +57,7 @@ JSON keys (`internal/agent/health.go`).
 | `go_enrichment_misses` | cgroup-to-unit-name resolution failed (both `/proc` and `/sys/fs/cgroup` fallback) | Process exited before enrichment, or cgroup ID reuse raced the cache TTL | Informational; numeric cgroup ID remains authoritative (ADR 0005) |
 | `go_edge_cardinality_overflow` | A new `EdgeKey` was rejected because the current window already holds `DefaultMaxEdges` unique edges | Destination cardinality exceeded the bound; existing edges keep accumulating, new ones are dropped for the rest of the window | Investigate if sustained (see section 3, "high destination cardinality") |
 | `go_aggregator_windows_completed` | A 5s aggregation window rotated | Informational; expected steady climb (~1 every 5s) | Informational |
+| `go_recursion_read_errors` | A read of the per-program recursion-miss counters failed, so that snapshot has no `bpf_recursion_misses_*` keys | The kernel refused the program-info read | Expected 0; investigate if it climbs |
 | `go_events_processed` | Events that made it through `pipelineG` | Informational; primary throughput signal | Informational |
 | `go_batches_dropped` | `batchChan` (cap 12) was full when `onComplete` tried to enqueue a batch | Collector unreachable for >60s, or sender stuck retrying | Investigate; expected during a known outage (ADR 0006), urgent if collector is supposed to be up |
 | `go_batches_sent` | Batch POSTed and accepted (`204`, including idempotent duplicates) | Informational; primary delivery-health signal | Informational |
@@ -218,7 +220,10 @@ operator doesn't file a ticket for something already scoped intentionally:
 - **No strong single-instance enforcement.** The stale-socket dial-first
   check (section 3, "daemon restart") only catches ordinary crash-and-restart;
   it is not a lock. Two daemons launched at nearly the same time could both
-  attach BPF programs and duplicate every event. Real mutual exclusion (PID
+  attach BPF programs and duplicate every event. A second daemon also attaches
+  its hooks before it discovers the socket is taken, and that attach is itself
+  a trampoline update on `tcp_v4_connect`; binding the socket before attaching
+  is deferred. Real mutual exclusion (PID
   file, `flock`, or systemd's own guarantees) is deferred (ADR 0005).
 - **No within-window LRU eviction for edge cardinality.** Past
   `DefaultMaxEdges`, new edges are rejected outright rather than evicting an
@@ -235,6 +240,34 @@ operator doesn't file a ticket for something already scoped intentionally:
 - **No durable agent-side spool.** Batches dropped during a collector outage
   or shutdown drain are gone, not queued to disk (V2 candidate).
 - **No IPv6.** V1 scope is IPv4 only (ADR 0005, ARCHITECTURE.md).
+- **Metadata entries have no expiry, so a missed hook can leave a stale one.**
+  Entries are deleted on TCP_CLOSE or after the outcome is handled. If a hook
+  is skipped, the entry stays until the daemon restarts, and a later socket
+  that reuses the same kernel pointer inherits its identity. Attach order
+  removes the startup window (ADR 0003); these paths remain.
+  - Observed in a one-off probe run on 2026-11-06 (WSL2 6.6.87.2, refused
+    loopback connects only, no VM, no real NIC; the probes are not committed,
+    so these numbers cannot be regenerated): with the default `none` preempt mode, 0 stale entries in 1,042
+    `doctor` runs at about 5,650 connects/s and across 8,752 trampoline
+    updates; 0 in 55 runs under `voluntary`. Under `full` preemption with 4
+    dialers and 32 CPU hogs (about 30,000 connects/s), 69 stale entries over
+    104 `doctor` runs, with fexit `recursion_misses` at 70. The control without
+    `doctor` had 0 stale entries and 0 fexit recursion, but 260 fentry
+    recursion misses.
+  - A skipped fexit moves neither `bpf_metadata_miss` nor
+    `bpf_recursion_misses_*` unless recursion caused it; otherwise it shows up
+    only as `bpf_metadata_insert_fail` on reuse. A skipped fentry loses the
+    connect entirely; only `bpf_metadata_miss` moves.
+  - From source reading, not observed: a trampoline update by a third-party
+    tool or a second daemon can make in-flight calls skip fexit. An inbound
+    socket that reuses a stale pointer inherits the identity and moves no
+    counter (untested). `pathpulse doctor` skips its load check for this reason
+    when a daemon answers on the default socket (or the one given with
+    `--socket`), once the daemon has bound it. If the socket cannot be
+    checked for any reason other than "no such socket" or "connection
+    refused", the check is also skipped, with the error shown. A daemon whose
+    socket failed to bind, or one in its startup or shutdown window, is not
+    detected.
 
 ### Performance targets: not yet empirically confirmed
 

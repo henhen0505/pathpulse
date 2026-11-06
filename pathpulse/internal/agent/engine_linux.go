@@ -53,6 +53,12 @@ type EventSource interface {
 	ReadStats() (map[string]uint64, error)
 }
 
+// recursionMissReader is implemented by sources that can report per-program
+// recursion misses. It is optional so mock sources need not provide it.
+type recursionMissReader interface {
+	ReadRecursionMisses() (map[string]uint64, error)
+}
+
 type Engine struct {
 	source   EventSource
 	enricher enrich.Enricher
@@ -88,6 +94,7 @@ type Engine struct {
 	liveSubscriberCount        atomic.Int64
 	batchesDropped             atomic.Uint64
 	batchConvertErrors         atomic.Uint64
+	recursionReadErrors        atomic.Uint64
 }
 
 const (
@@ -500,6 +507,17 @@ func (e *Engine) HealthSnapshot() HealthSnapshot {
 	if err != nil {
 		bpfStats = map[string]uint64{}
 	}
+	// A failed read leaves the recursion-miss keys absent, the same as a
+	// failed ReadStats, rather than reporting 0.
+	if r, ok := e.source.(recursionMissReader); ok {
+		if misses, rerr := r.ReadRecursionMisses(); rerr != nil {
+			e.recursionReadErrors.Add(1)
+		} else {
+			for name, value := range misses {
+				bpfStats[name] = value
+			}
+		}
+	}
 
 	var uptime uint64
 	if !e.startedAt.IsZero() {
@@ -532,6 +550,7 @@ func (e *Engine) HealthSnapshot() HealthSnapshot {
 		SenderRetries:              sc.SenderRetries,
 		BatchesDrainAbandoned:      sc.BatchesDrainAbandoned,
 		BatchConvertErrors:         e.batchConvertErrors.Load(),
+		RecursionReadErrors:        e.recursionReadErrors.Load(),
 		BPFStats:                   bpfStats,
 	}
 }

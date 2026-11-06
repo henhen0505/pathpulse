@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -31,8 +32,8 @@ const (
 )
 
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: dial-helper HOST:PORT MAX_DURATION")
+	if len(os.Args) != 3 && len(os.Args) != 4 {
+		fmt.Fprintln(os.Stderr, "usage: dial-helper HOST:PORT MAX_DURATION [MAX_DIALS]")
 		os.Exit(2)
 	}
 	addr := os.Args[1]
@@ -42,12 +43,34 @@ func main() {
 		os.Exit(2)
 	}
 
+	// With MAX_DIALS the helper dials back to back with no pause, prints
+	// "ready" once the first dial has finished, and exits after that many
+	// dials. Without it the behavior is the paced loop described above.
+	maxDials := 0
+	if len(os.Args) == 4 {
+		maxDials, err = strconv.Atoi(os.Args[3])
+		if err != nil || maxDials <= 0 {
+			fmt.Fprintf(os.Stderr, "dial-helper: invalid MAX_DIALS %q\n", os.Args[3])
+			os.Exit(2)
+		}
+	}
+
 	stopAt := time.Now().Add(maxDuration)
-	for time.Now().Before(stopAt) {
+	for dials := 0; time.Now().Before(stopAt); {
 		conn, err := net.DialTimeout("tcp4", addr, perDialTimeout)
 		if err == nil {
 			_ = conn.Close()
 		}
-		time.Sleep(dialPause)
+		dials++
+		if maxDials == 0 {
+			time.Sleep(dialPause)
+			continue
+		}
+		if dials == 1 {
+			fmt.Println("ready")
+		}
+		if dials >= maxDials {
+			return
+		}
 	}
 }

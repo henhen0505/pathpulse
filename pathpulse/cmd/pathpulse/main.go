@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -33,10 +34,17 @@ func execute(ctx context.Context, args []string, stdout io.Writer) error {
 
 	switch args[0] {
 	case "doctor":
-		if len(args) != 1 {
-			return errors.New("usage: pathpulse doctor")
+		const doctorUsage = "usage: pathpulse doctor [--socket path]"
+		flags := flag.NewFlagSet("doctor", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		socketPath := flags.String("socket", defaultSocketPath, "pathpulse run's Unix socket path")
+		if err := flags.Parse(args[1:]); err != nil {
+			return fmt.Errorf("%s: %w", doctorUsage, err)
 		}
-		report := doctor.Run()
+		if flags.NArg() != 0 {
+			return errors.New(doctorUsage)
+		}
+		report := doctor.Run(*socketPath)
 		if err := report.Render(stdout); err != nil {
 			return err
 		}

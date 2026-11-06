@@ -3,10 +3,14 @@
 package doctor
 
 import (
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"strings"
+	"syscall"
+	"time"
 
 	cebpf "github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
@@ -15,7 +19,9 @@ import (
 	pathbpf "pathpulse/internal/bpf"
 )
 
-func Run() Report {
+// Run checks host readiness. socketPath is the running daemon's Unix socket;
+// if a daemon answers there, the load/attach check is skipped.
+func Run(socketPath string) Report {
 	report := Report{}
 
 	osArch := runtime.GOOS + "/" + runtime.GOARCH
@@ -83,18 +89,75 @@ func Run() Report {
 		"use a kernel with BPF ring-buffer support; permission errors require elevated privileges",
 	))
 
-	source, err := pathbpf.Open()
-	if err == nil {
-		err = source.Close()
-	}
-	report.Checks = append(report.Checks, checkFromError(
-		"load/attach",
-		"fentry+fexit/tcp_v4_connect, tp_btf/inet_sock_set_state, tp_btf/tcp_retransmit_skb",
-		err,
-		"rerun with sudo; if it still fails, inspect kernel lockdown and BPF policy",
-	))
+	state, probeErr := probeDaemon(socketPath)
+	report.Checks = append(report.Checks, loadAttachCheck(state, probeErr, func() error {
+		source, err := pathbpf.Open()
+		if err == nil {
+			err = source.Close()
+		}
+		return err
+	}))
 
 	return report
+}
+
+// daemonState is what dialing the daemon socket revealed.
+type daemonState int
+
+const (
+	daemonAbsent  daemonState = iota // no socket, or nothing listening on it
+	daemonRunning                    // something accepted the connection
+	daemonUnknown                    // the dial failed for another reason
+)
+
+// probeDaemon dials socketPath. Like the daemon's own stale-socket check, only
+// ENOENT and ECONNREFUSED mean no daemon is there; any other failure leaves
+// the question open.
+func probeDaemon(socketPath string) (daemonState, error) {
+	conn, err := net.DialTimeout("unix", socketPath, 2*time.Second)
+	if err == nil {
+		_ = conn.Close()
+	}
+	return classifyDial(err), err
+}
+
+func classifyDial(err error) daemonState {
+	switch {
+	case err == nil:
+		return daemonRunning
+	case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ECONNREFUSED), os.IsNotExist(err):
+		return daemonAbsent
+	default:
+		return daemonUnknown
+	}
+}
+
+// loadAttachCheck runs tryLoad only when no daemon is running. Loading and
+// closing the programs attaches and detaches the tcp_v4_connect hooks, which
+// updates the kernel trampoline; a connect already in flight on a live daemon
+// can then skip its exit hook and leave a stale metadata entry behind.
+func loadAttachCheck(state daemonState, probeErr error, tryLoad func() error) Check {
+	const detail = "fentry+fexit/tcp_v4_connect, tp_btf/inet_sock_set_state, tp_btf/tcp_retransmit_skb"
+	switch state {
+	case daemonRunning:
+		return Check{
+			Name:    "load/attach",
+			Detail:  "skipped: pathpulse run is active; stop it to test loading",
+			Skipped: true,
+		}
+	case daemonUnknown:
+		return Check{
+			Name:    "load/attach",
+			Detail:  fmt.Sprintf("skipped: could not determine whether pathpulse run is active: %v", probeErr),
+			Skipped: true,
+		}
+	}
+	return checkFromError(
+		"load/attach",
+		detail,
+		tryLoad(),
+		"rerun with sudo; if it still fails, inspect kernel lockdown and BPF policy",
+	)
 }
 
 func checkFromError(name, successDetail string, err error, hint string) Check {

@@ -234,6 +234,12 @@ Known V1 limitations:
 - only locally initiated TCP is covered;
 - cgroup-path enrichment races process exit;
 - metadata map capacity exhaustion becomes a counted miss;
+- metadata entries have no expiry: a skipped fexit or `TCP_CLOSE` hook (BPF
+  recursion protection, seen only under full preemption with heavy contention
+  while trampoline updates ran, or another tool updating the
+  `tcp_v4_connect` trampoline) can leave a stale entry. A later connection on
+  the same kernel socket pointer then inherits its identity and counts in
+  `metadata_insert_fail`; an inbound socket doing the same moves no counter;
 - NAT can change the on-wire tuple;
 - IPv4-mapped IPv6 must be explicitly tested before support is claimed;
 - retransmission is evidence, not root cause.

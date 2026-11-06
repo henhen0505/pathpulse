@@ -19,8 +19,8 @@ import (
 // established path and the retransmit-counter path are exercised), then
 // checks the eBPF pipeline's internal counters reconcile against what this
 // process actually observed. This is PROJECT_SCOPE.md's reconciliation
-// guarantee: every connect() this process makes must be accounted for,
-// either as a successfully emitted pair of events or as an explained loss.
+// guarantee: every connect() this process makes must be accounted for as an
+// emitted pair of events. Any insert failure or event gap fails the test.
 func runConnectionReconciliation(t *testing.T, n int) {
 	t.Helper()
 
@@ -132,20 +132,6 @@ func runConnectionReconciliation(t *testing.T, n int) {
 	}
 	if goConnectOutcome != n {
 		t.Errorf("go_connect_outcome = %d, want N = %d", goConnectOutcome, n)
-	}
-	if goConnectStarted != goConnectOutcome {
-		gap := int64(goConnectStarted) - int64(goConnectOutcome)
-		if gap < 0 {
-			gap = -gap
-		}
-		bound := metadataInsertFailDelta + outcomeDroppedDelta
-		if gap > bound {
-			t.Errorf("go_connect_started (%d) - go_connect_outcome (%d), gap %d exceeds delta(metadata_insert_fail)+delta(outcome_dropped) = %d; unexplained event loss",
-				goConnectStarted, goConnectOutcome, gap, bound)
-		} else {
-			t.Logf("go_connect_started (%d) != go_connect_outcome (%d), but gap %d is fully explained by delta(metadata_insert_fail)+delta(outcome_dropped) = %d",
-				goConnectStarted, goConnectOutcome, gap, bound)
-		}
 	}
 
 	if d := delta("connect_started_emitted"); d < int64(goConnectStarted) {

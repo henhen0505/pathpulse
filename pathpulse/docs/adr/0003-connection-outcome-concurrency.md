@@ -34,7 +34,27 @@ miss cannot prove eviction because pre-agent sockets, inbound sockets, and
 shutdown races also miss.
 
 Insertion uses `BPF_NOEXIST`. `EEXIST` is counted as a stale-entry collision and
-does not overwrite an attempt already being tracked.
+does not overwrite the existing entry. The kernel only enters `tcp_v4_connect`
+for a socket in `TCP_CLOSE` (`net/ipv4/af_inet.c`), so no live attempt can still
+be tracked for that pointer: an existing entry is stale, left by an earlier use of that pointer
+whose cleanup hook did not run. Because an entry is never expired, the hook
+that creates entries (fentry on `tcp_v4_connect`) must attach last, after every
+hook that completes or deletes them, and detach first.
+
+Paths that can still leave a stale entry, with no expiry to heal it:
+
+- A skipped fexit (the connect never completes the hook) or a skipped
+  `TCP_CLOSE` cleanup, for example from BPF recursion protection when the same
+  program is already active on that CPU (an interrupt nesting inside it, or,
+  under full preemption, another task preempted inside it). Observed only under
+  full preemption with heavy contention while trampoline updates ran; the same
+  load without updates gave 0. See the runbook, section 5. The per-program
+  recursion-miss counters in `/metrics` show only the skips that recursion
+  caused.
+- From source reading, not observed: a trampoline update by another tool or a
+  second daemon can make in-flight calls skip fexit.
+- An inbound (accepted) socket that reuses a stale pointer inherits the stale
+  identity and moves no counter (untested).
 
 ## Return-value semantics
 

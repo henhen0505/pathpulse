@@ -10,6 +10,9 @@ type Check struct {
 	Detail string
 	Hint   string
 	Passed bool
+	// Skipped marks a check that was deliberately not run. It is neither a
+	// pass nor a failure.
+	Skipped bool
 }
 
 type Report struct {
@@ -18,7 +21,7 @@ type Report struct {
 
 func (r Report) Ready() bool {
 	for _, check := range r.Checks {
-		if !check.Passed {
+		if !check.Passed && !check.Skipped {
 			return false
 		}
 	}
@@ -30,6 +33,8 @@ func (r Report) Render(w io.Writer) error {
 		status := "FAIL"
 		if check.Passed {
 			status = "PASS"
+		} else if check.Skipped {
+			status = "SKIP"
 		}
 		if _, err := fmt.Fprintf(w, "%-4s %-20s %s\n", status, check.Name, check.Detail); err != nil {
 			return err
