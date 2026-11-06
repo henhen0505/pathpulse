@@ -132,9 +132,13 @@ load numbers exist.
   crash.
 - **What a clean restart actually proves** (per `TestRestartBPFReattach`):
   BPF programs detach and re-attach across two `Open()`/`Close()` cycles
-  without a stale kernel object blocking the second load; the new instance's
-  counters start at zero (no leak from the previous run); shutdown of the
-  first instance completes within a bounded time (no hang).
+  without a stale kernel object blocking the second load; the new instance
+  inherits no state from the previous run (its `go_*` counters are zero
+  before it reads its first event, and its fresh ring buffer delivers none of
+  the previous instance's events); shutdown of the first instance completes
+  within a bounded time (no hang). `bpf_*` counters are not zero at startup
+  on a busy host: they count host-wide traffic from the moment the programs
+  attach.
 - **What it does NOT prove:** no data loss across the restart. There is no
   disk spool or state persistence (an explicit V2 candidate). Any events,
   in-flight windows, or queued batches from before the restart are gone --

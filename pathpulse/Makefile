@@ -1,4 +1,4 @@
-.PHONY: generate test test-race vet build build-collector build-bench check integration acceptance install install-collector
+.PHONY: generate test test-race vet build build-collector build-bench build-dial-helper check integration acceptance install install-collector
 
 generate:
 	go generate ./internal/bpf
@@ -28,13 +28,22 @@ build-bench:
 
 check: test test-race vet build
 
-integration: build
-	go test -c -tags=integration -o bin/pathpulse-integration ./test/integration
-	./bin/pathpulse-integration -test.v
+# Fixture exec'd by TestRetransmitAttribution. The integration binary looks
+# for it next to itself; building it here keeps the Go tool out of the
+# root-run test.
+build-dial-helper:
+	mkdir -p bin
+	go build -buildvcs=false -o bin/pathpulse-dial-helper ./test/integration/cmd/dial-helper
 
-acceptance: build
+# Build unprivileged, then run only the test binary as root
+# (docs/DEVELOPMENT.md). Do not run `sudo make integration`.
+integration: build build-dial-helper
+	go test -c -tags=integration -o bin/pathpulse-integration ./test/integration
+	sudo ./bin/pathpulse-integration -test.v
+
+acceptance: build build-dial-helper
 	go test -c -tags='integration,acceptance' -o bin/pathpulse-acceptance ./test/integration
-	./bin/pathpulse-acceptance -test.v
+	sudo ./bin/pathpulse-acceptance -test.v
 
 install: build
 	sudo deploy/install.sh

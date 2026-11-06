@@ -3,14 +3,16 @@
 package integration_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -115,17 +117,18 @@ func TestRetransmitAttribution(t *testing.T) {
 	addrB, cleanupB := lab.startListener(t, 18082)
 	defer cleanupB()
 
+	// The test runs as root, so it must not build the helper itself
+	// (docs/DEVELOPMENT.md: never run the Go tool as root); it uses the
+	// copy built unprivileged next to the test binary. Copy rather than
+	// link it: bin/ need not be on the temp dir's filesystem.
+	helper := findDialHelper(t)
 	tempDir := t.TempDir()
 	binA := filepath.Join(tempDir, "pp-dial-a")
 	binB := filepath.Join(tempDir, "pp-dial-b")
-
-	buildCmd := exec.Command("go", "build", "-o", binA, "./cmd/dial-helper")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build dial-helper: %v\n%s", err, out)
-	}
+	copyExecutable(t, helper, binA)
 	// The kernel derives comm from the exec'd filename (d_name), not the
 	// inode or argv[0], so one binary hard-linked under two names gives
-	// two openers distinct identities without building twice.
+	// two openers distinct identities.
 	if err := os.Link(binA, binB); err != nil {
 		t.Fatalf("hard link dial-helper as %s: %v", binB, err)
 	}
@@ -136,7 +139,8 @@ func TestRetransmitAttribution(t *testing.T) {
 	}
 	defer func() { _ = source.Close() }()
 
-	source.SetDeadline(time.Now().Add(25 * time.Second))
+	const observeFor = 25 * time.Second
+	source.SetDeadline(time.Now().Add(observeFor))
 
 	peerAddrA, peerPortA := splitHostPort(t, addrA)
 	peerAddrB, peerPortB := splitHostPort(t, addrB)
@@ -145,24 +149,21 @@ func TestRetransmitAttribution(t *testing.T) {
 		fmt.Sprintf("%s:%d", peerAddrB, peerPortB): "pp-dial-b",
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_ = exec.Command(binA, addrA).Run()
-	}()
-	go func() {
-		defer wg.Done()
-		_ = exec.Command(binB, addrB).Run()
-	}()
+	// Loss is applied only to the client's egress, so one connection
+	// retransmits only if its SYN or FIN is dropped (~75% per opener at
+	// 50% loss, ~56% for both). Each opener therefore dials repeatedly
+	// until stopped below; its own duration bound is only a backstop.
+	openerA := startOpener(t, binA, addrA, observeFor+5*time.Second)
+	openerB := startOpener(t, binB, addrB, observeFor+5*time.Second)
 
 	seenFrom := map[string]bool{"pp-dial-a": false, "pp-dial-b": false}
+	checked := 0
 	for !seenFrom["pp-dial-a"] || !seenFrom["pp-dial-b"] {
 		event, err := source.Read()
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("timed out waiting for retransmits from both openers under 50%% loss: pp-dial-a=%v pp-dial-b=%v",
-					seenFrom["pp-dial-a"], seenFrom["pp-dial-b"])
+				t.Fatalf("timed out waiting for retransmits from both openers under 50%% loss: pp-dial-a=%v pp-dial-b=%v (%s; %s)",
+					seenFrom["pp-dial-a"], seenFrom["pp-dial-b"], openerA.stop(), openerB.stop())
 			}
 			t.Fatalf("read event: %v", err)
 		}
@@ -182,11 +183,112 @@ func TestRetransmitAttribution(t *testing.T) {
 			t.Fatalf("retransmit event to %s (command %q) has RetransmitCount == 0", destKey, event.Command)
 		}
 		seenFrom[wantCommand] = true
+		checked++
 	}
 
-	// Both helpers exit on their own (one dial attempt, 15s internal
-	// timeout each) -- wait to confirm neither is left running.
-	wg.Wait()
+	// Both openers must still be dialing now. One that exited early
+	// (crash, bad arguments) would mean the two were not running
+	// concurrently for the whole observation window.
+	for _, o := range []*opener{openerA, openerB} {
+		if status := o.stop(); !o.killed {
+			t.Errorf("opener exited before the test stopped it: %s", status)
+		}
+	}
+	t.Logf("checked %d retransmit events; each was attributed to the opener that owns its destination", checked)
+}
+
+// dialHelperName is the file name the dial-helper fixture is built to,
+// next to the integration test binary (see docs/DEVELOPMENT.md and the
+// Makefile's integration target).
+const dialHelperName = "pathpulse-dial-helper"
+
+// dialHelperEnv overrides where the dial-helper binary is found, for runs
+// where the test binary does not sit next to it.
+const dialHelperEnv = "PATHPULSE_DIAL_HELPER"
+
+// findDialHelper returns the path of the prebuilt dial-helper binary. A
+// missing helper is a setup error and fails the test rather than skipping
+// it, so the attribution check cannot silently drop out of the suite.
+func findDialHelper(t *testing.T) string {
+	t.Helper()
+	path := os.Getenv(dialHelperEnv)
+	if path == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("locate the test binary to find %s next to it: %v", dialHelperName, err)
+		}
+		path = filepath.Join(filepath.Dir(exe), dialHelperName)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("dial-helper binary not found: %v\n"+
+			"Build it unprivileged next to the test binary first:\n"+
+			"  go build -buildvcs=false -o bin/%s ./test/integration/cmd/dial-helper\n"+
+			"(`make integration` does this), or set %s to its path.",
+			err, dialHelperName, dialHelperEnv)
+	}
+	return path
+}
+
+func copyExecutable(t *testing.T, src, dst string) {
+	t.Helper()
+	in, err := os.Open(src)
+	if err != nil {
+		t.Fatalf("open %s: %v", src, err)
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
+	if err != nil {
+		t.Fatalf("create %s: %v", dst, err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		t.Fatalf("copy %s to %s: %v", src, dst, err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatalf("close %s: %v", dst, err)
+	}
+}
+
+// opener is one running dial-helper process; its comm is its file name.
+type opener struct {
+	comm    string
+	cmd     *exec.Cmd
+	stderr  bytes.Buffer
+	stopped bool
+	killed  bool // still running when stop killed it
+	waitErr error
+}
+
+func startOpener(t *testing.T, bin, addr string, maxDuration time.Duration) *opener {
+	t.Helper()
+	o := &opener{comm: filepath.Base(bin)}
+	o.cmd = exec.Command(bin, addr, maxDuration.String())
+	o.cmd.Stderr = &o.stderr
+	if err := o.cmd.Start(); err != nil {
+		t.Fatalf("start opener %s: %v", o.comm, err)
+	}
+	t.Cleanup(func() { o.stop() })
+	return o
+}
+
+// stop kills and reaps the opener (idempotent) and describes how it ended.
+// Killing an opener that already exited does not change its wait status,
+// so killed is true only if it was still running.
+func (o *opener) stop() string {
+	if !o.stopped {
+		o.stopped = true
+		_ = o.cmd.Process.Kill()
+		o.waitErr = o.cmd.Wait()
+		var exitErr *exec.ExitError
+		if errors.As(o.waitErr, &exitErr) {
+			ws, ok := exitErr.Sys().(syscall.WaitStatus)
+			o.killed = ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
+		}
+	}
+	if o.killed {
+		return o.comm + ": was still dialing"
+	}
+	return fmt.Sprintf("%s: exited on its own (%v), stderr: %q", o.comm, o.waitErr, o.stderr.String())
 }
 
 // TestBadEdgeRanksFirst is the MVP exit criterion from PROJECT_SCOPE.md:

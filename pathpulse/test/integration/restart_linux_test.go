@@ -4,7 +4,12 @@ package integration_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
+	"net/netip"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,9 +25,20 @@ import (
 //
 //	(a) BPF programs detach and re-attach across two Open()/Close() cycles
 //	    without a stale kernel object or pinned map blocking the second load.
-//	(b) The second instance's fresh counters reflect only post-restart traffic,
-//	    not leftover counts from instance one (which would indicate a
-//	    process-level or kernel-level leak).
+//	(b) The second instance inherits no state from instance one, checked two
+//	    ways that hold no matter what else on the host is dialing:
+//	    - process level: instance two's go_* counters are all zero before
+//	      its Run starts. Nothing can have been processed yet at that point,
+//	      so a nonzero value can only be carried over.
+//	    - kernel level: instance one dials a marker address that nothing
+//	      else uses. Instance two's source is then read directly, before its
+//	      engine starts, until instance two's own marker connect arrives.
+//	      No instance-one marker event may come first. The ring buffer is
+//	      FIFO, so a record left over from instance one would be delivered
+//	      ahead of anything instance two produced.
+//	    bpf_* counters are not part of this check: they count host-wide
+//	    traffic from the moment the programs attach, so they are rarely
+//	    zero at startup on a real host.
 //	(c) Shutdown of instance one completes within a bounded time (no hang),
 //	    matching ADR 0005's shutdown-sequence guarantees.
 //
@@ -32,6 +48,10 @@ import (
 // and fresh counters. That is expected V1 behavior, not a bug.
 func TestRestartBPFReattach(t *testing.T) {
 	const shutdownTimeout = 5 * time.Second
+
+	// Each instance dials its own marker address. Only this test dials them,
+	// so an event's destination says which instance generated it.
+	marker1, marker2 := reserveTwoLoopbackAddrs(t)
 
 	// --- Instance 1: open, run, observe traffic, shut down cleanly ---
 
@@ -62,12 +82,7 @@ func TestRestartBPFReattach(t *testing.T) {
 	}
 
 	// Generate loopback connections (refused is fine; BPF sees the attempt).
-	for i := 0; i < 5; i++ {
-		c, dialErr := net.DialTimeout("tcp", "127.0.0.1:1", 100*time.Millisecond)
-		if dialErr == nil {
-			c.Close()
-		}
-	}
+	dialN(marker1.String(), 5)
 
 	comm := selfCommand()
 	observed1 := waitForMatchingEvents(t, sub1, comm, 1, 15*time.Second, "instance 1")
@@ -105,20 +120,36 @@ func TestRestartBPFReattach(t *testing.T) {
 		t.Fatalf("open eBPF source (instance 2, re-attach after clean detach): %v", err)
 	}
 
+	// Kernel-level carry-over check, read straight from the source before
+	// the engine owns it (an engine reader would consume leftovers before
+	// a subscriber could see them).
+	if msg := checkNoCarryOver(source2, comm, marker1, marker2, 10*time.Second); msg != "" {
+		source2.Close()
+		t.Fatalf("instance 2: %s", msg)
+	}
+	// readerG treats a deadline error as retryable, so clear it before the
+	// engine starts reading.
+	source2.SetDeadline(time.Time{})
+
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	enricher2 := enrich.NewCachingEnricher(&noopResolver{}, 60*time.Second, 100)
 	engine2 := agent.NewEngine(source2, enricher2, 5*time.Second, aggregate.DefaultMaxEdges)
+
+	// Process-level carry-over check. Taken before Run starts: until then no
+	// goroutine reads the source, so host traffic cannot move these counters
+	// and any nonzero go_* value would be state inherited from instance 1.
+	// (No race on startedAt either: Run, its only writer, has not started.)
+	for name, value := range engine2.HealthSnapshot().CounterMap() {
+		if strings.HasPrefix(name, "go_") && value != 0 {
+			source2.Close()
+			t.Fatalf("instance 2: %s=%d before Run, want 0 (state carried over from instance 1)", name, value)
+		}
+	}
 
 	engineDone2 := make(chan error, 1)
 	go func() { engineDone2 <- engine2.Run(ctx2) }()
 
 	waitReady(t, engine2, 5*time.Second, "instance 2")
-
-	// Fresh engine counters must start at zero — no leak from instance 1.
-	snap2pre := engine2.HealthSnapshot()
-	if snap2pre.EventsProcessed != 0 {
-		t.Fatalf("instance 2: EventsProcessed=%d at startup, want 0 (counter leak)", snap2pre.EventsProcessed)
-	}
 
 	sub2, unsub2, err := engine2.Subscribe(ctx2)
 	if err != nil {
@@ -129,12 +160,7 @@ func TestRestartBPFReattach(t *testing.T) {
 	}
 
 	// Generate new loopback connections for the restarted instance.
-	for i := 0; i < 5; i++ {
-		c, dialErr := net.DialTimeout("tcp", "127.0.0.1:1", 100*time.Millisecond)
-		if dialErr == nil {
-			c.Close()
-		}
-	}
+	dialN(marker2.String(), 5)
 
 	observed2 := waitForMatchingEvents(t, sub2, comm, 1, 15*time.Second, "instance 2")
 	t.Logf("instance 2: observed %d events from %q", observed2, comm)
@@ -163,6 +189,73 @@ func TestRestartBPFReattach(t *testing.T) {
 		t.Fatalf("close source (instance 2): %v", err)
 	}
 	t.Log("instance 2: shut down cleanly")
+}
+
+// reserveTwoLoopbackAddrs returns two distinct loopback addresses with
+// nothing listening on them. Both listeners are held open together so the
+// kernel cannot hand out the same port twice, then closed so a dial is
+// refused immediately (BPF still sees the connect attempt).
+func reserveTwoLoopbackAddrs(t *testing.T) (netip.AddrPort, netip.AddrPort) {
+	t.Helper()
+	l1, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	l2, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		l1.Close()
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	a1, a2 := unmapped(l1.Addr()), unmapped(l2.Addr())
+	l1.Close()
+	l2.Close()
+	return a1, a2
+}
+
+// unmapped returns addr in the 4-byte form pathbpf.Event.Destination uses,
+// so the two compare equal with ==.
+func unmapped(addr net.Addr) netip.AddrPort {
+	ap := addr.(*net.TCPAddr).AddrPort()
+	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+}
+
+func dialN(addr string, n int) {
+	for i := 0; i < n; i++ {
+		c, err := net.DialTimeout("tcp4", addr, 100*time.Millisecond)
+		if err == nil {
+			c.Close()
+		}
+	}
+}
+
+// checkNoCarryOver dials newMarker once and reads source until this
+// process's connect to newMarker arrives. Any event from this process to
+// oldMarker read before then can only be a record left over from a previous
+// instance. Returns "" on success, else a failure description. Events from
+// other processes are ignored, so background host traffic cannot affect
+// the result.
+func checkNoCarryOver(source *pathbpf.Source, comm string, oldMarker, newMarker netip.AddrPort, timeout time.Duration) string {
+	source.SetDeadline(time.Now().Add(timeout))
+	dialN(newMarker.String(), 1)
+	for {
+		event, err := source.Read()
+		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return fmt.Sprintf("own marker connect to %s not observed within %v", newMarker, timeout)
+			}
+			return fmt.Sprintf("read event: %v", err)
+		}
+		if event.Command != comm {
+			continue
+		}
+		switch event.Destination {
+		case oldMarker:
+			return fmt.Sprintf("received a %s event for instance 1's marker %s before its own marker (state carried over from instance 1)",
+				event.Kind, oldMarker)
+		case newMarker:
+			return ""
+		}
+	}
 }
 
 // waitReady polls engine.Ready() until it returns true or the timeout expires.

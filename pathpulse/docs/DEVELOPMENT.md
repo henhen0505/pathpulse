@@ -44,12 +44,19 @@ go vet ./...
 CGO_ENABLED=0 go build -trimpath -o bin/pathpulse ./cmd/pathpulse
 ```
 
-Run the privileged integration binary without invoking the Go tool as root:
+Run the privileged integration binary without invoking the Go tool as root.
+Build the test binary and the dial-helper fixture it execs unprivileged, then
+run only the test binary with `sudo`, from the repository root:
 
 ```bash
+go build -buildvcs=false -o bin/pathpulse-dial-helper ./test/integration/cmd/dial-helper
 go test -c -tags=integration -o bin/pathpulse-integration ./test/integration
 sudo ./bin/pathpulse-integration -test.v
 ```
+
+The test binary looks for `pathpulse-dial-helper` in its own directory;
+set `PATHPULSE_DIAL_HELPER` to override that. `make integration` runs the
+same steps (it calls `sudo` itself, so run it as your normal user).
 
 ## First real event
 
