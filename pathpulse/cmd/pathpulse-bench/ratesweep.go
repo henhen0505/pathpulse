@@ -94,6 +94,10 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		}
 	}
 
+	if err := validateRateSweepConfig(cfg); err != nil {
+		return err
+	}
+
 	if cfg.Target == "" {
 		addr, stop, err := startSelfTarget()
 		if err != nil {
@@ -243,9 +247,8 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	gen := newRateGenerator(cfg.Target)
-	genCtx, cancelGen := context.WithCancel(ctx)
-	defer cancelGen()
-	go gen.Run(genCtx, rate)
+	stopGen := startDialer(ctx, func(c context.Context) { gen.Run(c, rate) })
+	defer stopGen()
 
 	select {
 	case <-time.After(cfg.Warmup):
@@ -344,6 +347,9 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	if samplerErr != nil {
 		return runResult{}, fmt.Errorf("top sample: %w", samplerErr)
 	}
+	if len(cpuSamples) == 0 || len(rssSamples) == 0 {
+		return runResult{}, fmt.Errorf("no samples collected (cpu=%d rss=%d) in a %v steady phase", len(cpuSamples), len(rssSamples), cfg.Steady)
+	}
 
 	attemptsAtEnd, errsAtEnd := gen.Snapshot()
 	postMetrics, err := fetchMetrics(client, cfg.MetricsAddr)
@@ -357,8 +363,10 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	case <-time.After(cfg.Cooldown):
 	case <-ctx.Done():
 	}
-	cancelGen()
-	gen.Wait(5 * time.Second)
+	stopGen()
+	if !gen.Wait(5 * time.Second) {
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: dials still in flight after 5s drain timeout\n", rate, runIndex)
+	}
 
 	generatorN := attemptsAtEnd - attemptsAtStart
 	dialErrors := errsAtEnd - errsAtStart
@@ -402,6 +410,55 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		BPFKernelMemSource:       bpfSource,
 		BPFKernelMemWarning:      bpfWarning,
 	}, nil
+}
+
+// minSteady and minWarmup are the shortest measured and warmup phases the
+// commands accept; shorter phases give too few 1s samples for the CPU and
+// RSS percentiles to mean anything. Package vars so tests can run short
+// phases.
+var (
+	minSteady = 5 * time.Second
+	minWarmup = 1 * time.Second
+)
+
+func requirePositive(flagName string, values []int) error {
+	for _, v := range values {
+		if v <= 0 {
+			return fmt.Errorf("%s: value %d must be greater than 0", flagName, v)
+		}
+	}
+	return nil
+}
+
+func requireRange(flagName string, v, lo, hi int) error {
+	if v < lo || v > hi {
+		return fmt.Errorf("%s: %d is outside %d..%d", flagName, v, lo, hi)
+	}
+	return nil
+}
+
+func requireAtLeast(flagName string, v, floor time.Duration) error {
+	if v < floor {
+		return fmt.Errorf("%s: %v is below the minimum %v", flagName, v, floor)
+	}
+	return nil
+}
+
+// validateRateSweepConfig checks a fully resolved (post --quick) config.
+func validateRateSweepConfig(cfg rateSweepConfig) error {
+	if err := requirePositive("--rates", cfg.Rates); err != nil {
+		return err
+	}
+	if cfg.Repeats < 1 {
+		return fmt.Errorf("--repeats: %d must be at least 1", cfg.Repeats)
+	}
+	if err := requireAtLeast("--warmup", cfg.Warmup, minWarmup); err != nil {
+		return err
+	}
+	if err := requireAtLeast("--steady", cfg.Steady, minSteady); err != nil {
+		return err
+	}
+	return requireAtLeast("--cooldown", cfg.Cooldown, 0)
 }
 
 func intsToCSV(values []int) string {

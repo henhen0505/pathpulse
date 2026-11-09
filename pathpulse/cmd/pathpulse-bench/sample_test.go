@@ -38,6 +38,8 @@ func TestPercentile(t *testing.T) {
 		{"all equal", []float64{2, 2, 2, 2}, 95, 2},
 		{"negative values", []float64{-3, -1, -2}, 50, -2},
 		{"p above 100 clamps to max", []float64{1, 2, 3}, 150, 3},
+		{"p below 0 clamps to min", []float64{1, 2, 3}, -50, 1},
+		{"p far above 100 clamps to max", []float64{1, 2, 3}, 1e9, 3},
 	}
 
 	for _, tt := range tests {
@@ -124,6 +126,9 @@ func TestMedianUint64(t *testing.T) {
 		{"two truncates", []uint64{1, 2}, 1},
 		{"zeros", []uint64{0, 0, 0}, 0},
 		{"rss-scale values", []uint64{10 * gib, 8 * gib}, 9 * gib},
+		{"near max does not overflow", []uint64{math.MaxUint64 - 1, math.MaxUint64 - 3}, math.MaxUint64 - 2},
+		{"max pair", []uint64{math.MaxUint64, math.MaxUint64}, math.MaxUint64},
+		{"max with small", []uint64{0, math.MaxUint64}, math.MaxUint64 / 2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

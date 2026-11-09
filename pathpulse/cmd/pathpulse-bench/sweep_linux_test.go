@@ -28,21 +28,6 @@ func skipIfShort(t *testing.T) {
 	}
 }
 
-// skipUnderRaceGeneratorWait skips tests that drive runRatePoint through to
-// gen.Wait while the race detector is on. runRatePoint cancels the
-// generator's context and calls gen.Wait (ratesweep.go:360-361) without
-// waiting for the `go gen.Run(...)` goroutine (ratesweep.go:248) to return,
-// so Run's wg.Add (generator.go:46) can run concurrently with wg.Wait
-// (generator.go:67). The detector flags it intermittently, and the same
-// interleaving can panic with "sync: WaitGroup is reused before previous
-// Wait has returned" even without -race. Remove once that is fixed.
-func skipUnderRaceGeneratorWait(t *testing.T) {
-	t.Helper()
-	if raceEnabled {
-		t.Skip("known race: rateGenerator.Run's wg.Add vs Wait in runRatePoint (generator.go:46/67, ratesweep.go:360-361)")
-	}
-}
-
 func selfTarget(t *testing.T) string {
 	t.Helper()
 	addr, stop, err := startSelfTarget()
@@ -110,7 +95,6 @@ func checkRunSamples(t *testing.T, res runResult) {
 // excluded.
 func TestRunRatePointAccounting(t *testing.T) {
 	skipIfShort(t)
-	skipUnderRaceGeneratorWait(t)
 	fakePATH(t, map[string]string{}) // no bpftool: BPF memory source is deterministic
 	target := selfTarget(t)
 	host, port := splitTarget(t, target)
@@ -191,7 +175,6 @@ func TestRunRatePointAccounting(t *testing.T) {
 
 func TestRunRatePointContamination(t *testing.T) {
 	skipIfShort(t)
-	skipUnderRaceGeneratorWait(t)
 	fakePATH(t, map[string]string{})
 	target := selfTarget(t)
 	host, port := splitTarget(t, target)
@@ -283,6 +266,19 @@ func TestRunRatePointAgentExits(t *testing.T) {
 	}
 }
 
+func TestRunRatePointNoSamples(t *testing.T) {
+	target := selfTarget(t)
+	healthyTop := func(int) fakeReply { return okReply(topBody(1_000)) }
+	d := newFakeDaemon(t, script(t, "metrics", okReply(map[string]uint64{}), okReply(map[string]uint64{})), healthyTop)
+	cfg := quickRateConfig(d, target)
+	cfg.Steady = 0
+
+	_, err := runRatePoint(context.Background(), cfg, 100, 0, target)
+	if err == nil || !strings.Contains(err.Error(), "no samples") {
+		t.Fatalf("runRatePoint error = %v, want a no samples error", err)
+	}
+}
+
 func TestRunRatePointSetupErrors(t *testing.T) {
 	target := selfTarget(t)
 	down := httptest.NewServer(http.NotFoundHandler())
@@ -345,7 +341,7 @@ func TestRunRatePointSetupErrors(t *testing.T) {
 // the JSON report file.
 func TestRateSweepCmdReport(t *testing.T) {
 	skipIfShort(t)
-	skipUnderRaceGeneratorWait(t)
+	shortPhases(t)
 	fakePATH(t, map[string]string{}) // no getconf (CLK_TCK falls back to 100), no bpftool
 
 	// bpf_ring_reserve_failed rises by 1 between every pre/post pair.
@@ -466,6 +462,30 @@ func TestRunCardinalityPoint(t *testing.T) {
 	}
 	waitAccepts(t, acceptedA, 1, "target a")
 	waitAccepts(t, acceptedB, 1, "target b")
+}
+
+func TestRunCardinalityPointCanceledMidList(t *testing.T) {
+	skipIfShort(t)
+	dead := closedAddr(t)
+	targets := make([]string, 10000)
+	for i := range targets {
+		targets[i] = dead
+	}
+	d := newFakeDaemon(t, script(t, "metrics", okReply(map[string]uint64{}), okReply(map[string]uint64{})), nil)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 10000 targets at 2000/s would take 5s; a 1.5s hold cancels the dialer
+	// well before the list is exhausted.
+	res, err := runCardinalityPoint(context.Background(), client, d.URL(), os.Getpid(), 100, targets, 2000, 1500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("runCardinalityPoint: %v", err)
+	}
+	if res.GeneratorN == 0 || res.GeneratorN >= uint64(len(targets)) {
+		t.Fatalf("GeneratorN = %d, want in (0, %d): the dialer should have been cancelled mid-list", res.GeneratorN, len(targets))
+	}
+	if res.GeneratorDialErrors != res.GeneratorN {
+		t.Errorf("GeneratorDialErrors = %d, want %d (every dial hits a closed port and must be drained before counting)", res.GeneratorDialErrors, res.GeneratorN)
+	}
 }
 
 func TestRunCardinalityPointErrors(t *testing.T) {

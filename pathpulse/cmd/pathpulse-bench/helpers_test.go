@@ -225,3 +225,12 @@ func waitAccepts(t *testing.T, ch <-chan struct{}, n int, what string) {
 		}
 	}
 }
+
+// shortPhases lowers the steady/warmup floors for the duration of the test,
+// so command-level tests can run sub-second phases.
+func shortPhases(t *testing.T) {
+	t.Helper()
+	oldSteady, oldWarmup := minSteady, minWarmup
+	minSteady, minWarmup = time.Millisecond, time.Millisecond
+	t.Cleanup(func() { minSteady, minWarmup = oldSteady, oldWarmup })
+}

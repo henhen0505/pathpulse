@@ -244,3 +244,85 @@ func TestStartSelfTarget(t *testing.T) {
 		t.Logf("dial after stop failed with %v (expected a refusal)", err)
 	}
 }
+
+// TestDialerStartStopWaitStress repeats the start / cancel / stop / Wait
+// sequence the sweep callers use, with a rate high enough that Run's ticker
+// is firing when cancel arrives. Before startDialer, this sequence made
+// WaitGroup.Add race WaitGroup.Wait (a panic without -race, a data race
+// report with it). PATHPULSE_BENCH_STRESS overrides the default duration.
+func TestDialerStartStopWaitStress(t *testing.T) {
+	budget := 2 * time.Second
+	if v := os.Getenv("PATHPULSE_BENCH_STRESS"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			t.Fatalf("PATHPULSE_BENCH_STRESS=%q: %v", v, err)
+		}
+		budget = d
+	} else if testing.Short() {
+		budget = 300 * time.Millisecond
+	}
+	dead := closedAddr(t)
+	targets := make([]string, 5000)
+	for i := range targets {
+		targets[i] = dead
+	}
+
+	deadline := time.Now().Add(budget)
+	iterations := 0
+	for time.Now().Before(deadline) {
+		var run func(context.Context)
+		var wait func(time.Duration) bool
+		if iterations%2 == 0 {
+			g := newRateGenerator(dead)
+			run = func(c context.Context) { g.Run(c, 20000) }
+			wait = g.Wait
+		} else {
+			d := newCyclicDialer(targets)
+			run = func(c context.Context) { d.Run(c, 20000) }
+			wait = d.Wait
+		}
+		stop := startDialer(context.Background(), run)
+		time.Sleep(time.Millisecond)
+		stop()
+		stop() // idempotent
+		if !wait(10 * time.Second) {
+			t.Fatalf("iteration %d: dials did not drain within 10s", iterations)
+		}
+		iterations++
+	}
+	t.Logf("%d start/stop/wait iterations in %v", iterations, budget)
+}
+
+func TestStartDialerStopWaitsForRun(t *testing.T) {
+	var returned bool
+	stop := startDialer(context.Background(), func(ctx context.Context) {
+		<-ctx.Done()
+		time.Sleep(50 * time.Millisecond)
+		returned = true
+	})
+	stop()
+	if !returned {
+		t.Fatal("stop returned before run did")
+	}
+}
+
+func TestWaitReportsDrained(t *testing.T) {
+	g := newRateGenerator("127.0.0.1:1")
+	if !g.Wait(time.Second) {
+		t.Error("Wait on an idle generator = false, want true")
+	}
+	g.wg.Add(1)
+	if g.Wait(30 * time.Millisecond) {
+		t.Error("Wait with a stuck dial = true, want false")
+	}
+	g.wg.Done()
+	d := newCyclicDialer(nil)
+	d.wg.Add(1)
+	if d.Wait(30 * time.Millisecond) {
+		t.Error("cyclicDialer.Wait with a stuck dial = true, want false")
+	}
+	d.wg.Done()
+	if !d.Wait(time.Second) {
+		t.Error("cyclicDialer.Wait after drain = false, want true")
+	}
+}

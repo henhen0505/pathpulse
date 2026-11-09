@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"time"
 
@@ -27,7 +28,7 @@ func fetchMetrics(client *http.Client, baseURL string) (map[string]uint64, error
 	if err != nil {
 		return nil, fmt.Errorf("GET /metrics: %w", err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET /metrics: status %s", resp.Status)
 	}
@@ -44,7 +45,7 @@ func fetchTop(client *http.Client, baseURL string, window time.Duration) (topRes
 	if err != nil {
 		return topResponse{}, fmt.Errorf("GET /api/v1/top: %w", err)
 	}
-	defer resp.Body.Close()
+	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return topResponse{}, fmt.Errorf("GET /api/v1/top: status %s", resp.Status)
 	}
@@ -175,4 +176,12 @@ func subtractFloor(a, b uint64) uint64 {
 		return 0
 	}
 	return a - b
+}
+
+// drainAndClose reads what is left of body (bounded) before closing, so the
+// HTTP client can reuse the connection instead of opening a new one per
+// request.
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 1<<20))
+	_ = body.Close()
 }

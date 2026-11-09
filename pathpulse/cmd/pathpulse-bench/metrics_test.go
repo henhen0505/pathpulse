@@ -2,10 +2,12 @@ package main
 
 import (
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -415,5 +417,45 @@ func TestTopSamplerPollErrorLeavesStateIntact(t *testing.T) {
 	}
 	if got, want := s.Finish(), uint64((50-40)+6); got != want {
 		t.Errorf("Finish() = %d, want %d", got, want)
+	}
+}
+
+// Responses with trailing bytes past the JSON value must still leave the
+// connection reusable: the client drains the body before closing it.
+func TestFetchReusesConnection(t *testing.T) {
+	padding := strings.Repeat(" ", 64<<10)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"a":1}` + padding))
+	})
+	mux.HandleFunc("/api/v1/top", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"window":{"start_ns":1,"end_ns":2},"ranked":[]}` + padding))
+	})
+	srv := httptest.NewUnstartedServer(mux)
+	var mu sync.Mutex
+	newConns := 0
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			mu.Lock()
+			newConns++
+			mu.Unlock()
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	client := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+
+	for i := 0; i < 3; i++ {
+		if _, err := fetchMetrics(client, srv.URL); err != nil {
+			t.Fatalf("fetchMetrics: %v", err)
+		}
+		if _, err := fetchTop(client, srv.URL, 5*time.Second); err != nil {
+			t.Fatalf("fetchTop: %v", err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if newConns != 1 {
+		t.Errorf("%d connections opened for 6 requests, want 1 (bodies not drained?)", newConns)
 	}
 }

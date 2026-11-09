@@ -60,16 +60,46 @@ func (g *rateGenerator) Run(ctx context.Context, ratePerSec int) {
 // Wait blocks until every dial goroutine started before cancellation has
 // returned, or timeout elapses first -- whichever comes first, so shutdown
 // is always bounded even if a handful of dials are stuck against a dead
-// target.
-func (g *rateGenerator) Wait(timeout time.Duration) {
+// target. It reports whether every dial finished (true) or the timeout hit
+// first (false). It must only be called after Run has returned: Run adds
+// to the WaitGroup, and an Add racing a Wait is a misuse that can panic.
+func (g *rateGenerator) Wait(timeout time.Duration) (drained bool) {
+	return waitGroupTimeout(&g.wg, timeout)
+}
+
+func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 	done := make(chan struct{})
 	go func() {
-		g.wg.Wait()
+		wg.Wait()
 		close(done)
 	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	select {
 	case <-done:
-	case <-time.After(timeout):
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// startDialer runs run(ctx) in a goroutine and returns an idempotent stop
+// that cancels ctx and blocks until run has returned. Callers must stop
+// before calling Wait on the generator so that Run's WaitGroup Adds have all
+// happened before Wait starts.
+func startDialer(ctx context.Context, run func(ctx context.Context)) (stop func()) {
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		run(runCtx)
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cancel()
+			<-done
+		})
 	}
 }
 
@@ -145,16 +175,11 @@ func (d *cyclicDialer) Run(ctx context.Context, ratePerSec int) {
 	}
 }
 
-func (d *cyclicDialer) Wait(timeout time.Duration) {
-	done := make(chan struct{})
-	go func() {
-		d.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(timeout):
-	}
+// Wait has the same contract as rateGenerator.Wait: it reports whether every
+// dial finished before timeout, and must only be called after Run has
+// returned.
+func (d *cyclicDialer) Wait(timeout time.Duration) (drained bool) {
+	return waitGroupTimeout(&d.wg, timeout)
 }
 
 func (d *cyclicDialer) Snapshot() (attempts, errs uint64) {

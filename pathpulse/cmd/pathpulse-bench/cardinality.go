@@ -48,6 +48,9 @@ func runCardinalitySweepCmd(ctx context.Context, args []string) error {
 	if !flagWasSet(flags, "cardinalities") && *quick {
 		cardinalities = []int{2000, 5000}
 	}
+	if err := validateCardinalityFlags(cardinalities, *rate, *basePort, *numIPs, *hold); err != nil {
+		return err
+	}
 
 	metricsBase := strings.TrimRight(*metricsAddr, "/")
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -203,9 +206,8 @@ func runCardinalityPoint(ctx context.Context, client *http.Client, metricsBase s
 	}
 
 	dialer := newCyclicDialer(targets)
-	dialCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go dialer.Run(dialCtx, rate)
+	stopDialer := startDialer(ctx, func(c context.Context) { dialer.Run(c, rate) })
+	defer stopDialer()
 
 	var rssSamples []uint64
 	var rssPeak uint64
@@ -229,9 +231,14 @@ func runCardinalityPoint(ctx context.Context, client *http.Client, metricsBase s
 		}
 	}
 	ticker.Stop()
+	if len(rssSamples) == 0 {
+		return cardinalityPointResult{}, fmt.Errorf("no rss samples collected in a %v hold", hold)
+	}
 
-	cancel()
-	dialer.Wait(5 * time.Second)
+	stopDialer()
+	if !dialer.Wait(5 * time.Second) {
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: dials still in flight after 5s drain timeout\n")
+	}
 
 	postMetrics, err := fetchMetrics(client, metricsBase)
 	if err != nil {
@@ -320,4 +327,22 @@ func buildDestinationList(numIPs, basePort, n int) []string {
 		}
 	}
 	return out
+}
+
+// validateCardinalityFlags checks the resolved (post --quick) flag values
+// before anything touches the network or sizes a slice from them.
+func validateCardinalityFlags(cardinalities []int, rate, basePort, numIPs int, hold time.Duration) error {
+	if err := requirePositive("--cardinalities", cardinalities); err != nil {
+		return err
+	}
+	if rate < 0 {
+		return fmt.Errorf("--rate: %d must not be negative (0 auto-selects)", rate)
+	}
+	if err := requireRange("--base-port", basePort, 1, 65535); err != nil {
+		return err
+	}
+	if err := requireRange("--num-ips", numIPs, 1, 255); err != nil {
+		return err
+	}
+	return requireAtLeast("--hold", hold, 0)
 }
