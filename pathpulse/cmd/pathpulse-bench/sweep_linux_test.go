@@ -94,34 +94,54 @@ func checkRunSamples(t *testing.T, res runResult) {
 	}
 }
 
-// TestRunRatePointAccounting pins the event-loss formula documented in
-// accounting.go:
+// counterSet builds one scripted /metrics body for the run sequence.
+func counterSet(started, outcome, retransmit, ringFail, outcomeDropped, queueOverflow, processed, insertOk, insertFail uint64) map[string]uint64 {
+	return allCounters(map[string]uint64{
+		"bpf_connect_started_emitted": started,
+		"bpf_outcome_emitted":         outcome,
+		"bpf_retransmit_emitted":      retransmit,
+		"bpf_ring_reserve_failed":     ringFail,
+		"bpf_outcome_dropped":         outcomeDropped,
+		"go_queue_overflow":           queueOverflow,
+		"go_events_processed":         processed,
+		"bpf_metadata_insert_ok":      insertOk,
+		"bpf_metadata_insert_fail":    insertFail,
+	})
+}
+
+// risingMetrics serves a daemon whose connect_started counter climbs for the
+// first few reads and whose other counters never move, so the event-loss
+// denominator is positive and the drain is immediately stable.
+func risingMetrics(call int) fakeReply {
+	return okReply(allCounters(map[string]uint64{"bpf_connect_started_emitted": 10 * uint64(min(call, 3))}))
+}
+
+// TestRunRatePointAccounting pins the run sequence and the loss items. The
+// scripted /metrics reads, in the order the run must take them, are:
+//
+//	0 idle start, 1 outer pre, 2 inner pre, 3 inner post,
+//	4 and 5 drain polls (go_events_processed unchanged), 6 outer post.
+//
+// The legacy unexplained formula still reads the inner bracket:
 //
 //	total_explained = d(bpf_ring_reserve_failed) + d(go_queue_overflow)
 //	unexplained     = max(0, generator_n - observed_attempts - total_explained)
-//
-// with bpf_metadata_insert_fail and bpf_outcome_dropped reported but
-// excluded.
 func TestRunRatePointAccounting(t *testing.T) {
 	skipIfShort(t)
+	fastSequence(t)
 	fakePATH(t, map[string]string{}) // no bpftool: BPF memory source is deterministic
 	target := selfTarget(t)
 	host, port := splitTarget(t, target)
 
-	pre := allCounters(map[string]uint64{
-		"bpf_ring_reserve_failed":  10,
-		"go_queue_overflow":        5,
-		"bpf_metadata_insert_fail": 3,
-		"bpf_outcome_dropped":      7,
-		"go_events_processed":      1000,
-	})
-	post := allCounters(map[string]uint64{
-		"bpf_ring_reserve_failed":  13,
-		"go_queue_overflow":        9,
-		"bpf_metadata_insert_fail": 100,
-		"bpf_outcome_dropped":      50,
-		"go_events_processed":      9000,
-	})
+	//                              started outcome retrans ring drop queue processed ok  fail
+	idleStart := counterSet(100, 50, 4, 1, 2, 3, 150, 100, 0)
+	outerPre := counterSet(102, 50, 4, 1, 2, 3, 156, 100, 0)
+	innerPre := counterSet(110, 54, 5, 1, 2, 3, 160, 108, 0)
+	innerPost := counterSet(210, 150, 9, 4, 4, 7, 330, 205, 5)
+	drain1 := counterSet(210, 150, 9, 4, 4, 7, 340, 205, 5)
+	drain2 := counterSet(210, 150, 9, 4, 4, 7, 340, 205, 5)
+	outerPost := counterSet(215, 155, 10, 5, 6, 8, 345, 300, 7)
+
 	const baseline, observed = 40, 5
 	top := func(call int) fakeReply {
 		attempts := uint64(baseline) // already in the window at Prime: must be netted out
@@ -133,7 +153,9 @@ func TestRunRatePointAccounting(t *testing.T) {
 			rankedEdge(host, port+1, 1, 100_000), // another destination: ignored
 		))
 	}
-	d := newFakeDaemon(t, script(t, "metrics", okReply(pre), okReply(post)), top)
+	d := newFakeDaemon(t, script(t, "metrics",
+		okReply(idleStart), okReply(outerPre), okReply(innerPre), okReply(innerPost),
+		okReply(drain1), okReply(drain2), okReply(outerPost)), top)
 
 	res, err := runRatePoint(context.Background(), quickRateConfig(d, target), 200, 2, target)
 	if err != nil {
@@ -141,32 +163,74 @@ func TestRunRatePointAccounting(t *testing.T) {
 	}
 
 	metricsCalls, topCalls := d.calls()
-	if metricsCalls != 2 {
-		t.Errorf("/metrics fetched %d times, want 2 (pre and post)", metricsCalls)
+	if metricsCalls != 7 {
+		t.Errorf("/metrics fetched %d times, want 7", metricsCalls)
 	}
 	if topCalls < 2 {
 		t.Fatalf("/api/v1/top fetched %d times, want Prime plus at least one Poll", topCalls)
+	}
+	// Three reads before the top prime, then top reads (prime, polls, final
+	// poll) with no /metrics read among them, then inner post, two drain
+	// polls and outer post.
+	if want := "MMM" + strings.Repeat("T", topCalls) + "MMMM"; d.readOrder() != want {
+		t.Errorf("read order = %q, want %q", d.readOrder(), want)
 	}
 
 	if res.RunIndex != 2 || res.Warmup != 0.02 || res.Steady != 0.5 || res.Cooldown != 0.02 {
 		t.Errorf("run header = (%d, %v, %v, %v), want (2, 0.02, 0.5, 0.02)", res.RunIndex, res.Warmup, res.Steady, res.Cooldown)
 	}
-	if res.GeneratorDialErrors != 0 {
-		t.Errorf("GeneratorDialErrors = %d against the self target, want 0", res.GeneratorDialErrors)
+	if res.GeneratorDialErrors != 0 || res.GeneratorPreconnectErrors != 0 {
+		t.Errorf("dial errors = %d, pre-connect = %d against the self target, want 0 and 0", res.GeneratorDialErrors, res.GeneratorPreconnectErrors)
+	}
+	if !res.GeneratorDrained || !res.DrainStable {
+		t.Errorf("generator drained %v, drain stable %v, want both true", res.GeneratorDrained, res.DrainStable)
 	}
 	if res.ObservedAttempts != observed {
 		t.Errorf("ObservedAttempts = %d, want %d", res.ObservedAttempts, observed)
 	}
 
-	wantDeltas := [4]int64{3, 97, 4, 43}
-	gotDeltas := [4]int64{res.DeltaRingReserveFailed, res.DeltaMetadataInsertFail, res.DeltaGoQueueOverflow, res.DeltaOutcomeDropped}
-	if gotDeltas != wantDeltas {
-		t.Errorf("deltas (ring, meta, queue, outcome) = %v, want %v", gotDeltas, wantDeltas)
+	// Outer bracket: outerPre -> outerPost.
+	if res.EventLossNumerator != 4+4+5 || res.EventLossDenominator != 113+105+6+4+4 {
+		t.Errorf("event loss = %d / %d, want 13 / 232", res.EventLossNumerator, res.EventLossDenominator)
+	}
+	if want := 13.0 / 232.0; res.EventLossFraction != want {
+		t.Errorf("EventLossFraction = %v, want %v", res.EventLossFraction, want)
+	}
+	if want := int64(113 + 105 + 6 - 189 - 5); res.PipelineResidual != want {
+		t.Errorf("PipelineResidual = %d, want %d", res.PipelineResidual, want)
+	}
+	if res.MetadataInsertOkDelta != 200 || res.MetadataInsertFailDelta != 7 {
+		t.Errorf("insert deltas = (ok %d, fail %d), want (200, 7)", res.MetadataInsertOkDelta, res.MetadataInsertFailDelta)
+	}
+	if res.GeneratorTotalAttempts < res.GeneratorN {
+		t.Errorf("GeneratorTotalAttempts = %d below the steady-phase GeneratorN = %d", res.GeneratorTotalAttempts, res.GeneratorN)
+	}
+	if want := int64(res.GeneratorTotalAttempts) - 207; res.HookGap != want {
+		t.Errorf("HookGap = %d, want G_total(%d) - 0 - 207 = %d", res.HookGap, res.GeneratorTotalAttempts, want)
+	}
+	// Inner bracket: innerPre -> innerPost. emitted +200, processed +170, overflow +4.
+	if res.BacklogChangeEventsSteady != 200-170-4 {
+		t.Errorf("BacklogChangeEventsSteady = %d, want 26", res.BacklogChangeEventsSteady)
+	}
+
+	// Idle: 2 started connects over the idle window, scaled to the bracket.
+	if got := res.IdleConnectRatePerSec * res.IdleSeconds; math.Abs(got-2) > 1e-9 {
+		t.Errorf("idle rate x idle seconds = %v, want 2", got)
+	}
+	if res.IdleSeconds < idleDuration.Seconds() || res.OuterBracketSeconds < res.Steady {
+		t.Errorf("idle seconds %v, outer bracket %v: shorter than the phases they cover", res.IdleSeconds, res.OuterBracketSeconds)
+	}
+	if want := res.IdleConnectRatePerSec * res.OuterBracketSeconds; res.IdleBackgroundConnectsEstimate != want {
+		t.Errorf("IdleBackgroundConnectsEstimate = %v, want rate x outer bracket = %v", res.IdleBackgroundConnectsEstimate, want)
+	}
+
+	// Legacy inner-bracket accounting is unchanged.
+	if res.DeltaRingReserveFailed != 3 || res.DeltaGoQueueOverflow != 4 || res.DeltaOutcomeDropped != 2 {
+		t.Errorf("inner deltas (ring, queue, outcome) = (%d, %d, %d), want (3, 4, 2)", res.DeltaRingReserveFailed, res.DeltaGoQueueOverflow, res.DeltaOutcomeDropped)
 	}
 	if res.TotalExplained != 3+4 {
 		t.Errorf("TotalExplained = %d, want 7 (ring + queue only)", res.TotalExplained)
 	}
-
 	if res.GeneratorN <= observed+7 {
 		t.Fatalf("GeneratorN = %d; too few attempts at 200/s to check the unclamped formula", res.GeneratorN)
 	}
@@ -176,19 +240,46 @@ func TestRunRatePointAccounting(t *testing.T) {
 	if res.ContaminationWarning {
 		t.Error("ContaminationWarning set with observed < generator_n")
 	}
-	if !reflect.DeepEqual(res.MetricsPre, pre) || !reflect.DeepEqual(res.MetricsPost, post) {
-		t.Errorf("metrics snapshots not reported as fetched: pre %v post %v", res.MetricsPre, res.MetricsPost)
+	if !reflect.DeepEqual(res.MetricsPre, innerPre) || !reflect.DeepEqual(res.MetricsPost, innerPost) ||
+		!reflect.DeepEqual(res.MetricsOuterPre, outerPre) || !reflect.DeepEqual(res.MetricsOuterPost, outerPost) {
+		t.Errorf("metrics snapshots not reported as fetched: %v %v %v %v", res.MetricsPre, res.MetricsPost, res.MetricsOuterPre, res.MetricsOuterPost)
 	}
 	checkRunSamples(t, res)
 }
 
+// A pipeline that never goes quiet is recorded, not fatal, and the run still
+// reports its loss items.
+func TestRunRatePointDrainNeverStable(t *testing.T) {
+	skipIfShort(t)
+	fastSequence(t)
+	fakePATH(t, map[string]string{})
+	target := selfTarget(t)
+
+	// processed moves on every read, so the drain loop hits its limit.
+	metrics := func(call int) fakeReply {
+		return okReply(allCounters(map[string]uint64{
+			"bpf_connect_started_emitted": 10 * uint64(call),
+			"go_events_processed":         10 * uint64(call),
+		}))
+	}
+	d := newFakeDaemon(t, metrics, func(int) fakeReply { return okReply(topBody(1_000)) })
+
+	res, err := runRatePoint(context.Background(), quickRateConfig(d, target), 100, 0, target)
+	if err != nil {
+		t.Fatalf("runRatePoint: %v", err)
+	}
+	if res.DrainStable {
+		t.Error("DrainStable = true with go_events_processed moving on every read")
+	}
+}
+
 func TestRunRatePointContamination(t *testing.T) {
 	skipIfShort(t)
+	fastSequence(t)
 	fakePATH(t, map[string]string{})
 	target := selfTarget(t)
 	host, port := splitTarget(t, target)
 
-	same := allCounters(map[string]uint64{"bpf_ring_reserve_failed": 2, "go_queue_overflow": 2})
 	top := func(call int) fakeReply {
 		if call == 0 {
 			return okReply(topBody(1_000))
@@ -196,7 +287,7 @@ func TestRunRatePointContamination(t *testing.T) {
 		// Far more attempts to our destination than we could have made.
 		return okReply(topBody(1_000, rankedEdge(host, port, 99, 1_000_000)))
 	}
-	d := newFakeDaemon(t, script(t, "metrics", okReply(same), okReply(same)), top)
+	d := newFakeDaemon(t, risingMetrics, top)
 
 	res, err := runRatePoint(context.Background(), quickRateConfig(d, target), 200, 0, target)
 	if err != nil {
@@ -220,6 +311,7 @@ func TestRunRatePointContamination(t *testing.T) {
 // observed_attempts (which would inflate unexplained loss).
 func TestRunRatePointTopPollFailure(t *testing.T) {
 	skipIfShort(t)
+	fastSequence(t)
 	fakePATH(t, map[string]string{})
 	target := selfTarget(t)
 	top := func(call int) fakeReply {
@@ -228,9 +320,9 @@ func TestRunRatePointTopPollFailure(t *testing.T) {
 		}
 		return errReply(http.StatusServiceUnavailable)
 	}
-	// Only the pre-window /metrics fetch is scripted: the run must stop
-	// before the post-window fetch.
-	d := newFakeDaemon(t, script(t, "metrics", okReply(map[string]uint64{})), top)
+	// Only the three pre-steady /metrics reads are scripted: the run must
+	// stop before the inner-post fetch.
+	d := newFakeDaemon(t, script(t, "metrics", okReply(allCounters(nil)), okReply(allCounters(nil)), okReply(allCounters(nil))), top)
 
 	_, err := runRatePoint(context.Background(), quickRateConfig(d, target), 100, 0, target)
 	if err == nil || !strings.Contains(err.Error(), "top sample") {
@@ -242,6 +334,7 @@ func TestRunRatePointTopPollFailure(t *testing.T) {
 // process's frozen counters.
 func TestRunRatePointAgentExits(t *testing.T) {
 	skipIfShort(t)
+	fastSequence(t)
 	target := selfTarget(t)
 
 	agent := exec.Command("sleep", "60")
@@ -265,7 +358,7 @@ func TestRunRatePointAgentExits(t *testing.T) {
 		}
 		return okReply(topBody(1_000))
 	}
-	d := newFakeDaemon(t, script(t, "metrics", okReply(map[string]uint64{})), top)
+	d := newFakeDaemon(t, constMetrics, top)
 	cfg := quickRateConfig(d, target)
 	cfg.AgentPID = agent.Process.Pid
 
@@ -276,9 +369,10 @@ func TestRunRatePointAgentExits(t *testing.T) {
 }
 
 func TestRunRatePointNoSamples(t *testing.T) {
+	fastSequence(t)
 	target := selfTarget(t)
 	healthyTop := func(int) fakeReply { return okReply(topBody(1_000)) }
-	d := newFakeDaemon(t, script(t, "metrics", okReply(map[string]uint64{}), okReply(map[string]uint64{})), healthyTop)
+	d := newFakeDaemon(t, constMetrics, healthyTop)
 	cfg := quickRateConfig(d, target)
 	cfg.Steady = 0
 
@@ -289,13 +383,14 @@ func TestRunRatePointNoSamples(t *testing.T) {
 }
 
 func TestRunRatePointSetupErrors(t *testing.T) {
+	fastSequence(t)
 	target := selfTarget(t)
 	down := httptest.NewServer(http.NotFoundHandler())
 	downURL := down.URL
 	down.Close()
 
 	healthyTop := func(int) fakeReply { return okReply(topBody(1_000)) }
-	healthyMetrics := func(int) fakeReply { return okReply(map[string]uint64{}) }
+	healthyMetrics := constMetrics
 
 	tests := []struct {
 		name     string
@@ -307,10 +402,12 @@ func TestRunRatePointSetupErrors(t *testing.T) {
 		wantErr  string
 		wantKind error
 	}{
-		{name: "daemon not running", addr: downURL, wantErr: "pre-window metrics fetch"},
-		{name: "metrics unavailable", metrics: func(int) fakeReply { return errReply(http.StatusServiceUnavailable) }, top: healthyTop, wantErr: "pre-window metrics fetch"},
+		{name: "daemon not running", addr: downURL, wantErr: "idle-start metrics fetch"},
+		{name: "metrics unavailable", metrics: func(int) fakeReply { return errReply(http.StatusServiceUnavailable) }, top: healthyTop, wantErr: "idle-start metrics fetch"},
+		{name: "counter missing", metrics: func(int) fakeReply { return okReply(map[string]uint64{"uptime_seconds": 1}) }, top: healthyTop, wantErr: "bpf_connect_started_emitted"},
 		{name: "agent pid gone", metrics: healthyMetrics, top: healthyTop, pid: missingPID, wantErr: "priming cpu sampler"},
 		{name: "top unavailable", metrics: healthyMetrics, top: func(int) fakeReply { return errReply(http.StatusServiceUnavailable) }, wantErr: "priming top sampler"},
+		{name: "no window open at prime", metrics: healthyMetrics, top: func(int) fakeReply { return okReply(topBody(0)) }, wantErr: "start_ns=0"},
 		{name: "canceled during warmup", metrics: healthyMetrics, top: healthyTop, cancel: true, wantKind: context.Canceled},
 	}
 	for _, tt := range tests {
@@ -351,13 +448,19 @@ func TestRunRatePointSetupErrors(t *testing.T) {
 func TestRateSweepCmdReport(t *testing.T) {
 	skipIfShort(t)
 	shortPhases(t)
+	fastSequence(t)
 	fakePATH(t, map[string]string{}) // no getconf (CLK_TCK falls back to 100), no bpftool
 	stubIdentity(t)
 
-	// Call 0 is the identity check. bpf_ring_reserve_failed then rises by 1
-	// between every pre/post pair (calls 1,2 and 3,4).
+	// Call 0 is the identity check; each run then reads 7 times (idle start,
+	// outer pre, inner pre, inner post, two drain polls, outer post).
+	// bpf_ring_reserve_failed rises by 1 per read, so the inner bracket sees
+	// 1; started rises by 10 per read so the loss denominator is positive.
 	metrics := func(call int) fakeReply {
-		return okReply(allCounters(map[string]uint64{"bpf_ring_reserve_failed": uint64(call)}))
+		return okReply(allCounters(map[string]uint64{
+			"bpf_ring_reserve_failed":     uint64(call),
+			"bpf_connect_started_emitted": 10 * uint64(call),
+		}))
 	}
 	top := func(int) fakeReply { return okReply(topBody(1_000)) }
 	d := newFakeDaemon(t, metrics, top)
@@ -434,8 +537,8 @@ func TestRateSweepCmdReport(t *testing.T) {
 	if point.MaxRSSPeakBytes != maxPeak || point.VmHWMBytes != maxHWM {
 		t.Errorf("rss = (max peak %d, vmhwm %d), want (%d, %d)", point.MaxRSSPeakBytes, point.VmHWMBytes, maxPeak, maxHWM)
 	}
-	if metricsCalls, _ := d.calls(); metricsCalls != 5 {
-		t.Errorf("/metrics fetched %d times, want 5 (identity check, then pre and post per run)", metricsCalls)
+	if metricsCalls, _ := d.calls(); metricsCalls != 15 {
+		t.Errorf("/metrics fetched %d times, want 15 (identity check, then 7 reads per run)", metricsCalls)
 	}
 }
 
@@ -617,6 +720,7 @@ func TestCardinalitySweepCmdDestinationSpace(t *testing.T) {
 func TestRateSweepCmdNormalizesTarget(t *testing.T) {
 	skipIfShort(t)
 	shortPhases(t)
+	fastSequence(t)
 	fakePATH(t, map[string]string{})
 	stubIdentity(t)
 	listener, _ := countingListener(t)
@@ -624,7 +728,7 @@ func TestRateSweepCmdNormalizesTarget(t *testing.T) {
 	numeric := fmt.Sprintf("127.0.0.1:%d", port)
 
 	top := func(int) fakeReply { return okReply(topBody(1_000)) }
-	d := newFakeDaemon(t, func(int) fakeReply { return okReply(allCounters(nil)) }, top)
+	d := newFakeDaemon(t, risingMetrics, top)
 	out := filepath.Join(t.TempDir(), "rate.json")
 
 	err := runRateSweepCmd(context.Background(), []string{

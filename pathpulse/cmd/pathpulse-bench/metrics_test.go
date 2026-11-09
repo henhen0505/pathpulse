@@ -295,12 +295,6 @@ func TestTopSampler(t *testing.T) {
 			want:  8,
 		},
 		{
-			name:  "prime before daemon has any window",
-			prime: topBody(0),
-			polls: []topResponse{topBody(100, dst(5)), topBody(100, dst(11))},
-			want:  11,
-		},
-		{
 			name:  "new window has no matching edges yet",
 			prime: topBody(100, dst(40)),
 			polls: []topResponse{topBody(100, dst(45)), topBody(200)},
@@ -361,7 +355,7 @@ func TestTopSamplerFiltersDestinations(t *testing.T) {
 		)
 	}
 	d := newFakeDaemon(t, nil, script(t, "top",
-		okReply(topBody(0)),
+		okReply(topBody(50)),
 		okReply(window(100, 1)),
 		okReply(window(100, 2)),
 	))
@@ -378,6 +372,15 @@ func TestTopSamplerFiltersDestinations(t *testing.T) {
 	}
 	if got, want := s.Finish(), uint64((5+7+3)*2); got != want {
 		t.Errorf("Finish() = %d, want %d", got, want)
+	}
+}
+
+func TestTopSamplerPrimeNoWindow(t *testing.T) {
+	d := newFakeDaemon(t, nil, script(t, "top", okReply(topBody(0))))
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true}, "pathpulse-bench")
+	err := s.Prime()
+	if err == nil || !strings.Contains(err.Error(), "start_ns=0") {
+		t.Fatalf("Prime error = %v, want a start_ns=0 error", err)
 	}
 }
 

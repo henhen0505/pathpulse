@@ -141,6 +141,9 @@ func (s *topSampler) Prime() error {
 	if err != nil {
 		return err
 	}
+	if windowStart == 0 {
+		return fmt.Errorf("no aggregator window is open (start_ns=0): the daemon saw no events during warmup")
+	}
 	s.inBaselineWindow = true
 	s.baselineSum = sum
 	s.lastWindowStart = windowStart

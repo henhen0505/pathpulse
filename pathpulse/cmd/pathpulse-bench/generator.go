@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,7 +18,22 @@ type rateGenerator struct {
 	target   string
 	attempts atomic.Uint64
 	errors   atomic.Uint64
-	wg       sync.WaitGroup
+	// preconnect counts the subset of errors that failed before the connect
+	// hook could have run; see isPreConnectError.
+	preconnect atomic.Uint64
+	wg         sync.WaitGroup
+}
+
+// isPreConnectError reports whether a dial error came from socket(2), i.e.
+// before any connect(2) ran, so the kernel hook on connect never saw the
+// attempt (EMFILE and ENOBUFS at socket() are the usual cases). The Go net
+// package wraps these as *net.OpError -> *os.SyscallError{Syscall: "socket"}.
+// A connect failure, a timeout, or any unrecognized error is not pre-connect:
+// the hook may have run, so it must not be subtracted from the attempts the
+// daemon is expected to have seen.
+func isPreConnectError(err error) bool {
+	var se *os.SyscallError
+	return errors.As(err, &se) && se.Syscall == "socket"
 }
 
 func newRateGenerator(target string) *rateGenerator {
@@ -106,6 +123,12 @@ func startDialer(ctx context.Context, run func(ctx context.Context)) (stop func(
 // Snapshot returns the cumulative dial attempt/error counts so far.
 func (g *rateGenerator) Snapshot() (attempts, errs uint64) {
 	return g.attempts.Load(), g.errors.Load()
+}
+
+// PreconnectErrors returns the cumulative count of dials that failed at
+// socket(2), before the connect hook could run.
+func (g *rateGenerator) PreconnectErrors() uint64 {
+	return g.preconnect.Load()
 }
 
 // startSelfTarget starts a minimal local TCP listener that accepts and

@@ -153,26 +153,47 @@ type runResult struct {
 
 	GeneratorN          uint64 `json:"generator_n"`
 	GeneratorDialErrors uint64 `json:"generator_dial_errors"`
-	ObservedAttempts    uint64 `json:"observed_attempts"`
+	// GeneratorPreconnectErrors counts dial errors raised at socket(2), where
+	// the connect hook never ran, over the generator's whole life (which lies
+	// inside the outer bracket). It is a subset of the dial errors.
+	GeneratorPreconnectErrors uint64 `json:"generator_preconnect_errors"`
+	// GeneratorTotalAttempts is the generator's attempts over the whole
+	// outer bracket (item 3's G_total); generator_n covers the steady phase.
+	GeneratorTotalAttempts uint64 `json:"generator_total_attempts"`
+	// GeneratorDrained is false if dials were still in flight when the
+	// generator's drain timeout expired.
+	GeneratorDrained bool   `json:"generator_drained"`
+	ObservedAttempts uint64 `json:"observed_attempts"`
 
-	MetricsPre  map[string]uint64 `json:"metrics_pre"`
-	MetricsPost map[string]uint64 `json:"metrics_post"`
+	// MetricsPre and MetricsPost bracket the steady phase (the inner
+	// bracket); MetricsOuterPre and MetricsOuterPost bracket the whole run
+	// from before the generator started to after the pipeline drained.
+	MetricsPre       map[string]uint64 `json:"metrics_pre"`
+	MetricsPost      map[string]uint64 `json:"metrics_post"`
+	MetricsOuterPre  map[string]uint64 `json:"metrics_outer_pre"`
+	MetricsOuterPost map[string]uint64 `json:"metrics_outer_post"`
 
+	OuterBracketSeconds float64 `json:"outer_bracket_seconds"`
+	// IdleConnectRatePerSec is the daemon's connect_started rate with the
+	// generator stopped, measured over IdleSeconds before the outer bracket
+	// opened. IdleBackgroundConnectsEstimate is that rate times the outer
+	// bracket's length: how many background connects could be hiding in the
+	// hook-gap figure.
+	IdleSeconds                    float64 `json:"idle_seconds"`
+	IdleConnectRatePerSec          float64 `json:"idle_connect_rate_per_sec"`
+	IdleBackgroundConnectsEstimate float64 `json:"idle_background_connects_estimate"`
+	// DrainStable is false if go_events_processed was still moving when the
+	// drain limit passed; the pipeline residual is not trustworthy then.
+	DrainStable bool `json:"drain_stable"`
+
+	lossResult
+
+	// The deltas below cover the inner bracket and feed Unexplained.
 	DeltaRingReserveFailed int64 `json:"delta_bpf_ring_reserve_failed"`
-	// DeltaMetadataInsertFail is reported for visibility only -- it is
-	// deliberately excluded from TotalExplained. See the package doc
-	// comment in accounting.go: a metadata-insert failure only means the
-	// later connect_outcome event will lack enrichment, not that the
-	// connect_started attempt itself goes unobserved (connect_started is
-	// emitted unconditionally regardless of insert success).
-	DeltaMetadataInsertFail int64 `json:"delta_bpf_metadata_insert_fail_informational_only"`
-	DeltaGoQueueOverflow    int64 `json:"delta_go_queue_overflow"`
+	DeltaGoQueueOverflow   int64 `json:"delta_go_queue_overflow"`
 	// DeltaOutcomeDropped is reported for visibility only -- it is
 	// deliberately excluded from TotalExplained. See the package doc
-	// comment in accounting.go for why (the "outcome_dropped is a
-	// subset of ring_reserve_failed" justification does not hold up
-	// against internal/bpf/connect.bpf.c, but excluding it here is still
-	// correct for a different, verified reason).
+	// comment in accounting.go.
 	DeltaOutcomeDropped int64 `json:"delta_bpf_outcome_dropped_informational_only"`
 	TotalExplained      int64 `json:"total_explained"`
 	Unexplained         int64 `json:"unexplained"`
@@ -292,33 +313,59 @@ func ratesAscending(rates []int) bool {
 
 func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, destKey string) (runResult, error) {
 	client := &http.Client{Timeout: 5 * time.Second}
-
-	gen := newRateGenerator(cfg.Target)
-	stopGen := startDialer(ctx, func(c context.Context) { gen.Run(c, rate) })
-	defer stopGen()
-
-	select {
-	case <-time.After(cfg.Warmup):
-	case <-ctx.Done():
-		return runResult{}, ctx.Err()
+	fetch := func() (map[string]uint64, error) { return fetchMetrics(client, cfg.MetricsAddr) }
+	sleep := func(d time.Duration) error {
+		select {
+		case <-time.After(d):
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 
 	if cfg.Comm == "" {
 		return runResult{}, fmt.Errorf("own comm is empty; cannot tell this tool's edges from other traffic")
 	}
 
-	attemptsAtStart, errsAtStart := gen.Snapshot()
-	preMetrics, err := fetchMetrics(client, cfg.MetricsAddr)
+	// Idle read: background traffic with no generator running.
+	idleStart, err := fetch()
 	if err != nil {
-		return runResult{}, fmt.Errorf("pre-window metrics fetch: %w", err)
+		return runResult{}, fmt.Errorf("idle-start metrics fetch: %w", err)
 	}
-	preAt := time.Now()
+	idleStartAt := time.Now()
+	if err := sleep(idleDuration); err != nil {
+		return runResult{}, err
+	}
+	outerPre, err := fetch()
+	if err != nil {
+		return runResult{}, fmt.Errorf("outer-pre metrics fetch: %w", err)
+	}
+	outerPreAt := time.Now()
+	idleElapsed := outerPreAt.Sub(idleStartAt)
+	idleRate, err := idleConnectRate(idleStart, outerPre, idleElapsed)
+	if err != nil {
+		return runResult{}, err
+	}
+
+	gen := newRateGenerator(cfg.Target)
+	stopGen := startDialer(ctx, func(c context.Context) { gen.Run(c, rate) })
+	defer stopGen()
+
+	if err := sleep(cfg.Warmup); err != nil {
+		return runResult{}, err
+	}
+
+	innerPre, err := fetch()
+	if err != nil {
+		return runResult{}, fmt.Errorf("inner-pre metrics fetch: %w", err)
+	}
 
 	cpu := newCPUSampler(cfg.AgentPID, cfg.ClkTck)
 	if err := cpu.Prime(); err != nil {
 		return runResult{}, fmt.Errorf("priming cpu sampler: %w", err)
 	}
 
+	attemptsAtStart, errsAtStart := gen.Snapshot()
 	sampler := newTopSampler(client, cfg.MetricsAddr, cfg.Steady, map[string]bool{destKey: true}, cfg.Comm)
 	if err := sampler.Prime(); err != nil {
 		return runResult{}, fmt.Errorf("priming top sampler: %w", err)
@@ -332,9 +379,8 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	// poll interval's worth of dials on every rotation -- at 1Hz and a few
 	// thousand conn/s that is not a rounding error. Polling at
 	// topSamplerPollInterval instead bounds that per-rotation loss to
-	// roughly rate * topSamplerPollInterval, reported below via
-	// TopSamplePollIntervalMS so a reader can size the residual bias
-	// themselves.
+	// roughly rate * topSamplerPollInterval, so a reader can size the
+	// residual bias themselves.
 	var samplerWG sync.WaitGroup
 	var samplerErr error
 	stopSampler := make(chan struct{})
@@ -407,44 +453,63 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	if err != nil {
 		return runResult{}, fmt.Errorf("cpu mean: %w", err)
 	}
+
+	attemptsAtEnd, errsAtEnd := gen.Snapshot()
+	if err := sampler.Poll(); err != nil {
+		return runResult{}, fmt.Errorf("final top sample: %w", err)
+	}
+	innerPost, err := fetch()
+	if err != nil {
+		return runResult{}, fmt.Errorf("inner-post metrics fetch: %w", err)
+	}
 	mem, err := readStatusMem(cfg.AgentPID)
 	if err != nil {
 		return runResult{}, fmt.Errorf("vmhwm read: %w", err)
 	}
-
-	attemptsAtEnd, errsAtEnd := gen.Snapshot()
-	postMetrics, err := fetchMetrics(client, cfg.MetricsAddr)
-	if err != nil {
-		return runResult{}, fmt.Errorf("post-window metrics fetch: %w", err)
-	}
-	postAt := time.Now()
 	observed := sampler.Finish()
 	bpfBytes, bpfSource, bpfWarning := bpfKernelMemory(cfg.AgentPID)
 
-	select {
-	case <-time.After(cfg.Cooldown):
-	case <-ctx.Done():
+	// Cooldown, stop the generator, wait for in-flight dials, then let the
+	// daemon's pipeline drain before closing the outer bracket.
+	if err := sleep(cfg.Cooldown); err != nil {
+		return runResult{}, err
 	}
 	stopGen()
-	if !gen.Wait(5 * time.Second) {
+	genDrained := gen.Wait(5 * time.Second)
+	if !genDrained {
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: dials still in flight after 5s drain timeout\n", rate, runIndex)
 	}
+	drainStable, err := waitDrain(ctx, fetch)
+	if err != nil {
+		return runResult{}, err
+	}
+	if !drainStable {
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: go_events_processed still changing after %v drain limit\n", rate, runIndex, drainLimit)
+	}
+	outerPost, err := fetch()
+	if err != nil {
+		return runResult{}, fmt.Errorf("outer-post metrics fetch: %w", err)
+	}
+	outerElapsed := time.Since(outerPreAt)
 
+	generatorTotal, _ := gen.Snapshot()
+	preconnect := gen.PreconnectErrors()
 	generatorN := attemptsAtEnd - attemptsAtStart
 	dialErrors := errsAtEnd - errsAtStart
 
-	if err := requireUptimeAdvanced(preMetrics, postMetrics, postAt.Sub(preAt)); err != nil {
+	if err := requireUptimeAdvanced(outerPre, outerPost, outerElapsed); err != nil {
 		return runResult{}, err
 	}
-	var deltas [4]int64
-	for i, key := range [4]string{"bpf_ring_reserve_failed", "bpf_metadata_insert_fail", "go_queue_overflow", "bpf_outcome_dropped"} {
-		if deltas[i], err = counterDelta(preMetrics, postMetrics, key); err != nil {
-			return runResult{}, err
-		}
+	loss, err := computeLoss(outerPre, outerPost, innerPre, innerPost, generatorTotal, preconnect)
+	if err != nil {
+		return runResult{}, err
 	}
-	deltaRing, deltaMeta, deltaQueue, deltaOutcomeDropped := deltas[0], deltas[1], deltas[2], deltas[3]
-	// deltaMeta (bpf_metadata_insert_fail) is deliberately NOT included:
-	// see accounting.go and the DeltaMetadataInsertFail field comment above.
+
+	d, err := deltas(innerPre, innerPost, "bpf_ring_reserve_failed", "go_queue_overflow", "bpf_outcome_dropped")
+	if err != nil {
+		return runResult{}, err
+	}
+	deltaRing, deltaQueue, deltaOutcomeDropped := d[0], d[1], d[2]
 	totalExplained := deltaRing + deltaQueue
 
 	unexplained := int64(generatorN) - int64(observed) - totalExplained
@@ -453,32 +518,42 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 
 	return runResult{
-		RunIndex:                  runIndex,
-		Warmup:                    cfg.Warmup.Seconds(),
-		Steady:                    cfg.Steady.Seconds(),
-		Cooldown:                  cfg.Cooldown.Seconds(),
-		GeneratorN:                generatorN,
-		GeneratorDialErrors:       dialErrors,
-		ObservedAttempts:          observed,
-		MetricsPre:                preMetrics,
-		MetricsPost:               postMetrics,
-		DeltaRingReserveFailed:    deltaRing,
-		DeltaMetadataInsertFail:   deltaMeta,
-		DeltaGoQueueOverflow:      deltaQueue,
-		DeltaOutcomeDropped:       deltaOutcomeDropped,
-		TotalExplained:            totalExplained,
-		Unexplained:               unexplained,
-		ContaminationWarning:      observed > generatorN,
-		AgentProcessCPUPctSamples: cpuSamples,
-		AgentProcessCPUPctMean:    cpuMean,
-		AgentProcessCPUPctP50:     percentile(cpuSamples, 50),
-		AgentProcessCPUPctP95:     percentile(cpuSamples, 95),
-		RSSUserspaceBytesSamples:  rssSamples,
-		RSSUserspacePeakBytes:     rssPeak,
-		VmHWMBytes:                mem.VmHWMBytes,
-		BPFKernelMemBytes:         bpfBytes,
-		BPFKernelMemSource:        bpfSource,
-		BPFKernelMemWarning:       bpfWarning,
+		RunIndex:                       runIndex,
+		Warmup:                         cfg.Warmup.Seconds(),
+		Steady:                         cfg.Steady.Seconds(),
+		Cooldown:                       cfg.Cooldown.Seconds(),
+		GeneratorN:                     generatorN,
+		GeneratorDialErrors:            dialErrors,
+		GeneratorPreconnectErrors:      preconnect,
+		GeneratorTotalAttempts:         generatorTotal,
+		GeneratorDrained:               genDrained,
+		ObservedAttempts:               observed,
+		MetricsPre:                     innerPre,
+		MetricsPost:                    innerPost,
+		MetricsOuterPre:                outerPre,
+		MetricsOuterPost:               outerPost,
+		OuterBracketSeconds:            outerElapsed.Seconds(),
+		IdleSeconds:                    idleElapsed.Seconds(),
+		IdleConnectRatePerSec:          idleRate,
+		IdleBackgroundConnectsEstimate: idleRate * outerElapsed.Seconds(),
+		DrainStable:                    drainStable,
+		lossResult:                     loss,
+		DeltaRingReserveFailed:         deltaRing,
+		DeltaGoQueueOverflow:           deltaQueue,
+		DeltaOutcomeDropped:            deltaOutcomeDropped,
+		TotalExplained:                 totalExplained,
+		Unexplained:                    unexplained,
+		ContaminationWarning:           observed > generatorN,
+		AgentProcessCPUPctSamples:      cpuSamples,
+		AgentProcessCPUPctMean:         cpuMean,
+		AgentProcessCPUPctP50:          percentile(cpuSamples, 50),
+		AgentProcessCPUPctP95:          percentile(cpuSamples, 95),
+		RSSUserspaceBytesSamples:       rssSamples,
+		RSSUserspacePeakBytes:          rssPeak,
+		VmHWMBytes:                     mem.VmHWMBytes,
+		BPFKernelMemBytes:              bpfBytes,
+		BPFKernelMemSource:             bpfSource,
+		BPFKernelMemWarning:            bpfWarning,
 	}, nil
 }
 

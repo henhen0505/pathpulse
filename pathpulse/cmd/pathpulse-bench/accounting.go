@@ -9,21 +9,17 @@ package main
 //	unexplained      = max(0, generator_n - observed_attempts - total_explained)
 //
 // bpf_metadata_insert_fail is deliberately excluded from total_explained.
-// Reading internal/bpf/connect.bpf.c (pathpulse_connect_entry, lines
-// 269-283) shows that a bpf_map_update_elem failure only means the
-// connections map entry for that socket never got stored -- the code falls
-// through unconditionally (no early return) to the bpf_ringbuf_reserve/
-// emit block for connect_started ("Emit connect_started regardless of
-// metadata insert success"). So a metadata-insert failure means the
-// connection's later connect_outcome event will lack enrichment, not that
-// the connect_started attempt itself goes unobserved. Only a
-// bpf_ringbuf_reserve failure (bpf_ring_reserve_failed) causes an early
-// return that would make the attempt go unobserved. Including
-// metadata_insert_fail in total_explained inflated the denominator and
-// made unexplained artificially small under load heavy enough to fill the
-// connections map (65,536 slots). It is still reported per-run (as
-// delta_bpf_metadata_insert_fail_informational_only) so a reader can see
-// it, but it is not folded into total_explained.
+// Reading internal/bpf/connect.bpf.c (pathpulse_connect_entry), a
+// bpf_map_update_elem failure (BPF_NOEXIST) does not stop the hook: the code
+// falls through unconditionally to the bpf_ringbuf_reserve/emit block for
+// connect_started ("Emit connect_started regardless of metadata insert
+// success"), so the failure does not make the attempt itself go unobserved.
+// It is nonetheless not harmless, and it explains no gap. On a stale-entry
+// collision the later connect_outcome carries the stale entry's identity (a
+// connection reported under a dead process), and on a full map the outcome is
+// lost. Any nonzero delta is therefore reported as a first-class field
+// (metadata_insert_fail_delta) and fails the loss claim; it is never an
+// excuse for a gap.
 //
 // bpf_outcome_dropped is deliberately excluded from total_explained, but
 // NOT for the reason originally proposed ("outcome_dropped is a subset of
@@ -51,17 +47,17 @@ package main
 // delta_bpf_outcome_dropped_informational_only) so a reader can see it, but
 // it is not folded into total_explained.
 //
-// Two known, harmless sources of conservative overcounting remain in
-// total_explained (documented here rather than fixed, since fixing either
-// would require new, more granular BPF/engine counters -- out of scope for
-// this formula):
+// Two known sources of overcounting remain in total_explained. Overcounting
+// the explained term makes unexplained smaller, which is the favorable
+// direction, so these are not conservative:
 //
 //  1. bpf_ring_reserve_failed lumps together connect_started reserve
-//     failures (pathpulse_connect_entry, connect.bpf.c line 281) and
-//     retransmit reserve failures (pathpulse_retransmit, connect.bpf.c
-//     line 419). Only the former actually explains a missing attempt; the
-//     retransmit one is unrelated to attempts. This slightly inflates
-//     total_explained, but harmlessly at realistic retransmit rates.
+//     failures (pathpulse_connect_entry) and retransmit reserve failures
+//     (pathpulse_retransmit). Only the former explains a missing attempt.
 //  2. go_queue_overflow (internal/agent/engine_linux.go) counts ALL event
-//     kinds dropped from eventChan, not just dropped connect_started
-//     events. Same conservative-overcounting pattern as (1).
+//     kinds dropped from eventChan, not just dropped connect_started events.
+//
+// No new counters are needed to split ring failures by path. Every fentry run
+// increments exactly one of insert_ok/insert_fail and exactly one of
+// started_emitted/ring_reserve_failed, so connect-path ring failures =
+// d(insert_ok + insert_fail) - d(started_emitted).

@@ -107,6 +107,9 @@ func TestRateGeneratorCountsDialErrors(t *testing.T) {
 	if errs != attempts {
 		t.Errorf("errs = %d, attempts = %d; every dial to a closed port must count as an error", errs, attempts)
 	}
+	if pre := g.PreconnectErrors(); pre != 0 {
+		t.Errorf("PreconnectErrors = %d; a refused connect is not a pre-connect failure", pre)
+	}
 }
 
 func TestRateGeneratorWaitIsBounded(t *testing.T) {

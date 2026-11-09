@@ -95,6 +95,7 @@ type fakeDaemon struct {
 	mu           sync.Mutex
 	metricsCalls int
 	topCalls     int
+	order        []byte // 'M' per /metrics read, 'T' per /api/v1/top read, in arrival order
 }
 
 func newFakeDaemon(t *testing.T, metrics, top func(call int) fakeReply) *fakeDaemon {
@@ -116,6 +117,14 @@ func (d *fakeDaemon) calls() (metrics, top int) {
 	return d.metricsCalls, d.topCalls
 }
 
+// readOrder returns the endpoints read so far as a string of 'M' (/metrics)
+// and 'T' (/api/v1/top), in arrival order.
+func (d *fakeDaemon) readOrder() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return string(d.order)
+}
+
 func (d *fakeDaemon) serveMetrics(w http.ResponseWriter, r *http.Request) {
 	if d.metrics == nil {
 		http.NotFound(w, r)
@@ -124,6 +133,7 @@ func (d *fakeDaemon) serveMetrics(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
 	call := d.metricsCalls
 	d.metricsCalls++
+	d.order = append(d.order, 'M')
 	d.mu.Unlock()
 	writeReply(d.t, w, d.metrics(call))
 }
@@ -144,6 +154,7 @@ func (d *fakeDaemon) serveTop(w http.ResponseWriter, r *http.Request) {
 	d.mu.Lock()
 	call := d.topCalls
 	d.topCalls++
+	d.order = append(d.order, 'T')
 	d.mu.Unlock()
 	writeReply(d.t, w, d.top(call))
 }
@@ -226,6 +237,18 @@ func waitAccepts(t *testing.T, ch <-chan struct{}, n int, what string) {
 	}
 }
 
+// fastSequence shortens runRatePoint's idle and drain waits for the duration
+// of the test.
+func fastSequence(t *testing.T) {
+	t.Helper()
+	oldIdle, oldInterval, oldLimit := idleDuration, drainInterval, drainLimit
+	idleDuration, drainInterval, drainLimit = 20*time.Millisecond, 10*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { idleDuration, drainInterval, drainLimit = oldIdle, oldInterval, oldLimit })
+}
+
+// constMetrics serves the same all-zero counters on every read.
+func constMetrics(int) fakeReply { return okReply(allCounters(nil)) }
+
 // shortPhases lowers the steady/warmup floors for the duration of the test,
 // so command-level tests can run sub-second phases.
 func shortPhases(t *testing.T) {
@@ -260,9 +283,14 @@ func stubIdentity(t *testing.T) {
 // reads, all zero except overrides, plus uptime_seconds.
 func allCounters(overrides map[string]uint64) map[string]uint64 {
 	m := map[string]uint64{
+		"bpf_connect_started_emitted":  0,
+		"bpf_outcome_emitted":          0,
+		"bpf_retransmit_emitted":       0,
 		"bpf_ring_reserve_failed":      0,
+		"bpf_metadata_insert_ok":       0,
 		"bpf_metadata_insert_fail":     0,
 		"bpf_outcome_dropped":          0,
+		"go_events_processed":          0,
 		"go_queue_overflow":            0,
 		"go_edge_cardinality_overflow": 0,
 		"uptime_seconds":               stubDaemonUptime,
