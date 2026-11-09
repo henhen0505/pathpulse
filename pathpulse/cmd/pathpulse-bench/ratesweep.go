@@ -36,6 +36,11 @@ type rateSweepConfig struct {
 	Out         string
 	ClkTck      int64
 	Comm        string // this tool's own comm, matched against the daemon's edges
+
+	// LossTolerance is the pre-set threshold, in attempts; without it the loss
+	// status is not_evaluated.
+	LossTolerance    int64
+	HasLossTolerance bool
 }
 
 func runRateSweepCmd(ctx context.Context, args []string) error {
@@ -49,8 +54,9 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	steady := flags.Duration("steady", 30*time.Second, "steady-state phase duration (measured)")
 	cooldown := flags.Duration("cooldown", 5*time.Second, "cooldown phase duration (unmeasured)")
 	quick := flags.Bool("quick", false, "fast correctness-check path: 2 rate points x 1 run x 5s steady, unless overridden by explicit flags above")
+	lossTol := flags.Int64("loss-tolerance", 0, "pre-set loss threshold in attempts (no default; without it loss_status is not_evaluated)")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-rate-sweep-<timestamp>.json)")
-	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--out path]"
+	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--out path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -58,17 +64,23 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		return fmt.Errorf("%s: --agent-pid is required", usage)
 	}
 
+	if flagWasSet(flags, "loss-tolerance") && *lossTol < 0 {
+		return fmt.Errorf("%s: --loss-tolerance: %d must not be negative", usage, *lossTol)
+	}
+
 	cfg := rateSweepConfig{
-		AgentPID:    *agentPID,
-		MetricsAddr: strings.TrimRight(*metricsAddr, "/"),
-		Target:      *target,
-		Repeats:     *repeats,
-		Warmup:      *warmup,
-		Steady:      *steady,
-		Cooldown:    *cooldown,
-		Quick:       *quick,
-		Out:         *out,
-		ClkTck:      detectClkTck(),
+		AgentPID:         *agentPID,
+		MetricsAddr:      strings.TrimRight(*metricsAddr, "/"),
+		Target:           *target,
+		Repeats:          *repeats,
+		Warmup:           *warmup,
+		Steady:           *steady,
+		Cooldown:         *cooldown,
+		Quick:            *quick,
+		Out:              *out,
+		ClkTck:           detectClkTck(),
+		LossTolerance:    *lossTol,
+		HasLossTolerance: flagWasSet(flags, "loss-tolerance"),
 	}
 
 	rates, err := parseCSVInts(*ratesFlag)
@@ -162,8 +174,11 @@ type runResult struct {
 	GeneratorTotalAttempts uint64 `json:"generator_total_attempts"`
 	// GeneratorDrained is false if dials were still in flight when the
 	// generator's drain timeout expired.
-	GeneratorDrained bool   `json:"generator_drained"`
-	ObservedAttempts uint64 `json:"observed_attempts"`
+	GeneratorDrained bool `json:"generator_drained"`
+	// ObservedAttemptsFullWindow is the diagnostic whole-window sum. It loses
+	// the dials that land in a window after its last poll before a rotation,
+	// so it is biased low; use observed_attempts_clean.
+	ObservedAttemptsFullWindow uint64 `json:"observed_attempts_full_window"`
 
 	// MetricsPre and MetricsPost bracket the steady phase (the inner
 	// bracket); MetricsOuterPre and MetricsOuterPost bracket the whole run
@@ -187,18 +202,14 @@ type runResult struct {
 	DrainStable bool `json:"drain_stable"`
 
 	lossResult
+	cleanResult
+	recursionResult
+	throughput
 
-	// The deltas below cover the inner bracket and feed Unexplained.
-	DeltaRingReserveFailed int64 `json:"delta_bpf_ring_reserve_failed"`
-	DeltaGoQueueOverflow   int64 `json:"delta_go_queue_overflow"`
-	// DeltaOutcomeDropped is reported for visibility only -- it is
-	// deliberately excluded from TotalExplained. See the package doc
-	// comment in accounting.go.
-	DeltaOutcomeDropped int64 `json:"delta_bpf_outcome_dropped_informational_only"`
-	TotalExplained      int64 `json:"total_explained"`
-	Unexplained         int64 `json:"unexplained"`
-
-	ContaminationWarning bool `json:"contamination_warning"`
+	// NoUnexplainedLossSupported is true only when every listed condition
+	// holds; NoUnexplainedLossBlockers names the ones that failed.
+	NoUnexplainedLossSupported bool     `json:"no_unexplained_loss_supported"`
+	NoUnexplainedLossBlockers  []string `json:"no_unexplained_loss_blockers"`
 
 	// AgentProcessCPUPctMean is the headline CPU figure: cumulative ticks
 	// over the whole steady phase. The per-second samples are quantized to
@@ -231,6 +242,38 @@ type ratePointResult struct {
 
 	MaxRSSPeakBytes uint64 `json:"max_rss_peak_bytes"`
 	VmHWMBytes      uint64 `json:"vmhwm_bytes"`
+
+	AchievedAttemptsPerSecRunMedian   float64 `json:"achieved_attempts_per_sec_run_median"`
+	AchievedSuccessfulPerSecRunMedian float64 `json:"achieved_successful_per_sec_run_median"`
+	// OnTarget and NoUnexplainedLossSupported hold only if every repeat's
+	// does; there is no median of a claim.
+	OnTarget                   bool     `json:"on_target"`
+	NoUnexplainedLossSupported bool     `json:"no_unexplained_loss_supported"`
+	NoUnexplainedLossBlockers  []string `json:"no_unexplained_loss_blockers"`
+}
+
+// aggregatePoint fills the point-level throughput medians and the all-repeats
+// flags from point.Runs.
+func aggregatePoint(point *ratePointResult) {
+	var attempts, successful []float64
+	point.OnTarget = len(point.Runs) > 0
+	point.NoUnexplainedLossSupported = len(point.Runs) > 0
+	point.NoUnexplainedLossBlockers = []string{}
+	seen := map[string]bool{}
+	for _, r := range point.Runs {
+		attempts = append(attempts, r.AchievedAttemptsPerSec)
+		successful = append(successful, r.AchievedSuccessfulPerSec)
+		point.OnTarget = point.OnTarget && r.OnTarget
+		point.NoUnexplainedLossSupported = point.NoUnexplainedLossSupported && r.NoUnexplainedLossSupported
+		for _, b := range r.NoUnexplainedLossBlockers {
+			if !seen[b] {
+				seen[b] = true
+				point.NoUnexplainedLossBlockers = append(point.NoUnexplainedLossBlockers, b)
+			}
+		}
+	}
+	point.AchievedAttemptsPerSecRunMedian = medianFloat64(attempts)
+	point.AchievedSuccessfulPerSecRunMedian = medianFloat64(successful)
 }
 
 type rateSweepReport struct {
@@ -242,14 +285,15 @@ type rateSweepReport struct {
 	GeneratedAt    string            `json:"generated_at"`
 	AssumptionNote string            `json:"assumption_note"`
 	CPUScopeNote   string            `json:"cpu_scope_note"`
+	LossTolerance  *int64            `json:"loss_tolerance,omitempty"`
 	Points         []ratePointResult `json:"points"`
 }
 
 const cpuScopeNote = "agent process CPU, excludes BPF time, includes 10 Hz observer"
 
 const soleInitiatorAssumption = "This tool assumes it is the sole TCP initiator to its target destination(s) " +
-	"during the measurement window. observed_attempts exceeding generator_n for the same destinations " +
-	"(see each run's contamination_warning) means background traffic is contaminating the measurement."
+	"during the measurement window. foreign_attempts_clean > 0, or missing_attempts_clean below -loss_tolerance, " +
+	"means other traffic is contaminating the measurement (loss_status contaminated)."
 
 func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, error) {
 	destKey := cfg.Target
@@ -262,6 +306,11 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 		GeneratedAt:    time.Now().Format(time.RFC3339),
 		AssumptionNote: soleInitiatorAssumption,
 		CPUScopeNote:   cpuScopeNote,
+	}
+
+	if cfg.HasLossTolerance {
+		tol := cfg.LossTolerance
+		report.LossTolerance = &tol
 	}
 
 	if !ratesAscending(cfg.Rates) {
@@ -281,9 +330,9 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 			if err != nil {
 				return report, fmt.Errorf("rate=%d run=%d: %w", rate, i, err)
 			}
-			if result.ContaminationWarning {
-				fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: observed_attempts (%d) > generator_n (%d) for rate=%d run=%d -- %s\n",
-					result.ObservedAttempts, result.GeneratorN, rate, i, soleInitiatorAssumption)
+			if result.LossStatus == lossContaminated {
+				fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: loss_status is contaminated (foreign_attempts_clean %d, missing_attempts_clean %d) -- %s\n",
+					rate, i, result.ForeignAttemptsClean, result.MissingAttemptsClean, soleInitiatorAssumption)
 			}
 			point.Runs = append(point.Runs, result)
 			cpuMeans = append(cpuMeans, result.AgentProcessCPUPctMean)
@@ -296,6 +345,7 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 		point.AgentProcessCPUPctMeanRunMedian = medianFloat64(cpuMeans)
 		point.AgentProcessCPUPctP50RunMedian = medianFloat64(cpuP50s)
 		point.AgentProcessCPUPctP95RunMedian = medianFloat64(cpuP95s)
+		aggregatePoint(&point)
 		report.Points = append(report.Points, point)
 	}
 
@@ -366,21 +416,19 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 
 	attemptsAtStart, errsAtStart := gen.Snapshot()
+	gStartAt := time.Now()
 	sampler := newTopSampler(client, cfg.MetricsAddr, cfg.Steady, map[string]bool{destKey: true}, cfg.Comm)
-	if err := sampler.Prime(); err != nil {
+	if err := sampler.Prime(attemptsAtStart); err != nil {
 		return runResult{}, fmt.Errorf("priming top sampler: %w", err)
 	}
 
 	// topSampler polls on its own faster ticker (topSamplerPollInterval),
-	// independent of the 1s cpu/rss cadence below. Its Poll only sees each
-	// aggregator window's Attempts sum as of its *last* poll before a
-	// rotation, not at the rotation instant itself, so a slower poll
-	// interval would silently undercount observed_attempts by up to one
-	// poll interval's worth of dials on every rotation -- at 1Hz and a few
-	// thousand conn/s that is not a rounding error. Polling at
-	// topSamplerPollInterval instead bounds that per-rotation loss to
-	// roughly rate * topSamplerPollInterval, so a reader can size the
-	// residual bias themselves.
+	// independent of the 1s cpu/rss cadence below. The clean-interval totals
+	// use only polls that fall in one aggregator window, so a rotation drops
+	// that one interval (about topSamplerPollInterval of the steady phase)
+	// from both the generator and observed counts; the poll interval is
+	// reported as top_poll_interval_ms and bounds the coverage cost per
+	// rotation.
 	var samplerWG sync.WaitGroup
 	var samplerErr error
 	stopSampler := make(chan struct{})
@@ -394,7 +442,8 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 			case <-stopSampler:
 				return
 			case <-pollTicker.C:
-				if err := sampler.Poll(); err != nil {
+				g, _ := gen.Snapshot()
+				if err := sampler.Poll(g); err != nil {
 					samplerErr = err
 					return
 				}
@@ -455,7 +504,8 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 
 	attemptsAtEnd, errsAtEnd := gen.Snapshot()
-	if err := sampler.Poll(); err != nil {
+	gEndAt := time.Now()
+	if err := sampler.Poll(attemptsAtEnd); err != nil {
 		return runResult{}, fmt.Errorf("final top sample: %w", err)
 	}
 	innerPost, err := fetch()
@@ -505,17 +555,36 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, err
 	}
 
-	d, err := deltas(innerPre, innerPost, "bpf_ring_reserve_failed", "go_queue_overflow", "bpf_outcome_dropped")
+	clean, err := computeClean(sampler.own, sampler.foreign, generatorN, innerPre, innerPost)
 	if err != nil {
 		return runResult{}, err
 	}
-	deltaRing, deltaQueue, deltaOutcomeDropped := d[0], d[1], d[2]
-	totalExplained := deltaRing + deltaQueue
-
-	unexplained := int64(generatorN) - int64(observed) - totalExplained
-	if unexplained < 0 {
-		unexplained = 0
+	clean.LossStatus = lossStatus(lossStatusInputs{
+		Foreign:      clean.ForeignAttemptsClean,
+		Missing:      clean.MissingAttemptsClean,
+		LowerBound:   clean.UnexplainedCleanLowerBound,
+		Coverage:     clean.Coverage,
+		Backlog:      loss.BacklogChangeEventsSteady,
+		Tolerance:    cfg.LossTolerance,
+		HasTolerance: cfg.HasLossTolerance,
+	})
+	recursion := computeRecursion(outerPre, outerPost)
+	tp, err := computeThroughput(generatorN, dialErrors, gEndAt.Sub(gStartAt).Seconds(), rate)
+	if err != nil {
+		return runResult{}, err
 	}
+	blockers := claimBlockers(claimInputs{
+		PipelineResidual:          loss.PipelineResidual,
+		HookGap:                   loss.HookGap,
+		LossStatus:                clean.LossStatus,
+		MetadataInsertFailDelta:   loss.MetadataInsertFailDelta,
+		DrainStable:               drainStable,
+		GeneratorDrained:          genDrained,
+		GeneratorPreconnectErrors: preconnect,
+		Coverage:                  clean.Coverage,
+		RotationMismatch:          clean.RotationMismatch,
+		Recursion:                 recursion,
+	})
 
 	return runResult{
 		RunIndex:                       runIndex,
@@ -527,7 +596,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		GeneratorPreconnectErrors:      preconnect,
 		GeneratorTotalAttempts:         generatorTotal,
 		GeneratorDrained:               genDrained,
-		ObservedAttempts:               observed,
+		ObservedAttemptsFullWindow:     observed,
 		MetricsPre:                     innerPre,
 		MetricsPost:                    innerPost,
 		MetricsOuterPre:                outerPre,
@@ -538,12 +607,11 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		IdleBackgroundConnectsEstimate: idleRate * outerElapsed.Seconds(),
 		DrainStable:                    drainStable,
 		lossResult:                     loss,
-		DeltaRingReserveFailed:         deltaRing,
-		DeltaGoQueueOverflow:           deltaQueue,
-		DeltaOutcomeDropped:            deltaOutcomeDropped,
-		TotalExplained:                 totalExplained,
-		Unexplained:                    unexplained,
-		ContaminationWarning:           observed > generatorN,
+		cleanResult:                    clean,
+		recursionResult:                recursion,
+		throughput:                     tp,
+		NoUnexplainedLossSupported:     len(blockers) == 0,
+		NoUnexplainedLossBlockers:      blockers,
 		AgentProcessCPUPctSamples:      cpuSamples,
 		AgentProcessCPUPctMean:         cpuMean,
 		AgentProcessCPUPctP50:          percentile(cpuSamples, 50),

@@ -17,6 +17,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"pathpulse/internal/aggregate"
 )
 
 // These tests run the real measurement loops against a fake daemon, with
@@ -121,11 +123,6 @@ func risingMetrics(call int) fakeReply {
 //
 //	0 idle start, 1 outer pre, 2 inner pre, 3 inner post,
 //	4 and 5 drain polls (go_events_processed unchanged), 6 outer post.
-//
-// The legacy unexplained formula still reads the inner bracket:
-//
-//	total_explained = d(bpf_ring_reserve_failed) + d(go_queue_overflow)
-//	unexplained     = max(0, generator_n - observed_attempts - total_explained)
 func TestRunRatePointAccounting(t *testing.T) {
 	skipIfShort(t)
 	fastSequence(t)
@@ -185,8 +182,8 @@ func TestRunRatePointAccounting(t *testing.T) {
 	if !res.GeneratorDrained || !res.DrainStable {
 		t.Errorf("generator drained %v, drain stable %v, want both true", res.GeneratorDrained, res.DrainStable)
 	}
-	if res.ObservedAttempts != observed {
-		t.Errorf("ObservedAttempts = %d, want %d", res.ObservedAttempts, observed)
+	if res.ObservedAttemptsFullWindow != observed {
+		t.Errorf("ObservedAttemptsFullWindow = %d, want %d", res.ObservedAttemptsFullWindow, observed)
 	}
 
 	// Outer bracket: outerPre -> outerPost.
@@ -224,22 +221,38 @@ func TestRunRatePointAccounting(t *testing.T) {
 		t.Errorf("IdleBackgroundConnectsEstimate = %v, want rate x outer bracket = %v", res.IdleBackgroundConnectsEstimate, want)
 	}
 
-	// Legacy inner-bracket accounting is unchanged.
-	if res.DeltaRingReserveFailed != 3 || res.DeltaGoQueueOverflow != 4 || res.DeltaOutcomeDropped != 2 {
-		t.Errorf("inner deltas (ring, queue, outcome) = (%d, %d, %d), want (3, 4, 2)", res.DeltaRingReserveFailed, res.DeltaGoQueueOverflow, res.DeltaOutcomeDropped)
-	}
-	if res.TotalExplained != 3+4 {
-		t.Errorf("TotalExplained = %d, want 7 (ring + queue only)", res.TotalExplained)
-	}
-	if res.GeneratorN <= observed+7 {
+	// Clean-interval accounting. The scripted window never rotates, so every
+	// poll interval is clean and the whole steady phase is covered.
+	if res.GeneratorN <= observed+6 {
 		t.Fatalf("GeneratorN = %d; too few attempts at 200/s to check the unclamped formula", res.GeneratorN)
 	}
-	if want := int64(res.GeneratorN) - observed - 7; res.Unexplained != want {
-		t.Errorf("Unexplained = %d, want generator_n(%d) - observed(%d) - explained(7) = %d", res.Unexplained, res.GeneratorN, observed, want)
+	if res.GeneratorNClean != res.GeneratorN || res.Coverage != 1 {
+		t.Errorf("generator_n_clean %d coverage %v, want %d and 1", res.GeneratorNClean, res.Coverage, res.GeneratorN)
 	}
-	if res.ContaminationWarning {
-		t.Error("ContaminationWarning set with observed < generator_n")
+	if res.ObservedAttemptsClean != observed || res.ForeignAttemptsClean != 0 {
+		t.Errorf("observed clean %d foreign %d, want %d and 0", res.ObservedAttemptsClean, res.ForeignAttemptsClean, observed)
 	}
+	if res.WindowRotations != 0 || res.WindowsCompletedDelta != 0 || res.RotationMismatch {
+		t.Errorf("rotations %d windows delta %d mismatch %v, want 0 0 false", res.WindowRotations, res.WindowsCompletedDelta, res.RotationMismatch)
+	}
+	if want := int64(res.GeneratorN) - observed; res.MissingAttemptsClean != want {
+		t.Errorf("MissingAttemptsClean = %d, want %d", res.MissingAttemptsClean, want)
+	}
+	// Inner bracket: insert ok+fail +102, started +100, queue overflow +4.
+	if res.ConnectPathRingFailures != 2 || res.DeltaGoQueueOverflow != 4 || res.DeltaGoEdgeCardOverflow != 0 || res.ExplainedClean != 6 {
+		t.Errorf("connect-path %d queue %d edge %d explained %d, want 2 4 0 6",
+			res.ConnectPathRingFailures, res.DeltaGoQueueOverflow, res.DeltaGoEdgeCardOverflow, res.ExplainedClean)
+	}
+	if want := res.MissingAttemptsClean - 6; res.UnexplainedCleanLowerBound != want {
+		t.Errorf("UnexplainedCleanLowerBound = %d, want %d", res.UnexplainedCleanLowerBound, want)
+	}
+	if res.LossStatus != lossNotEvaluated {
+		t.Errorf("LossStatus = %q, want %q without a tolerance", res.LossStatus, lossNotEvaluated)
+	}
+	if !res.Available || res.NoUnexplainedLossSupported || len(res.NoUnexplainedLossBlockers) == 0 {
+		t.Errorf("recursion available %v, flag %v, blockers %v: the scripted loss must block the claim", res.Available, res.NoUnexplainedLossSupported, res.NoUnexplainedLossBlockers)
+	}
+	checkThroughput(t, res, 200)
 	if !reflect.DeepEqual(res.MetricsPre, innerPre) || !reflect.DeepEqual(res.MetricsPost, innerPost) ||
 		!reflect.DeepEqual(res.MetricsOuterPre, outerPre) || !reflect.DeepEqual(res.MetricsOuterPost, outerPost) {
 		t.Errorf("metrics snapshots not reported as fetched: %v %v %v %v", res.MetricsPre, res.MetricsPost, res.MetricsOuterPre, res.MetricsOuterPost)
@@ -280,31 +293,85 @@ func TestRunRatePointContamination(t *testing.T) {
 	target := selfTarget(t)
 	host, port := splitTarget(t, target)
 
-	top := func(call int) fakeReply {
-		if call == 0 {
-			return okReply(topBody(1_000))
-		}
-		// Far more attempts to our destination than we could have made.
-		return okReply(topBody(1_000, rankedEdge(host, port, 99, 1_000_000)))
+	foreign := rankedEdge(host, port, 7, 4)
+	foreign.Key.Command = "curl"
+
+	tests := []struct {
+		name         string
+		edges        []aggregate.RankedEdge
+		wantForeign  uint64
+		wantObserved uint64
+	}{
+		{"more own attempts than dials", []aggregate.RankedEdge{rankedEdge(host, port, 99, 1_000_000)}, 0, 1_000_000},
+		{"another comm dials the destination", []aggregate.RankedEdge{foreign}, 4, 0},
 	}
-	d := newFakeDaemon(t, risingMetrics, top)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			top := func(call int) fakeReply {
+				if call == 0 {
+					return okReply(topBody(1_000))
+				}
+				return okReply(topBody(1_000, tt.edges...))
+			}
+			d := newFakeDaemon(t, risingMetrics, top)
+			cfg := quickRateConfig(d, target)
+			cfg.LossTolerance, cfg.HasLossTolerance = 3, true
+
+			res, err := runRatePoint(context.Background(), cfg, 200, 0, target)
+			if err != nil {
+				t.Fatalf("runRatePoint: %v", err)
+			}
+			if res.ObservedAttemptsClean != tt.wantObserved || res.ForeignAttemptsClean != tt.wantForeign {
+				t.Fatalf("observed clean %d foreign clean %d, want %d and %d", res.ObservedAttemptsClean, res.ForeignAttemptsClean, tt.wantObserved, tt.wantForeign)
+			}
+			if res.LossStatus != lossContaminated || res.NoUnexplainedLossSupported {
+				t.Errorf("LossStatus %q flag %v, want contaminated and false", res.LossStatus, res.NoUnexplainedLossSupported)
+			}
+		})
+	}
+}
+
+// A window that rotates at one poll drops that interval from both clean
+// totals, counts one rotation, and leaves the throughput labels tied to the
+// measured steady seconds.
+func TestRunRatePointRotation(t *testing.T) {
+	skipIfShort(t)
+	fastSequence(t)
+	fakePATH(t, map[string]string{})
+	target := selfTarget(t)
+	host, port := splitTarget(t, target)
+
+	const rotateAt = 3
+	top := func(call int) fakeReply {
+		window := uint64(1_000)
+		if call >= rotateAt {
+			window = 2_000
+		}
+		return okReply(topBody(window, rankedEdge(host, port, 1, uint64(call))))
+	}
+	// Inner pre is read 3rd, inner post 4th; one window completes between.
+	metrics := script(t, "metrics",
+		okReply(allCounters(nil)), okReply(allCounters(nil)), okReply(allCounters(nil)),
+		okReply(allCounters(map[string]uint64{"go_aggregator_windows_completed": 1, "bpf_connect_started_emitted": 10})),
+		okReply(allCounters(map[string]uint64{"go_aggregator_windows_completed": 1, "bpf_connect_started_emitted": 10})),
+		okReply(allCounters(map[string]uint64{"go_aggregator_windows_completed": 1, "bpf_connect_started_emitted": 10})),
+		okReply(allCounters(map[string]uint64{"go_aggregator_windows_completed": 1, "bpf_connect_started_emitted": 10})))
+	d := newFakeDaemon(t, metrics, top)
 
 	res, err := runRatePoint(context.Background(), quickRateConfig(d, target), 200, 0, target)
 	if err != nil {
 		t.Fatalf("runRatePoint: %v", err)
 	}
-	if res.ObservedAttempts != 1_000_000 {
-		t.Fatalf("ObservedAttempts = %d, want 1000000", res.ObservedAttempts)
+	if res.WindowRotations != 1 || res.WindowsCompletedDelta != 1 || res.RotationMismatch {
+		t.Errorf("rotations %d windows delta %d mismatch %v, want 1 1 false", res.WindowRotations, res.WindowsCompletedDelta, res.RotationMismatch)
 	}
-	if !res.ContaminationWarning {
-		t.Error("ContaminationWarning not set with observed > generator_n")
+	if res.GeneratorNClean >= res.GeneratorN {
+		t.Errorf("GeneratorNClean = %d, want below GeneratorN = %d", res.GeneratorNClean, res.GeneratorN)
 	}
-	if res.TotalExplained != 0 {
-		t.Errorf("TotalExplained = %d, want 0", res.TotalExplained)
+	if res.Coverage <= 0 || res.Coverage >= 1 {
+		t.Errorf("Coverage = %v, want strictly between 0 and 1", res.Coverage)
 	}
-	if res.Unexplained != 0 {
-		t.Errorf("Unexplained = %d, want 0 (clamped)", res.Unexplained)
-	}
+	checkThroughput(t, res, 200)
 }
 
 // A failed /api/v1/top poll must fail the run, not silently undercount
@@ -471,6 +538,7 @@ func TestRateSweepCmdReport(t *testing.T) {
 		"--http", d.URL() + "/",
 		"--rates", "150",
 		"--repeats", "2",
+		"--loss-tolerance", "3",
 		"--quick",
 		"--warmup", "10ms",
 		"--steady", "500ms",
@@ -517,12 +585,10 @@ func TestRateSweepCmdReport(t *testing.T) {
 		if run.RunIndex != i || run.Warmup != 0.01 || run.Steady != 0.5 || run.Cooldown != 0.01 {
 			t.Errorf("run %d header = (%d, %v, %v, %v), want (%d, 0.01, 0.5, 0.01)", i, run.RunIndex, run.Warmup, run.Steady, run.Cooldown, i)
 		}
-		if run.DeltaRingReserveFailed != 1 || run.TotalExplained != 1 {
-			t.Errorf("run %d: ring delta %d, total explained %d, want 1 and 1", i, run.DeltaRingReserveFailed, run.TotalExplained)
+		if run.ObservedAttemptsClean != 0 || run.MissingAttemptsClean != int64(run.GeneratorNClean) {
+			t.Errorf("run %d: observed clean %d missing clean %d generator clean %d, want 0 and generator clean", i, run.ObservedAttemptsClean, run.MissingAttemptsClean, run.GeneratorNClean)
 		}
-		if run.ObservedAttempts != 0 || run.Unexplained != int64(run.GeneratorN)-1 {
-			t.Errorf("run %d: observed %d unexplained %d generator %d, want 0 and generator-1", i, run.ObservedAttempts, run.Unexplained, run.GeneratorN)
-		}
+		checkThroughput(t, run, 150)
 		checkRunSamples(t, run)
 		means = append(means, run.AgentProcessCPUPctMean)
 		p50s = append(p50s, run.AgentProcessCPUPctP50)
@@ -533,6 +599,21 @@ func TestRateSweepCmdReport(t *testing.T) {
 	if point.AgentProcessCPUPctMeanRunMedian != medianFloat64(means) || point.AgentProcessCPUPctP50RunMedian != medianFloat64(p50s) || point.AgentProcessCPUPctP95RunMedian != medianFloat64(p95s) {
 		t.Errorf("run medians = (%v, %v, %v), want medians of %v, %v, %v",
 			point.AgentProcessCPUPctMeanRunMedian, point.AgentProcessCPUPctP50RunMedian, point.AgentProcessCPUPctP95RunMedian, means, p50s, p95s)
+	}
+	if report.LossTolerance == nil || *report.LossTolerance != 3 {
+		t.Errorf("report loss_tolerance = %v, want 3", report.LossTolerance)
+	}
+	if point.NoUnexplainedLossSupported {
+		t.Error("point flag true although every scripted run has loss")
+	}
+	var attempts []float64
+	allOn := true
+	for _, run := range point.Runs {
+		attempts = append(attempts, run.AchievedAttemptsPerSec)
+		allOn = allOn && run.OnTarget
+	}
+	if point.AchievedAttemptsPerSecRunMedian != medianFloat64(attempts) || point.OnTarget != allOn {
+		t.Errorf("point median %v on_target %v, want %v and %v", point.AchievedAttemptsPerSecRunMedian, point.OnTarget, medianFloat64(attempts), allOn)
 	}
 	if point.MaxRSSPeakBytes != maxPeak || point.VmHWMBytes != maxHWM {
 		t.Errorf("rss = (max peak %d, vmhwm %d), want (%d, %d)", point.MaxRSSPeakBytes, point.VmHWMBytes, maxPeak, maxHWM)
@@ -778,4 +859,22 @@ func TestRateSweepCmdRejectsBadTargetAndAgent(t *testing.T) {
 			t.Fatalf("error = %v, want the pgrep hint", err)
 		}
 	})
+}
+
+// checkThroughput verifies the achieved-load labels follow the measured
+// steady seconds, which are at least the configured steady phase.
+func checkThroughput(t *testing.T, res runResult, target int) {
+	t.Helper()
+	if res.SteadyMeasuredSeconds < res.Steady {
+		t.Errorf("SteadyMeasuredSeconds = %v below the configured %v", res.SteadyMeasuredSeconds, res.Steady)
+	}
+	if want := float64(res.GeneratorN) / res.SteadyMeasuredSeconds; res.AchievedAttemptsPerSec != want {
+		t.Errorf("AchievedAttemptsPerSec = %v, want generator_n / steady_measured_seconds = %v", res.AchievedAttemptsPerSec, want)
+	}
+	if want := float64(res.GeneratorN-res.GeneratorDialErrors) / res.SteadyMeasuredSeconds; res.AchievedSuccessfulPerSec != want {
+		t.Errorf("AchievedSuccessfulPerSec = %v, want %v", res.AchievedSuccessfulPerSec, want)
+	}
+	if res.TopPollIntervalMS != float64(topSamplerPollInterval.Milliseconds()) {
+		t.Errorf("TopPollIntervalMS = %v, want %v", res.TopPollIntervalMS, topSamplerPollInterval.Milliseconds())
+	}
 }

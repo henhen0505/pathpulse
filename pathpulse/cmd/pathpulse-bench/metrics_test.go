@@ -323,11 +323,11 @@ func TestTopSampler(t *testing.T) {
 			d := newFakeDaemon(t, nil, script(t, "top", replies...))
 			s := newTopSampler(d.srv.Client(), d.URL(), 30*time.Second, map[string]bool{samplerDest: true}, "pathpulse-bench")
 
-			if err := s.Prime(); err != nil {
+			if err := s.Prime(0); err != nil {
 				t.Fatalf("Prime: %v", err)
 			}
 			for i := range tt.polls {
-				if err := s.Poll(); err != nil {
+				if err := s.Poll(0); err != nil {
 					t.Fatalf("Poll #%d: %v", i+1, err)
 				}
 			}
@@ -362,11 +362,11 @@ func TestTopSamplerFiltersDestinations(t *testing.T) {
 	dests := map[string]bool{"127.0.0.1:9000": true, "127.0.0.2:9000": true}
 	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, dests, "pathpulse-bench")
 
-	if err := s.Prime(); err != nil {
+	if err := s.Prime(0); err != nil {
 		t.Fatalf("Prime: %v", err)
 	}
 	for i := 0; i < 2; i++ {
-		if err := s.Poll(); err != nil {
+		if err := s.Poll(0); err != nil {
 			t.Fatalf("Poll: %v", err)
 		}
 	}
@@ -378,7 +378,7 @@ func TestTopSamplerFiltersDestinations(t *testing.T) {
 func TestTopSamplerPrimeNoWindow(t *testing.T) {
 	d := newFakeDaemon(t, nil, script(t, "top", okReply(topBody(0))))
 	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true}, "pathpulse-bench")
-	err := s.Prime()
+	err := s.Prime(0)
 	if err == nil || !strings.Contains(err.Error(), "start_ns=0") {
 		t.Fatalf("Prime error = %v, want a start_ns=0 error", err)
 	}
@@ -390,10 +390,10 @@ func TestTopSamplerNoDestinations(t *testing.T) {
 		okReply(topBody(100, dst(90))),
 	))
 	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, nil, "pathpulse-bench")
-	if err := s.Prime(); err != nil {
+	if err := s.Prime(0); err != nil {
 		t.Fatalf("Prime: %v", err)
 	}
-	if err := s.Poll(); err != nil {
+	if err := s.Poll(0); err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
 	if got := s.Finish(); got != 0 {
@@ -404,7 +404,7 @@ func TestTopSamplerNoDestinations(t *testing.T) {
 func TestTopSamplerPrimeError(t *testing.T) {
 	d := newFakeDaemon(t, nil, script(t, "top", errReply(http.StatusServiceUnavailable)))
 	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true}, "pathpulse-bench")
-	if err := s.Prime(); err == nil || !strings.Contains(err.Error(), "status 503") {
+	if err := s.Prime(0); err == nil || !strings.Contains(err.Error(), "status 503") {
 		t.Fatalf("Prime error = %v, want a status 503 error", err)
 	}
 }
@@ -417,16 +417,16 @@ func TestTopSamplerPollErrorLeavesStateIntact(t *testing.T) {
 		okReply(topBody(200, dst(6))),
 	))
 	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true}, "pathpulse-bench")
-	if err := s.Prime(); err != nil {
+	if err := s.Prime(0); err != nil {
 		t.Fatalf("Prime: %v", err)
 	}
-	if err := s.Poll(); err != nil {
+	if err := s.Poll(0); err != nil {
 		t.Fatalf("Poll #1: %v", err)
 	}
-	if err := s.Poll(); err == nil {
+	if err := s.Poll(0); err == nil {
 		t.Fatal("Poll #2: expected error from 500 response")
 	}
-	if err := s.Poll(); err != nil {
+	if err := s.Poll(0); err != nil {
 		t.Fatalf("Poll #3: %v", err)
 	}
 	if got, want := s.Finish(), uint64((50-40)+6); got != want {
@@ -489,10 +489,10 @@ func TestTopSamplerFiltersByComm(t *testing.T) {
 	d := newFakeDaemon(t, nil, script(t, "top", okReply(window(4)), okReply(window(10))))
 	dests := map[string]bool{"127.0.0.1:9000": true}
 	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, dests, "pathpulse-bench")
-	if err := s.Prime(); err != nil {
+	if err := s.Prime(0); err != nil {
 		t.Fatalf("Prime: %v", err)
 	}
-	if err := s.Poll(); err != nil {
+	if err := s.Poll(0); err != nil {
 		t.Fatalf("Poll: %v", err)
 	}
 	if got, want := s.Finish(), uint64(10-4); got != want {

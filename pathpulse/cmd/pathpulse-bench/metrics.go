@@ -107,6 +107,48 @@ type topSampler struct {
 	lastWindowStart  uint64
 	lastEdgeSum      uint64
 	total            uint64
+
+	// own and foreign are the clean-interval folds for this tool's own
+	// edges and for other commands' edges to the same destinations.
+	own     foldState
+	foreign foldState
+}
+
+// foldState is the clean-interval accumulator for one set of edges. Only poll
+// intervals that begin and end in the same aggregator window contribute; an
+// interval that straddles a rotation is left out of both totals, so dials
+// that landed in the old window after the last poll cannot show up as loss.
+type foldState struct {
+	primed      bool
+	lastGen     uint64
+	lastWindow  uint64
+	lastSum     uint64
+	SumClean    uint64 // sum of per-interval attempt deltas
+	GenClean    uint64 // sum of per-interval generator deltas
+	Rotations   int64
+	Regressions int64 // same-window intervals where the sum or generator count went down
+}
+
+// foldTopSample folds one poll (generator count captured just before the
+// fetch, the window's start, the edge-attempt sum) into state. The first call
+// only records the baseline.
+func foldTopSample(st foldState, gen, windowStart, sum uint64) foldState {
+	if !st.primed {
+		st.primed = true
+		st.lastGen, st.lastWindow, st.lastSum = gen, windowStart, sum
+		return st
+	}
+	switch {
+	case windowStart != st.lastWindow:
+		st.Rotations++
+	case sum < st.lastSum || gen < st.lastGen:
+		st.Regressions++
+	default:
+		st.SumClean += sum - st.lastSum
+		st.GenClean += gen - st.lastGen
+	}
+	st.lastGen, st.lastWindow, st.lastSum = gen, windowStart, sum
+	return st
 }
 
 func newTopSampler(client *http.Client, baseURL string, window time.Duration, destinations map[string]bool, comm string) *topSampler {
@@ -127,17 +169,11 @@ func (s *topSampler) isOwnEdge(edge aggregate.RankedEdge) bool {
 }
 
 // Prime takes a baseline /api/v1/top snapshot. Call it once, immediately at
-// the instant the measurement period begins (mirroring cpuSampler.Prime) --
-// NOT lazily on the first Poll call, which would only happen a full sample
-// interval (~1s) later and would misattribute that first second's worth of
-// genuine in-period attempts to the baseline instead, silently
-// undercounting observed_attempts by roughly one sample interval's traffic
-// (this is exactly the bug an earlier version of this sampler had: it
-// inferred the baseline from Poll's first call rather than from an explicit
-// Prime at t=0, discarding real steady-state attempts along with the
-// pre-period ones).
-func (s *topSampler) Prime() error {
-	sum, windowStart, err := s.fetchMatchingSum()
+// the instant the measurement period begins (mirroring cpuSampler.Prime), not
+// lazily on the first Poll: gen is the generator's attempt count captured just
+// before this fetch.
+func (s *topSampler) Prime(gen uint64) error {
+	own, foreign, windowStart, err := s.fetchSums()
 	if err != nil {
 		return err
 	}
@@ -145,32 +181,42 @@ func (s *topSampler) Prime() error {
 		return fmt.Errorf("no aggregator window is open (start_ns=0): the daemon saw no events during warmup")
 	}
 	s.inBaselineWindow = true
-	s.baselineSum = sum
+	s.baselineSum = own
 	s.lastWindowStart = windowStart
-	s.lastEdgeSum = sum
+	s.lastEdgeSum = own
+	s.own = foldTopSample(foldState{}, gen, windowStart, own)
+	s.foreign = foldTopSample(foldState{}, gen, windowStart, foreign)
 	return nil
 }
 
-func (s *topSampler) fetchMatchingSum() (sum uint64, windowStart uint64, err error) {
+// fetchSums returns the attempts summed over this tool's own edges and over
+// other commands' edges to the same destinations.
+func (s *topSampler) fetchSums() (own, foreign uint64, windowStart uint64, err error) {
 	resp, err := fetchTop(s.client, s.baseURL, s.window)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	for _, edge := range resp.Ranked {
-		if s.isOwnEdge(edge) {
-			sum += edge.Stats.Attempts
+		switch {
+		case s.isOwnEdge(edge):
+			own += edge.Stats.Attempts
+		case s.matchesDestination(edge):
+			foreign += edge.Stats.Attempts
 		}
 	}
-	return sum, resp.Window.StartNS, nil
+	return own, foreign, resp.Window.StartNS, nil
 }
 
 // Poll fetches one /api/v1/top snapshot and folds it into the running
-// total. Callers must call Prime before the first Poll.
-func (s *topSampler) Poll() error {
-	sum, windowStart, err := s.fetchMatchingSum()
+// totals. gen is the generator's attempt count captured just before this
+// fetch. Callers must call Prime before the first Poll.
+func (s *topSampler) Poll(gen uint64) error {
+	sum, foreign, windowStart, err := s.fetchSums()
 	if err != nil {
 		return err
 	}
+	s.own = foldTopSample(s.own, gen, windowStart, sum)
+	s.foreign = foldTopSample(s.foreign, gen, windowStart, foreign)
 
 	if windowStart != s.lastWindowStart {
 		// The window rotated since the last poll: bank the last value we
@@ -193,9 +239,10 @@ func (s *topSampler) Poll() error {
 }
 
 // Finish folds in whatever the still-open final window accumulated (net of
-// its baseline, if it's the same window that was already open at the first
-// Poll call) and returns the cumulative observed-attempt count across the
-// whole sampled period.
+// its baseline, if it's the same window that was already open at Prime) and
+// returns the cumulative observed-attempt count across the whole sampled
+// period. It is a diagnostic: it loses the dials that land in a window after
+// its last poll before a rotation.
 func (s *topSampler) Finish() uint64 {
 	if s.inBaselineWindow {
 		return s.total + subtractFloor(s.lastEdgeSum, s.baselineSum)

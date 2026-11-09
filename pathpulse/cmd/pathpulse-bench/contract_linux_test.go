@@ -67,7 +67,7 @@ func TestTopResponseWireContract(t *testing.T) {
 	}
 
 	s := newTopSampler(srv.Client(), srv.URL, 30*time.Second, map[string]bool{"127.0.0.1:9000": true}, "pathpulse-bench")
-	if err := s.Prime(); err != nil {
+	if err := s.Prime(0); err != nil {
 		t.Fatalf("Prime: %v", err)
 	}
 	if s.baselineSum != 12 {

@@ -1,0 +1,208 @@
+package main
+
+import (
+	"fmt"
+	"math"
+)
+
+// Package vars so tests can vary them.
+var (
+	// coverageFloor is the smallest generator_n_clean / generator_n at which
+	// a loss verdict is attempted.
+	coverageFloor = 0.90
+	// onTargetTolerance is how far achieved attempts/s may sit from the
+	// target rate and still count as on target.
+	onTargetTolerance = 0.02
+)
+
+// Loss statuses.
+const (
+	lossContaminated = "contaminated"
+	lossNotEvaluated = "not_evaluated"
+	lossUndetermined = "undetermined"
+	lossPresent      = "present"
+	lossNone         = "none_within_tolerance"
+)
+
+// cleanResult is the clean-interval accounting for one steady phase.
+type cleanResult struct {
+	GeneratorNClean       uint64  `json:"generator_n_clean"`
+	ObservedAttemptsClean uint64  `json:"observed_attempts_clean"`
+	ForeignAttemptsClean  uint64  `json:"foreign_attempts_clean"`
+	WindowRotations       int64   `json:"window_rotations"`
+	WindowsCompletedDelta int64   `json:"windows_completed_delta"`
+	RotationMismatch      bool    `json:"rotation_mismatch"`
+	Coverage              float64 `json:"coverage"`
+
+	// MissingAttemptsClean is generator_n_clean - observed_attempts_clean,
+	// signed and not clamped.
+	MissingAttemptsClean int64 `json:"missing_attempts_clean"`
+	// ConnectPathRingFailures is delta(insert_ok + insert_fail) -
+	// delta(connect_started_emitted) over the steady phase.
+	ConnectPathRingFailures int64 `json:"connect_path_ring_failures_steady"`
+	DeltaGoQueueOverflow    int64 `json:"delta_go_queue_overflow_steady"`
+	DeltaGoEdgeCardOverflow int64 `json:"delta_go_edge_cardinality_overflow_steady"`
+	// ExplainedClean is host-wide, so it can only be overcounted, which leans
+	// favorable.
+	ExplainedClean int64 `json:"explained_clean"`
+	// UnexplainedCleanLowerBound is missing_attempts_clean - explained_clean,
+	// signed.
+	UnexplainedCleanLowerBound int64 `json:"unexplained_clean_lower_bound"`
+
+	LossStatus string `json:"loss_status"`
+}
+
+// lossStatusInputs are the values the loss-status decision reads.
+type lossStatusInputs struct {
+	Foreign      uint64
+	Missing      int64
+	LowerBound   int64
+	Coverage     float64
+	Backlog      int64
+	Tolerance    int64
+	HasTolerance bool
+}
+
+// lossStatus applies the decision order: contaminated, not_evaluated,
+// undetermined, present, none_within_tolerance.
+func lossStatus(in lossStatusInputs) string {
+	if in.Foreign > 0 || (in.HasTolerance && in.Missing < -in.Tolerance) {
+		return lossContaminated
+	}
+	if !in.HasTolerance {
+		return lossNotEvaluated
+	}
+	lo, hi := min(in.LowerBound, in.Missing), max(in.LowerBound, in.Missing)
+	if in.Coverage < coverageFloor || in.Backlog > in.Tolerance || (lo <= in.Tolerance && hi > in.Tolerance) {
+		return lossUndetermined
+	}
+	if in.LowerBound > in.Tolerance {
+		return lossPresent
+	}
+	return lossNone
+}
+
+// computeClean derives the clean-interval figures. own and foreign are the
+// sampler's folds; generatorN is the steady-phase attempt count. The deltas
+// come from the inner (steady) bracket. The loss status is left for the
+// caller, which also knows the backlog change.
+func computeClean(own, foreign foldState, generatorN uint64, innerPre, innerPost map[string]uint64) (cleanResult, error) {
+	if own.Regressions > 0 || foreign.Regressions > 0 {
+		return cleanResult{}, fmt.Errorf("top sample went backwards within one window (%d own, %d foreign intervals)", own.Regressions, foreign.Regressions)
+	}
+	if generatorN == 0 || generatorN > uint64(1<<62) || own.GenClean > generatorN {
+		return cleanResult{}, fmt.Errorf("generator counts out of range: steady %d, clean %d", generatorN, own.GenClean)
+	}
+	d, err := deltas(innerPre, innerPost,
+		"bpf_metadata_insert_ok", "bpf_metadata_insert_fail", "bpf_connect_started_emitted",
+		"go_queue_overflow", "go_edge_cardinality_overflow", "go_aggregator_windows_completed")
+	if err != nil {
+		return cleanResult{}, fmt.Errorf("inner bracket: %w", err)
+	}
+	res := cleanResult{
+		GeneratorNClean:         own.GenClean,
+		ObservedAttemptsClean:   own.SumClean,
+		ForeignAttemptsClean:    foreign.SumClean,
+		WindowRotations:         own.Rotations,
+		WindowsCompletedDelta:   d[5],
+		Coverage:                float64(own.GenClean) / float64(generatorN),
+		MissingAttemptsClean:    int64(own.GenClean) - int64(own.SumClean),
+		ConnectPathRingFailures: d[0] + d[1] - d[2],
+		DeltaGoQueueOverflow:    d[3],
+		DeltaGoEdgeCardOverflow: d[4],
+	}
+	diff := res.WindowRotations - res.WindowsCompletedDelta
+	res.RotationMismatch = diff > 1 || diff < -1
+	res.ExplainedClean = res.ConnectPathRingFailures + res.DeltaGoQueueOverflow + res.DeltaGoEdgeCardOverflow
+	res.UnexplainedCleanLowerBound = res.MissingAttemptsClean - res.ExplainedClean
+	return res, nil
+}
+
+// recursionResult holds the BPF recursion-guard miss counts over the outer
+// bracket. They are only meaningful when Available.
+type recursionResult struct {
+	Available          bool  `json:"recursion_available"`
+	MissesConnectEntry int64 `json:"recursion_misses_connect_entry"`
+	MissesConnectExit  int64 `json:"recursion_misses_connect_exit"`
+	MissesStateChange  int64 `json:"recursion_misses_state_change"`
+	MissesRetransmit   int64 `json:"recursion_misses_retransmit"`
+}
+
+// computeRecursion reads the four miss counters. A missing key, a counter
+// that went down, or any go_recursion_read_errors makes it unavailable.
+func computeRecursion(outerPre, outerPost map[string]uint64) recursionResult {
+	d, err := deltas(outerPre, outerPost,
+		"bpf_recursion_misses_connect_entry", "bpf_recursion_misses_connect_exit",
+		"bpf_recursion_misses_state_change", "bpf_recursion_misses_retransmit",
+		"go_recursion_read_errors")
+	if err != nil || d[4] > 0 {
+		return recursionResult{}
+	}
+	return recursionResult{Available: true, MissesConnectEntry: d[0], MissesConnectExit: d[1], MissesStateChange: d[2], MissesRetransmit: d[3]}
+}
+
+// claimInputs are the values the no-unexplained-loss flag reads.
+type claimInputs struct {
+	PipelineResidual          int64
+	HookGap                   int64
+	LossStatus                string
+	MetadataInsertFailDelta   int64
+	DrainStable               bool
+	GeneratorDrained          bool
+	GeneratorPreconnectErrors uint64
+	Coverage                  float64
+	RotationMismatch          bool
+	Recursion                 recursionResult
+}
+
+// claimBlockers names every failed condition of the no-unexplained-loss
+// flag; the flag is true exactly when the list is empty.
+func claimBlockers(in claimInputs) []string {
+	blockers := []string{}
+	add := func(failed bool, name string) {
+		if failed {
+			blockers = append(blockers, name)
+		}
+	}
+	r := in.Recursion
+	add(in.PipelineResidual != 0, "pipeline_residual_nonzero")
+	add(in.HookGap > 0, "hook_gap_positive")
+	add(in.LossStatus != lossNone, "loss_status_"+in.LossStatus)
+	add(in.MetadataInsertFailDelta != 0, "metadata_insert_fail_nonzero")
+	add(!in.DrainStable, "drain_unstable")
+	add(!in.GeneratorDrained, "generator_not_drained")
+	add(in.GeneratorPreconnectErrors != 0, "generator_preconnect_errors")
+	add(math.IsNaN(in.Coverage) || in.Coverage < coverageFloor, "coverage_below_floor")
+	add(in.RotationMismatch, "rotation_mismatch")
+	add(!r.Available, "recursion_unavailable")
+	add(r.Available && (r.MissesConnectEntry != 0 || r.MissesConnectExit != 0 || r.MissesStateChange != 0 || r.MissesRetransmit != 0), "recursion_misses_nonzero")
+	return blockers
+}
+
+// throughput holds the achieved-load labels for one steady phase.
+type throughput struct {
+	SteadyMeasuredSeconds    float64 `json:"steady_measured_seconds"`
+	AchievedAttemptsPerSec   float64 `json:"achieved_attempts_per_sec"`
+	AchievedSuccessfulPerSec float64 `json:"achieved_successful_per_sec"`
+	OnTarget                 bool    `json:"on_target"`
+	TopPollIntervalMS        float64 `json:"top_poll_interval_ms"`
+}
+
+// computeThroughput derives the achieved rates from the measured steady
+// seconds (G_start to G_end clock reads).
+func computeThroughput(generatorN, dialErrors uint64, seconds float64, target int) (throughput, error) {
+	if !(seconds > 0) || math.IsInf(seconds, 0) {
+		return throughput{}, fmt.Errorf("measured steady seconds %v is not positive", seconds)
+	}
+	if dialErrors > generatorN {
+		return throughput{}, fmt.Errorf("dial errors %d exceed attempts %d", dialErrors, generatorN)
+	}
+	t := throughput{
+		SteadyMeasuredSeconds:    seconds,
+		AchievedAttemptsPerSec:   float64(generatorN) / seconds,
+		AchievedSuccessfulPerSec: float64(generatorN-dialErrors) / seconds,
+		TopPollIntervalMS:        float64(topSamplerPollInterval.Milliseconds()),
+	}
+	t.OnTarget = target > 0 && math.Abs(t.AchievedAttemptsPerSec-float64(target)) <= onTargetTolerance*float64(target)
+	return t, nil
+}

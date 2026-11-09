@@ -283,17 +283,23 @@ func stubIdentity(t *testing.T) {
 // reads, all zero except overrides, plus uptime_seconds.
 func allCounters(overrides map[string]uint64) map[string]uint64 {
 	m := map[string]uint64{
-		"bpf_connect_started_emitted":  0,
-		"bpf_outcome_emitted":          0,
-		"bpf_retransmit_emitted":       0,
-		"bpf_ring_reserve_failed":      0,
-		"bpf_metadata_insert_ok":       0,
-		"bpf_metadata_insert_fail":     0,
-		"bpf_outcome_dropped":          0,
-		"go_events_processed":          0,
-		"go_queue_overflow":            0,
-		"go_edge_cardinality_overflow": 0,
-		"uptime_seconds":               stubDaemonUptime,
+		"bpf_connect_started_emitted":        0,
+		"bpf_outcome_emitted":                0,
+		"bpf_retransmit_emitted":             0,
+		"bpf_ring_reserve_failed":            0,
+		"bpf_metadata_insert_ok":             0,
+		"bpf_metadata_insert_fail":           0,
+		"bpf_outcome_dropped":                0,
+		"go_events_processed":                0,
+		"go_queue_overflow":                  0,
+		"go_edge_cardinality_overflow":       0,
+		"go_aggregator_windows_completed":    0,
+		"go_recursion_read_errors":           0,
+		"bpf_recursion_misses_connect_entry": 0,
+		"bpf_recursion_misses_connect_exit":  0,
+		"bpf_recursion_misses_state_change":  0,
+		"bpf_recursion_misses_retransmit":    0,
+		"uptime_seconds":                     stubDaemonUptime,
 	}
 	for k, v := range overrides {
 		m[k] = v
