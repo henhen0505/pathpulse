@@ -14,29 +14,40 @@ import (
 	"pathpulse/internal/aggregate"
 )
 
-func TestMetricsDelta(t *testing.T) {
+func TestCounterDelta(t *testing.T) {
 	tests := []struct {
 		name      string
 		pre, post map[string]uint64
 		key       string
 		want      int64
+		wantErr   string
 	}{
-		{"increase", map[string]uint64{"k": 10}, map[string]uint64{"k": 25}, "k", 15},
-		{"unchanged", map[string]uint64{"k": 7}, map[string]uint64{"k": 7}, "k", 0},
-		{"missing from both", map[string]uint64{"other": 1}, map[string]uint64{"other": 9}, "k", 0},
-		{"nil maps", nil, nil, "k", 0},
-		{"missing from pre counts from zero", map[string]uint64{}, map[string]uint64{"k": 4}, "k", 4},
-		// metricsDelta does not clamp: a counter that disappears or resets
-		// (daemon restart) comes back as a negative delta, and the caller
-		// sees it as-is.
-		{"missing from post", map[string]uint64{"k": 4}, map[string]uint64{}, "k", -4},
-		{"counter reset", map[string]uint64{"k": 1000}, map[string]uint64{"k": 3}, "k", -997},
-		{"large counters", map[string]uint64{"k": 1 << 40}, map[string]uint64{"k": 1<<40 + 7}, "k", 7},
+		{name: "increase", pre: map[string]uint64{"k": 10}, post: map[string]uint64{"k": 25}, key: "k", want: 15},
+		{name: "unchanged", pre: map[string]uint64{"k": 7}, post: map[string]uint64{"k": 7}, key: "k", want: 0},
+		{name: "large counters", pre: map[string]uint64{"k": 1 << 40}, post: map[string]uint64{"k": 1<<40 + 7}, key: "k", want: 7},
+		{name: "zero to zero", pre: map[string]uint64{"k": 0}, post: map[string]uint64{"k": 0}, key: "k", want: 0},
+		{name: "decrease", pre: map[string]uint64{"k": 1000}, post: map[string]uint64{"k": 3}, key: "k", wantErr: "went down"},
+		{name: "decrease by one", pre: map[string]uint64{"k": 5}, post: map[string]uint64{"k": 4}, key: "k", wantErr: "went down"},
+		{name: "missing from both", pre: map[string]uint64{"other": 1}, post: map[string]uint64{"other": 9}, key: "k", wantErr: "missing from pre-window"},
+		{name: "nil maps", key: "k", wantErr: "missing from pre-window"},
+		{name: "missing from pre", pre: map[string]uint64{}, post: map[string]uint64{"k": 4}, key: "k", wantErr: "missing from pre-window"},
+		{name: "missing from post", pre: map[string]uint64{"k": 4}, post: map[string]uint64{}, key: "k", wantErr: "missing from post-window"},
+		{name: "delta beyond int64", pre: map[string]uint64{"k": 0}, post: map[string]uint64{"k": math.MaxUint64}, key: "k", wantErr: "overflows int64"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := metricsDelta(tt.pre, tt.post, tt.key); got != tt.want {
-				t.Errorf("metricsDelta(%v, %v, %q) = %d, want %d", tt.pre, tt.post, tt.key, got, tt.want)
+			got, err := counterDelta(tt.pre, tt.post, tt.key)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("counterDelta error = %v, want containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("counterDelta: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("counterDelta = %d, want %d", got, tt.want)
 			}
 		})
 	}
@@ -316,7 +327,7 @@ func TestTopSampler(t *testing.T) {
 				replies = append(replies, okReply(p))
 			}
 			d := newFakeDaemon(t, nil, script(t, "top", replies...))
-			s := newTopSampler(d.srv.Client(), d.URL(), 30*time.Second, map[string]bool{samplerDest: true})
+			s := newTopSampler(d.srv.Client(), d.URL(), 30*time.Second, map[string]bool{samplerDest: true}, "pathpulse-bench")
 
 			if err := s.Prime(); err != nil {
 				t.Fatalf("Prime: %v", err)
@@ -355,7 +366,7 @@ func TestTopSamplerFiltersDestinations(t *testing.T) {
 		okReply(window(100, 2)),
 	))
 	dests := map[string]bool{"127.0.0.1:9000": true, "127.0.0.2:9000": true}
-	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, dests)
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, dests, "pathpulse-bench")
 
 	if err := s.Prime(); err != nil {
 		t.Fatalf("Prime: %v", err)
@@ -375,7 +386,7 @@ func TestTopSamplerNoDestinations(t *testing.T) {
 		okReply(topBody(100, dst(40))),
 		okReply(topBody(100, dst(90))),
 	))
-	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, nil)
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, nil, "pathpulse-bench")
 	if err := s.Prime(); err != nil {
 		t.Fatalf("Prime: %v", err)
 	}
@@ -389,7 +400,7 @@ func TestTopSamplerNoDestinations(t *testing.T) {
 
 func TestTopSamplerPrimeError(t *testing.T) {
 	d := newFakeDaemon(t, nil, script(t, "top", errReply(http.StatusServiceUnavailable)))
-	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true})
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true}, "pathpulse-bench")
 	if err := s.Prime(); err == nil || !strings.Contains(err.Error(), "status 503") {
 		t.Fatalf("Prime error = %v, want a status 503 error", err)
 	}
@@ -402,7 +413,7 @@ func TestTopSamplerPollErrorLeavesStateIntact(t *testing.T) {
 		errReply(http.StatusInternalServerError),
 		okReply(topBody(200, dst(6))),
 	))
-	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true})
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, map[string]bool{samplerDest: true}, "pathpulse-bench")
 	if err := s.Prime(); err != nil {
 		t.Fatalf("Prime: %v", err)
 	}
@@ -457,5 +468,40 @@ func TestFetchReusesConnection(t *testing.T) {
 	defer mu.Unlock()
 	if newConns != 1 {
 		t.Errorf("%d connections opened for 6 requests, want 1 (bodies not drained?)", newConns)
+	}
+}
+
+func TestTopSamplerFiltersByComm(t *testing.T) {
+	foreign := func(addr string, port uint16, attempts uint64) aggregate.RankedEdge {
+		e := rankedEdge(addr, port, 1, attempts)
+		e.Key.Command = "curl"
+		return e
+	}
+	window := func(own uint64) topResponse {
+		return topBody(100,
+			rankedEdge("127.0.0.1", 9000, 1, own),
+			foreign("127.0.0.1", 9000, 777), // same destination, another command
+		)
+	}
+	d := newFakeDaemon(t, nil, script(t, "top", okReply(window(4)), okReply(window(10))))
+	dests := map[string]bool{"127.0.0.1:9000": true}
+	s := newTopSampler(d.srv.Client(), d.URL(), 5*time.Second, dests, "pathpulse-bench")
+	if err := s.Prime(); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	if err := s.Poll(); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if got, want := s.Finish(), uint64(10-4); got != want {
+		t.Errorf("Finish() = %d, want %d (curl's 777 attempts must not be counted)", got, want)
+	}
+
+	own, other := rankedEdge("127.0.0.1", 9000, 1, 1), foreign("127.0.0.1", 9000, 1)
+	elsewhere := rankedEdge("127.0.0.1", 9001, 1, 1)
+	if !s.isOwnEdge(own) || s.isOwnEdge(other) || s.isOwnEdge(elsewhere) {
+		t.Errorf("isOwnEdge(own, foreign comm, other port) = %v, %v, %v; want true, false, false", s.isOwnEdge(own), s.isOwnEdge(other), s.isOwnEdge(elsewhere))
+	}
+	if !s.matchesDestination(other) || s.matchesDestination(elsewhere) {
+		t.Error("matchesDestination must ignore comm and respect the destination")
 	}
 }

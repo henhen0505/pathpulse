@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"time"
 
@@ -56,8 +57,26 @@ func fetchTop(client *http.Client, baseURL string, window time.Duration) (topRes
 	return out, nil
 }
 
-func metricsDelta(pre, post map[string]uint64, key string) int64 {
-	return int64(post[key]) - int64(pre[key])
+// counterDelta returns post-pre for a monotonic counter. A missing key or a
+// counter that went down is an error: a missing go_edge_cardinality_overflow
+// would otherwise publish "no overflow", and a decrease means the daemon
+// restarted.
+func counterDelta(pre, post map[string]uint64, key string) (int64, error) {
+	p, ok := pre[key]
+	if !ok {
+		return 0, fmt.Errorf("counter %q missing from pre-window /metrics", key)
+	}
+	q, ok := post[key]
+	if !ok {
+		return 0, fmt.Errorf("counter %q missing from post-window /metrics", key)
+	}
+	if q < p {
+		return 0, fmt.Errorf("counter %q went down (%d -> %d); the daemon restarted", key, p, q)
+	}
+	if q-p > math.MaxInt64 {
+		return 0, fmt.Errorf("counter %q delta %d overflows int64", key, q-p)
+	}
+	return int64(q - p), nil
 }
 
 // topSampler accumulates observed connection attempts for a fixed set of
@@ -81,6 +100,7 @@ type topSampler struct {
 	baseURL      string
 	window       time.Duration
 	destinations map[string]bool
+	comm         string // only edges from this command count
 
 	inBaselineWindow bool // true until the window open at Prime() rotates
 	baselineSum      uint64
@@ -89,8 +109,21 @@ type topSampler struct {
 	total            uint64
 }
 
-func newTopSampler(client *http.Client, baseURL string, window time.Duration, destinations map[string]bool) *topSampler {
-	return &topSampler{client: client, baseURL: baseURL, window: window, destinations: destinations}
+func newTopSampler(client *http.Client, baseURL string, window time.Duration, destinations map[string]bool, comm string) *topSampler {
+	return &topSampler{client: client, baseURL: baseURL, window: window, destinations: destinations, comm: comm}
+}
+
+// matchesDestination reports whether edge is toward one of the dialed
+// destinations, regardless of which command made the connection.
+func (s *topSampler) matchesDestination(edge aggregate.RankedEdge) bool {
+	return s.destinations[fmt.Sprintf("%s:%d", edge.Key.DestinationAddr, edge.Key.DestinationPort)]
+}
+
+// isOwnEdge reports whether edge is a destination match made by this tool's
+// own comm. Comm, not PID: a process launched through wsl.exe sees a PID
+// that differs from the kernel's.
+func (s *topSampler) isOwnEdge(edge aggregate.RankedEdge) bool {
+	return s.matchesDestination(edge) && edge.Key.Command == s.comm
 }
 
 // Prime takes a baseline /api/v1/top snapshot. Call it once, immediately at
@@ -121,8 +154,7 @@ func (s *topSampler) fetchMatchingSum() (sum uint64, windowStart uint64, err err
 		return 0, 0, err
 	}
 	for _, edge := range resp.Ranked {
-		key := fmt.Sprintf("%s:%d", edge.Key.DestinationAddr, edge.Key.DestinationPort)
-		if s.destinations[key] {
+		if s.isOwnEdge(edge) {
 			sum += edge.Stats.Attempts
 		}
 	}

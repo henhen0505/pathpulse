@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -47,6 +49,7 @@ func quickRateConfig(d *fakeDaemon, target string) rateSweepConfig {
 		Steady:      500 * time.Millisecond,
 		Cooldown:    20 * time.Millisecond,
 		ClkTck:      100,
+		Comm:        stubComm,
 	}
 }
 
@@ -54,19 +57,25 @@ func quickRateConfig(d *fakeDaemon, target string) rateSweepConfig {
 // from the reported samples.
 func checkRunSamples(t *testing.T, res runResult) {
 	t.Helper()
-	if len(res.CPUPctSamples) == 0 {
+	if len(res.AgentProcessCPUPctSamples) == 0 {
 		t.Fatal("no cpu samples")
 	}
-	if len(res.RSSUserspaceBytesSamples) != len(res.CPUPctSamples) {
-		t.Errorf("%d rss samples vs %d cpu samples, want one of each per tick", len(res.RSSUserspaceBytesSamples), len(res.CPUPctSamples))
+	if len(res.RSSUserspaceBytesSamples) != len(res.AgentProcessCPUPctSamples) {
+		t.Errorf("%d rss samples vs %d cpu samples, want one of each per tick", len(res.RSSUserspaceBytesSamples), len(res.AgentProcessCPUPctSamples))
 	}
-	for _, pct := range res.CPUPctSamples {
+	for _, pct := range res.AgentProcessCPUPctSamples {
 		if pct < 0 {
 			t.Errorf("negative cpu sample %v", pct)
 		}
 	}
-	if res.CPUPctP50 != percentile(res.CPUPctSamples, 50) || res.CPUPctP95 != percentile(res.CPUPctSamples, 95) {
-		t.Errorf("cpu p50/p95 = %v/%v, want percentiles of %v", res.CPUPctP50, res.CPUPctP95, res.CPUPctSamples)
+	if res.AgentProcessCPUPctP50 != percentile(res.AgentProcessCPUPctSamples, 50) || res.AgentProcessCPUPctP95 != percentile(res.AgentProcessCPUPctSamples, 95) {
+		t.Errorf("cpu p50/p95 = %v/%v, want percentiles of %v", res.AgentProcessCPUPctP50, res.AgentProcessCPUPctP95, res.AgentProcessCPUPctSamples)
+	}
+	if res.AgentProcessCPUPctMean < 0 || math.IsNaN(res.AgentProcessCPUPctMean) || math.IsInf(res.AgentProcessCPUPctMean, 0) {
+		t.Errorf("cpu mean = %v, want a finite non-negative value", res.AgentProcessCPUPctMean)
+	}
+	if res.VmHWMBytes < res.RSSUserspacePeakBytes {
+		t.Errorf("VmHWM %d below the sampled rss peak %d; the high-water mark cannot be lower", res.VmHWMBytes, res.RSSUserspacePeakBytes)
 	}
 	var peak uint64
 	for _, rss := range res.RSSUserspaceBytesSamples {
@@ -99,20 +108,20 @@ func TestRunRatePointAccounting(t *testing.T) {
 	target := selfTarget(t)
 	host, port := splitTarget(t, target)
 
-	pre := map[string]uint64{
+	pre := allCounters(map[string]uint64{
 		"bpf_ring_reserve_failed":  10,
 		"go_queue_overflow":        5,
 		"bpf_metadata_insert_fail": 3,
 		"bpf_outcome_dropped":      7,
 		"go_events_processed":      1000,
-	}
-	post := map[string]uint64{
+	})
+	post := allCounters(map[string]uint64{
 		"bpf_ring_reserve_failed":  13,
 		"go_queue_overflow":        9,
 		"bpf_metadata_insert_fail": 100,
 		"bpf_outcome_dropped":      50,
 		"go_events_processed":      9000,
-	}
+	})
 	const baseline, observed = 40, 5
 	top := func(call int) fakeReply {
 		attempts := uint64(baseline) // already in the window at Prime: must be netted out
@@ -179,7 +188,7 @@ func TestRunRatePointContamination(t *testing.T) {
 	target := selfTarget(t)
 	host, port := splitTarget(t, target)
 
-	same := map[string]uint64{"bpf_ring_reserve_failed": 2, "go_queue_overflow": 2}
+	same := allCounters(map[string]uint64{"bpf_ring_reserve_failed": 2, "go_queue_overflow": 2})
 	top := func(call int) fakeReply {
 		if call == 0 {
 			return okReply(topBody(1_000))
@@ -343,10 +352,12 @@ func TestRateSweepCmdReport(t *testing.T) {
 	skipIfShort(t)
 	shortPhases(t)
 	fakePATH(t, map[string]string{}) // no getconf (CLK_TCK falls back to 100), no bpftool
+	stubIdentity(t)
 
-	// bpf_ring_reserve_failed rises by 1 between every pre/post pair.
+	// Call 0 is the identity check. bpf_ring_reserve_failed then rises by 1
+	// between every pre/post pair (calls 1,2 and 3,4).
 	metrics := func(call int) fakeReply {
-		return okReply(map[string]uint64{"bpf_ring_reserve_failed": uint64(call), "go_queue_overflow": 0})
+		return okReply(allCounters(map[string]uint64{"bpf_ring_reserve_failed": uint64(call)}))
 	}
 	top := func(int) fakeReply { return okReply(topBody(1_000)) }
 	d := newFakeDaemon(t, metrics, top)
@@ -394,8 +405,11 @@ func TestRateSweepCmdReport(t *testing.T) {
 		t.Fatalf("runs = %d, want 2", len(point.Runs))
 	}
 
-	var p50s, p95s []float64
-	var peaks []uint64
+	if report.CPUScopeNote != cpuScopeNote {
+		t.Errorf("CPUScopeNote = %q, want %q", report.CPUScopeNote, cpuScopeNote)
+	}
+	var means, p50s, p95s []float64
+	var maxPeak, maxHWM uint64
 	for i, run := range point.Runs {
 		if run.RunIndex != i || run.Warmup != 0.01 || run.Steady != 0.5 || run.Cooldown != 0.01 {
 			t.Errorf("run %d header = (%d, %v, %v, %v), want (%d, 0.01, 0.5, 0.01)", i, run.RunIndex, run.Warmup, run.Steady, run.Cooldown, i)
@@ -407,16 +421,21 @@ func TestRateSweepCmdReport(t *testing.T) {
 			t.Errorf("run %d: observed %d unexplained %d generator %d, want 0 and generator-1", i, run.ObservedAttempts, run.Unexplained, run.GeneratorN)
 		}
 		checkRunSamples(t, run)
-		p50s = append(p50s, run.CPUPctP50)
-		p95s = append(p95s, run.CPUPctP95)
-		peaks = append(peaks, run.RSSUserspacePeakBytes)
+		means = append(means, run.AgentProcessCPUPctMean)
+		p50s = append(p50s, run.AgentProcessCPUPctP50)
+		p95s = append(p95s, run.AgentProcessCPUPctP95)
+		maxPeak = max(maxPeak, run.RSSUserspacePeakBytes)
+		maxHWM = max(maxHWM, run.VmHWMBytes)
 	}
-	if point.MedianCPUPctP50 != medianFloat64(p50s) || point.MedianCPUPctP95 != medianFloat64(p95s) || point.MedianRSSPeakBytes != medianUint64(peaks) {
-		t.Errorf("median of medians = (%v, %v, %d), want medians of %v, %v, %v",
-			point.MedianCPUPctP50, point.MedianCPUPctP95, point.MedianRSSPeakBytes, p50s, p95s, peaks)
+	if point.AgentProcessCPUPctMeanRunMedian != medianFloat64(means) || point.AgentProcessCPUPctP50RunMedian != medianFloat64(p50s) || point.AgentProcessCPUPctP95RunMedian != medianFloat64(p95s) {
+		t.Errorf("run medians = (%v, %v, %v), want medians of %v, %v, %v",
+			point.AgentProcessCPUPctMeanRunMedian, point.AgentProcessCPUPctP50RunMedian, point.AgentProcessCPUPctP95RunMedian, means, p50s, p95s)
 	}
-	if metricsCalls, _ := d.calls(); metricsCalls != 4 {
-		t.Errorf("/metrics fetched %d times, want 4 (pre and post per run)", metricsCalls)
+	if point.MaxRSSPeakBytes != maxPeak || point.VmHWMBytes != maxHWM {
+		t.Errorf("rss = (max peak %d, vmhwm %d), want (%d, %d)", point.MaxRSSPeakBytes, point.VmHWMBytes, maxPeak, maxHWM)
+	}
+	if metricsCalls, _ := d.calls(); metricsCalls != 5 {
+		t.Errorf("/metrics fetched %d times, want 5 (identity check, then pre and post per run)", metricsCalls)
 	}
 }
 
@@ -426,8 +445,8 @@ func TestRunCardinalityPoint(t *testing.T) {
 	b, acceptedB := countingListener(t)
 	dead := closedAddr(t)
 
-	pre := map[string]uint64{"go_edge_cardinality_overflow": 4}
-	post := map[string]uint64{"go_edge_cardinality_overflow": 21}
+	pre := allCounters(map[string]uint64{"go_edge_cardinality_overflow": 4})
+	post := allCounters(map[string]uint64{"go_edge_cardinality_overflow": 21})
 	d := newFakeDaemon(t, script(t, "metrics", okReply(pre), okReply(post)), nil)
 	client := &http.Client{Timeout: 5 * time.Second}
 
@@ -444,6 +463,9 @@ func TestRunCardinalityPoint(t *testing.T) {
 	}
 	if res.HoldSeconds != 0.01 {
 		t.Errorf("HoldSeconds = %v, want 0.01", res.HoldSeconds)
+	}
+	if want := float64(res.GeneratorN) / res.HoldSeconds; res.AchievedAttemptsPerSec <= 0 || res.AchievedAttemptsPerSec > want {
+		t.Errorf("AchievedAttemptsPerSec = %v, want in (0, %v] (attempts over elapsed dialing time)", res.AchievedAttemptsPerSec, want)
 	}
 	if len(res.RSSUserspaceBytesSamples) == 0 {
 		t.Fatal("no rss samples")
@@ -471,7 +493,7 @@ func TestRunCardinalityPointCanceledMidList(t *testing.T) {
 	for i := range targets {
 		targets[i] = dead
 	}
-	d := newFakeDaemon(t, script(t, "metrics", okReply(map[string]uint64{}), okReply(map[string]uint64{})), nil)
+	d := newFakeDaemon(t, script(t, "metrics", okReply(allCounters(nil)), okReply(allCounters(map[string]uint64{"uptime_seconds": stubDaemonUptime + 2}))), nil)
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	// 10000 targets at 2000/s would take 5s; a 1.5s hold cancels the dialer
@@ -502,7 +524,7 @@ func TestRunCardinalityPointErrors(t *testing.T) {
 
 	t.Run("agent pid gone", func(t *testing.T) {
 		skipIfShort(t)
-		d := newFakeDaemon(t, script(t, "metrics", okReply(map[string]uint64{})), nil)
+		d := newFakeDaemon(t, script(t, "metrics", okReply(allCounters(nil))), nil)
 		_, err := runCardinalityPoint(context.Background(), client, d.URL(), missingPID, 100, []string{target}, 100, time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "rss sample") {
 			t.Fatalf("error = %v, want rss sample error", err)
@@ -513,14 +535,16 @@ func TestRunCardinalityPointErrors(t *testing.T) {
 func TestCardinalitySweepCmdReport(t *testing.T) {
 	skipIfShort(t)
 	fakePATH(t, map[string]string{}) // no getconf: CLK_TCK falls back to 100
+	stubIdentity(t)
 	target, accepted := countingListener(t)
 	_, port := splitTarget(t, target)
 
 	const windowNS = uint64(250 * time.Millisecond)
 	top := func(int) fakeReply { return okReply(topBounds(5_000_000_000, 5_000_000_000+windowNS)) }
 	metrics := script(t, "metrics",
-		okReply(map[string]uint64{"go_edge_cardinality_overflow": 0}),
-		okReply(map[string]uint64{"go_edge_cardinality_overflow": 0}),
+		okReply(allCounters(nil)), // identity check
+		okReply(allCounters(nil)),
+		okReply(allCounters(nil)),
 	)
 	d := newFakeDaemon(t, metrics, top)
 	out := filepath.Join(t.TempDir(), "card.json")
@@ -571,8 +595,9 @@ func TestCardinalitySweepCmdReport(t *testing.T) {
 }
 
 func TestCardinalitySweepCmdDestinationSpace(t *testing.T) {
+	stubIdentity(t)
 	top := func(int) fakeReply { return okReply(topBody(1_000)) }
-	d := newFakeDaemon(t, nil, top)
+	d := newFakeDaemon(t, script(t, "metrics", okReply(allCounters(nil))), top)
 	err := runCardinalitySweepCmd(context.Background(), []string{
 		"--agent-pid", strconv.Itoa(os.Getpid()),
 		"--http", d.URL(),
@@ -585,4 +610,68 @@ func TestCardinalitySweepCmdDestinationSpace(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "exceeds available destination space 1") {
 		t.Fatalf("error = %v, want destination space error", err)
 	}
+}
+
+// --target localhost:N must be dialed and matched by its numeric address,
+// and the report must carry that numeric form.
+func TestRateSweepCmdNormalizesTarget(t *testing.T) {
+	skipIfShort(t)
+	shortPhases(t)
+	fakePATH(t, map[string]string{})
+	stubIdentity(t)
+	listener, _ := countingListener(t)
+	_, port := splitTarget(t, listener)
+	numeric := fmt.Sprintf("127.0.0.1:%d", port)
+
+	top := func(int) fakeReply { return okReply(topBody(1_000)) }
+	d := newFakeDaemon(t, func(int) fakeReply { return okReply(allCounters(nil)) }, top)
+	out := filepath.Join(t.TempDir(), "rate.json")
+
+	err := runRateSweepCmd(context.Background(), []string{
+		"--agent-pid", strconv.Itoa(os.Getpid()),
+		"--http", d.URL(),
+		"--target", fmt.Sprintf("localhost:%d", port),
+		"--rates", "100", "--repeats", "1",
+		"--warmup", "10ms", "--steady", "300ms", "--cooldown", "10ms",
+		"--out", out,
+	})
+	if err != nil {
+		t.Fatalf("runRateSweepCmd: %v", err)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read report: %v", err)
+	}
+	var report rateSweepReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	if report.Target != numeric {
+		t.Errorf("report.Target = %q, want %q", report.Target, numeric)
+	}
+}
+
+func TestRateSweepCmdRejectsBadTargetAndAgent(t *testing.T) {
+	stubIdentity(t)
+	top := func(int) fakeReply { return okReply(topBody(1_000)) }
+	healthy := func(int) fakeReply { return okReply(allCounters(nil)) }
+	args := func(d *fakeDaemon, extra ...string) []string {
+		return append([]string{"--agent-pid", "1", "--http", d.URL(), "--out", filepath.Join(t.TempDir(), "x.json")}, extra...)
+	}
+
+	t.Run("ipv6 target", func(t *testing.T) {
+		d := newFakeDaemon(t, healthy, top)
+		err := runRateSweepCmd(context.Background(), args(d, "--target", "[::1]:9000"))
+		if err == nil || !strings.Contains(err.Error(), "--target") {
+			t.Fatalf("error = %v, want a --target error", err)
+		}
+	})
+	t.Run("wrong process", func(t *testing.T) {
+		agentProc.comm = func(int) (string, error) { return "sudo", nil }
+		d := newFakeDaemon(t, healthy, top)
+		err := runRateSweepCmd(context.Background(), args(d))
+		if err == nil || !strings.Contains(err.Error(), "pgrep -x pathpulse") {
+			t.Fatalf("error = %v, want the pgrep hint", err)
+		}
+	})
 }

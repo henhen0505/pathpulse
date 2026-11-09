@@ -55,6 +55,11 @@ func runCardinalitySweepCmd(ctx context.Context, args []string) error {
 	metricsBase := strings.TrimRight(*metricsAddr, "/")
 	client := &http.Client{Timeout: 5 * time.Second}
 
+	clkTck := detectClkTck()
+	if err := verifyAgent(client, metricsBase, *agentPID, clkTck); err != nil {
+		return err
+	}
+
 	// Detect the daemon's actual aggregator window duration from a live
 	// /api/v1/top snapshot (EndNS - StartNS) rather than assuming the
 	// run_linux.go default of 5s, since an operator may have started the
@@ -101,7 +106,7 @@ func runCardinalitySweepCmd(ctx context.Context, args []string) error {
 		Mode:            "cardinality-sweep",
 		Quick:           *quick,
 		AgentPID:        *agentPID,
-		ClkTck:          detectClkTck(),
+		ClkTck:          clkTck,
 		WindowSeconds:   windowSeconds,
 		ConnRatePerSec:  effectiveRate,
 		GeneratedAt:     time.Now().Format(time.RFC3339),
@@ -112,8 +117,6 @@ func runCardinalitySweepCmd(ctx context.Context, args []string) error {
 	// highest requested cardinality; lower levels just take a prefix, so
 	// levels are nested subsets of each other rather than disjoint sets.
 	master := buildDestinationList(*numIPs, *basePort, maxCardinality)
-
-	rssByCardinality := map[int]uint64{}
 
 	for _, cardinality := range cardinalities {
 		if cardinality > len(master) {
@@ -132,11 +135,13 @@ func runCardinalitySweepCmd(ctx context.Context, args []string) error {
 			return fmt.Errorf("cardinality=%d: %w", cardinality, err)
 		}
 		point.Cardinality = cardinality
-		rssByCardinality[cardinality] = point.RSSUserspacePeakBytes
+		if msg := lowAchievedRateWarning(point, windowSeconds); msg != "" {
+			fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: %s\n", msg)
+		}
 		report.Points = append(report.Points, point)
 	}
 
-	report.FlatteningCheck = buildFlatteningCheck(rssByCardinality)
+	report.FlatteningCheck = buildFlatteningCheck(report.Points, len(report.Points) == len(cardinalities))
 
 	if report.Out == "" {
 		report.Out = fmt.Sprintf("pathpulse-bench-cardinality-sweep-%s.json", time.Now().Format("20060102-150405"))
@@ -162,7 +167,8 @@ type cardinalityPointResult struct {
 	GeneratorN          uint64 `json:"generator_n"`
 	GeneratorDialErrors uint64 `json:"generator_dial_errors"`
 
-	HoldSeconds float64 `json:"hold_seconds"`
+	HoldSeconds            float64 `json:"hold_seconds"`
+	AchievedAttemptsPerSec float64 `json:"achieved_attempts_per_sec"`
 
 	RSSUserspaceBytesSamples []uint64 `json:"rss_userspace_bytes_samples"`
 	RSSUserspacePeakBytes    uint64   `json:"rss_userspace_peak_bytes"`
@@ -204,8 +210,10 @@ func runCardinalityPoint(ctx context.Context, client *http.Client, metricsBase s
 	if err != nil {
 		return cardinalityPointResult{}, fmt.Errorf("pre metrics fetch: %w", err)
 	}
+	preAt := time.Now()
 
 	dialer := newCyclicDialer(targets)
+	dialStart := time.Now()
 	stopDialer := startDialer(ctx, func(c context.Context) { dialer.Run(c, rate) })
 	defer stopDialer()
 
@@ -231,6 +239,7 @@ func runCardinalityPoint(ctx context.Context, client *http.Client, metricsBase s
 		}
 	}
 	ticker.Stop()
+	dialElapsed := time.Since(dialStart)
 	if len(rssSamples) == 0 {
 		return cardinalityPointResult{}, fmt.Errorf("no rss samples collected in a %v hold", hold)
 	}
@@ -245,49 +254,91 @@ func runCardinalityPoint(ctx context.Context, client *http.Client, metricsBase s
 		return cardinalityPointResult{}, fmt.Errorf("post metrics fetch: %w", err)
 	}
 
+	postAt := time.Now()
+	if err := requireUptimeAdvanced(preMetrics, postMetrics, postAt.Sub(preAt)); err != nil {
+		return cardinalityPointResult{}, err
+	}
+	overflow, err := counterDelta(preMetrics, postMetrics, "go_edge_cardinality_overflow")
+	if err != nil {
+		return cardinalityPointResult{}, err
+	}
+
 	attempts, errs := dialer.Snapshot()
 
 	return cardinalityPointResult{
 		GeneratorN:                   attempts,
 		GeneratorDialErrors:          errs,
 		HoldSeconds:                  hold.Seconds(),
+		AchievedAttemptsPerSec:       float64(attempts) / dialElapsed.Seconds(),
 		RSSUserspaceBytesSamples:     rssSamples,
 		RSSUserspacePeakBytes:        rssPeak,
-		DeltaEdgeCardinalityOverflow: metricsDelta(preMetrics, postMetrics, "go_edge_cardinality_overflow"),
+		DeltaEdgeCardinalityOverflow: overflow,
 		MetricsPre:                   preMetrics,
 		MetricsPost:                  postMetrics,
 	}, nil
 }
 
+// lowAchievedRateWarning returns a warning when a level above the cap was
+// dialed more slowly than the rate needed to put DefaultMaxEdges distinct
+// destinations into one aggregator window, in which case no overflow can be
+// expected there.
+func lowAchievedRateWarning(p cardinalityPointResult, windowSeconds float64) string {
+	if p.Cardinality <= aggregate.DefaultMaxEdges || windowSeconds <= 0 {
+		return ""
+	}
+	needed := float64(aggregate.DefaultMaxEdges) / windowSeconds
+	if p.AchievedAttemptsPerSec >= needed {
+		return ""
+	}
+	return fmt.Sprintf("cardinality=%d achieved %.0f attempts/s, below the %.0f/s needed to fill a %.1fs window past aggregate.DefaultMaxEdges=%d; overflow cannot be expected",
+		p.Cardinality, p.AchievedAttemptsPerSec, needed, windowSeconds, aggregate.DefaultMaxEdges)
+}
+
 // buildFlatteningCheck compares RSS at aggregate.DefaultMaxEdges against RSS
-// at the highest tested cardinality. It never hard-fails: per the spec,
-// numbers are reported honestly whether or not the flattening property
-// held.
-func buildFlatteningCheck(rssByCardinality map[int]uint64) flatteningCheck {
-	atCap, haveCap := rssByCardinality[aggregate.DefaultMaxEdges]
-	var highestLevel int
-	for c := range rssByCardinality {
-		if c > highestLevel {
-			highestLevel = c
+// at the highest tested cardinality. It never hard-fails: numbers are
+// reported honestly whether or not the flattening property held. The
+// comparison is applicable only when the sweep completed, the highest level
+// is above the cap, and the highest level actually overflowed: without
+// overflow the cap was never hit and RSS has no reason to flatten.
+func buildFlatteningCheck(points []cardinalityPointResult, complete bool) flatteningCheck {
+	var atCap uint64
+	var haveCap bool
+	var highest cardinalityPointResult
+	for i, p := range points {
+		if p.Cardinality == aggregate.DefaultMaxEdges {
+			atCap, haveCap = p.RSSUserspacePeakBytes, true
+		}
+		if i == 0 || p.Cardinality > highest.Cardinality {
+			highest = p
 		}
 	}
-	atHighest := rssByCardinality[highestLevel]
 
 	check := flatteningCheck{
-		RSSAtHighestBytes: atHighest,
+		RSSAtHighestBytes: highest.RSSUserspacePeakBytes,
 		ToleranceBytes:    flatteningToleranceBytes,
 		Note: "Expects RSS to flatten once cardinality exceeds aggregate.DefaultMaxEdges, since the Aggregator " +
 			"rejects new edges past the cap per window. Not a hard failure if it doesn't hold -- reported honestly either way.",
 	}
+	var reasons []string
+	if !complete {
+		reasons = append(reasons, "the sweep did not complete")
+	}
+	if len(points) == 0 || highest.Cardinality <= aggregate.DefaultMaxEdges {
+		reasons = append(reasons, "the highest level is not above aggregate.DefaultMaxEdges")
+	}
+	if highest.DeltaEdgeCardinalityOverflow <= 0 {
+		reasons = append(reasons, "delta_go_edge_cardinality_overflow is 0 at the highest level, so the cap was never hit")
+	}
 	if !haveCap {
-		check.Note += " No run at exactly aggregate.DefaultMaxEdges was requested; comparison skipped " +
-			"(applicable=false -- this is not a failed check, just an inapplicable one; --quick's smaller " +
-			"levels are below the cap on purpose)."
+		reasons = append(reasons, "no level at exactly aggregate.DefaultMaxEdges was run")
+	}
+	if len(reasons) > 0 {
+		check.Note += " comparison skipped (applicable=false -- an inapplicable check, not a failed one): " + strings.Join(reasons, "; ") + "."
 		return check
 	}
 	check.Applicable = true
 	check.RSSAtCapBytes = atCap
-	check.DeltaBytes = int64(atHighest) - int64(atCap)
+	check.DeltaBytes = int64(highest.RSSUserspacePeakBytes) - int64(atCap)
 	check.WithinTolerance = check.DeltaBytes <= flatteningToleranceBytes
 	return check
 }

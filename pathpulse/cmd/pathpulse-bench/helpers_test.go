@@ -234,3 +234,41 @@ func shortPhases(t *testing.T) {
 	minSteady, minWarmup = time.Millisecond, time.Millisecond
 	t.Cleanup(func() { minSteady, minWarmup = oldSteady, oldWarmup })
 }
+
+const (
+	stubDaemonUptime = 50
+	stubComm         = "pathpulse-bench"
+)
+
+// stubIdentity makes command-level tests, which pass the test process's own
+// PID as the agent, pass the daemon identity check and report stubComm as the
+// bench's own comm. Metrics served to such tests must carry
+// uptime_seconds=stubDaemonUptime.
+func stubIdentity(t *testing.T) {
+	t.Helper()
+	oldProc, oldComm := agentProc, selfComm
+	agentProc = procSource{
+		comm:       func(int) (string, error) { return agentComm, nil },
+		startTicks: func(int) (int64, error) { return 0, nil },
+		uptime:     func() (float64, error) { return stubDaemonUptime, nil },
+	}
+	selfComm = func() (string, error) { return stubComm, nil }
+	t.Cleanup(func() { agentProc, selfComm = oldProc, oldComm })
+}
+
+// allCounters returns a /metrics body holding every key the accounting
+// reads, all zero except overrides, plus uptime_seconds.
+func allCounters(overrides map[string]uint64) map[string]uint64 {
+	m := map[string]uint64{
+		"bpf_ring_reserve_failed":      0,
+		"bpf_metadata_insert_fail":     0,
+		"bpf_outcome_dropped":          0,
+		"go_queue_overflow":            0,
+		"go_edge_cardinality_overflow": 0,
+		"uptime_seconds":               stubDaemonUptime,
+	}
+	for k, v := range overrides {
+		m[k] = v
+	}
+	return m
+}

@@ -354,3 +354,40 @@ func TestDetectClkTckReal(t *testing.T) {
 		t.Errorf("detectClkTck() = %d, want > 0", got)
 	}
 }
+
+func TestCPUSamplerMean(t *testing.T) {
+	pid := os.Getpid()
+	c := newCPUSampler(pid, 100)
+	if _, err := c.Mean(); err == nil {
+		t.Fatal("Mean before Prime/Sample succeeded, want an error")
+	}
+	if err := c.Prime(); err != nil {
+		t.Fatalf("Prime: %v", err)
+	}
+	if _, err := c.Mean(); err == nil {
+		t.Fatal("Mean after Prime but before Sample succeeded, want an error")
+	}
+
+	// Pretend Prime happened 4s ago with 200 fewer ticks on the clock.
+	c.startTicks = c.lastUtime + c.lastStime - 200
+	c.startTime = time.Now().Add(-4 * time.Second)
+	if _, err := c.Sample(); err != nil {
+		t.Fatalf("Sample: %v", err)
+	}
+	mean, err := c.Mean()
+	if err != nil {
+		t.Fatalf("Mean: %v", err)
+	}
+	// 200 ticks / 4s at CLK_TCK 100 is 50%; a few extra ticks may have run.
+	if mean < 49 || mean > 56 {
+		t.Errorf("Mean = %.3f, want about 50", mean)
+	}
+
+	// Prime restarts the span.
+	if err := c.Prime(); err != nil {
+		t.Fatalf("second Prime: %v", err)
+	}
+	if _, err := c.Mean(); err == nil {
+		t.Error("Mean after a second Prime with no new Sample succeeded, want an error")
+	}
+}

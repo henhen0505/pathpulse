@@ -34,17 +34,3 @@ func percentile(samples []float64, p float64) float64 {
 func medianFloat64(samples []float64) float64 {
 	return percentile(samples, 50)
 }
-
-func medianUint64(samples []uint64) uint64 {
-	if len(samples) == 0 {
-		return 0
-	}
-	sorted := append([]uint64(nil), samples...)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
-	mid := len(sorted) / 2
-	if len(sorted)%2 == 1 {
-		return sorted[mid]
-	}
-	lo, hi := sorted[mid-1], sorted[mid]
-	return lo + (hi-lo)/2
-}

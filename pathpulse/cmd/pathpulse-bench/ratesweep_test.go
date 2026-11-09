@@ -210,3 +210,22 @@ func TestRunRateSweepCanceledContext(t *testing.T) {
 		t.Errorf("AssumptionNote = %q, want the sole-initiator note", report.AssumptionNote)
 	}
 }
+
+func TestRatesAscending(t *testing.T) {
+	tests := []struct {
+		rates []int
+		want  bool
+	}{
+		{nil, true},
+		{[]int{100}, true},
+		{[]int{100, 250, 500}, true},
+		{[]int{100, 100}, true},
+		{[]int{500, 100}, false},
+		{[]int{100, 500, 250}, false},
+	}
+	for _, tt := range tests {
+		if got := ratesAscending(tt.rates); got != tt.want {
+			t.Errorf("ratesAscending(%v) = %v, want %v", tt.rates, got, tt.want)
+		}
+	}
+}

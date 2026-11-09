@@ -18,9 +18,14 @@ func TestBuildFlatteningCheck(t *testing.T) {
 	capLevel := aggregate.DefaultMaxEdges
 	tol := uint64(flatteningToleranceBytes)
 
+	pt := func(card int, rss uint64, overflow int64) cardinalityPointResult {
+		return cardinalityPointResult{Cardinality: card, RSSUserspacePeakBytes: rss, DeltaEdgeCardinalityOverflow: overflow}
+	}
+
 	tests := []struct {
 		name         string
-		rss          map[int]uint64
+		points       []cardinalityPointResult
+		complete     bool
 		applicable   bool
 		atCap        uint64
 		atHighest    uint64
@@ -30,33 +35,65 @@ func TestBuildFlatteningCheck(t *testing.T) {
 	}{
 		{
 			name:         "no runs",
-			rss:          nil,
+			complete:     true,
 			noteContains: "comparison skipped",
 		},
 		{
 			name:         "quick levels below cap",
-			rss:          map[int]uint64{2000: 50 * mib, 5000: 60 * mib},
+			points:       []cardinalityPointResult{pt(2000, 50*mib, 0), pt(5000, 60*mib, 0)},
+			complete:     true,
 			atHighest:    60 * mib,
-			noteContains: "comparison skipped",
+			noteContains: "not above aggregate.DefaultMaxEdges",
 		},
 		{
 			name:         "levels above cap but none at it",
-			rss:          map[int]uint64{15000: 90 * mib, 20000: 95 * mib},
+			points:       []cardinalityPointResult{pt(15000, 90*mib, 100), pt(20000, 95*mib, 200)},
+			complete:     true,
 			atHighest:    95 * mib,
-			noteContains: "comparison skipped",
+			noteContains: "no level at exactly",
 		},
 		{
-			name:       "cap is the highest level",
-			rss:        map[int]uint64{5000: 60 * mib, capLevel: 80 * mib},
-			applicable: true,
-			atCap:      80 * mib,
-			atHighest:  80 * mib,
-			delta:      0,
-			within:     true,
+			name:         "cap is the highest level",
+			points:       []cardinalityPointResult{pt(5000, 60*mib, 0), pt(capLevel, 80*mib, 0)},
+			complete:     true,
+			atHighest:    80 * mib,
+			noteContains: "not above aggregate.DefaultMaxEdges",
+		},
+		{
+			name:         "sweep died after the cap level",
+			points:       []cardinalityPointResult{pt(5000, 60*mib, 0), pt(capLevel, 80*mib, 5)},
+			complete:     false,
+			atHighest:    80 * mib,
+			noteContains: "did not complete",
+		},
+		{
+			name:         "incomplete sweep above cap",
+			points:       []cardinalityPointResult{pt(capLevel, 80*mib, 0), pt(15000, 81*mib, 9)},
+			complete:     false,
+			atHighest:    81 * mib,
+			noteContains: "did not complete",
+		},
+		{
+			name:         "cap never hit at highest level",
+			points:       []cardinalityPointResult{pt(capLevel, 80*mib, 0), pt(20000, 81*mib, 0)},
+			complete:     true,
+			atHighest:    81 * mib,
+			noteContains: "cap was never hit",
 		},
 		{
 			name:       "flattens above cap",
-			rss:        map[int]uint64{5000: 60 * mib, capLevel: 80 * mib, 15000: 81 * mib, 20000: 82 * mib},
+			points:     []cardinalityPointResult{pt(5000, 60*mib, 0), pt(capLevel, 80*mib, 0), pt(15000, 81*mib, 40), pt(20000, 82*mib, 90)},
+			complete:   true,
+			applicable: true,
+			atCap:      80 * mib,
+			atHighest:  82 * mib,
+			delta:      int64(2 * mib),
+			within:     true,
+		},
+		{
+			name:       "points out of order",
+			points:     []cardinalityPointResult{pt(20000, 82*mib, 90), pt(capLevel, 80*mib, 0)},
+			complete:   true,
 			applicable: true,
 			atCap:      80 * mib,
 			atHighest:  82 * mib,
@@ -65,7 +102,8 @@ func TestBuildFlatteningCheck(t *testing.T) {
 		},
 		{
 			name:       "growth exactly at tolerance passes",
-			rss:        map[int]uint64{capLevel: 80 * mib, 20000: 80*mib + tol},
+			points:     []cardinalityPointResult{pt(capLevel, 80*mib, 0), pt(20000, 80*mib+tol, 1)},
+			complete:   true,
 			applicable: true,
 			atCap:      80 * mib,
 			atHighest:  80*mib + tol,
@@ -74,7 +112,8 @@ func TestBuildFlatteningCheck(t *testing.T) {
 		},
 		{
 			name:       "growth one byte over tolerance fails",
-			rss:        map[int]uint64{capLevel: 80 * mib, 20000: 80*mib + tol + 1},
+			points:     []cardinalityPointResult{pt(capLevel, 80*mib, 0), pt(20000, 80*mib+tol+1, 1)},
+			complete:   true,
 			applicable: true,
 			atCap:      80 * mib,
 			atHighest:  80*mib + tol + 1,
@@ -83,7 +122,8 @@ func TestBuildFlatteningCheck(t *testing.T) {
 		},
 		{
 			name:       "rss shrank above cap",
-			rss:        map[int]uint64{capLevel: 80 * mib, 20000: 77 * mib},
+			points:     []cardinalityPointResult{pt(capLevel, 80*mib, 0), pt(20000, 77*mib, 1)},
+			complete:   true,
 			applicable: true,
 			atCap:      80 * mib,
 			atHighest:  77 * mib,
@@ -94,15 +134,9 @@ func TestBuildFlatteningCheck(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var before map[int]uint64
-			if tt.rss != nil {
-				before = make(map[int]uint64, len(tt.rss))
-				for k, v := range tt.rss {
-					before[k] = v
-				}
-			}
+			before := append([]cardinalityPointResult(nil), tt.points...)
 
-			got := buildFlatteningCheck(tt.rss)
+			got := buildFlatteningCheck(tt.points, tt.complete)
 
 			if got.Applicable != tt.applicable {
 				t.Errorf("Applicable = %v, want %v", got.Applicable, tt.applicable)
@@ -128,8 +162,34 @@ func TestBuildFlatteningCheck(t *testing.T) {
 			if tt.noteContains != "" && !strings.Contains(got.Note, tt.noteContains) {
 				t.Errorf("Note = %q, want it to contain %q", got.Note, tt.noteContains)
 			}
-			if !reflect.DeepEqual(tt.rss, before) {
-				t.Errorf("input map mutated: got %v, want %v", tt.rss, before)
+			if !reflect.DeepEqual(tt.points, before) {
+				t.Errorf("input mutated: got %v, want %v", tt.points, before)
+			}
+		})
+	}
+}
+
+func TestLowAchievedRateWarning(t *testing.T) {
+	// 10000 edges / 5s window = 2000 attempts/s needed.
+	tests := []struct {
+		name     string
+		card     int
+		achieved float64
+		window   float64
+		warn     bool
+	}{
+		{"above cap, too slow", 20000, 1500, 5, true},
+		{"above cap, fast enough", 20000, 2000, 5, false},
+		{"at cap level is not checked", aggregate.DefaultMaxEdges, 10, 5, false},
+		{"below cap is not checked", 5000, 10, 5, false},
+		{"zero window", 20000, 1, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := cardinalityPointResult{Cardinality: tt.card, AchievedAttemptsPerSec: tt.achieved}
+			got := lowAchievedRateWarning(p, tt.window)
+			if (got != "") != tt.warn {
+				t.Errorf("lowAchievedRateWarning = %q, want warning=%v", got, tt.warn)
 			}
 		})
 	}

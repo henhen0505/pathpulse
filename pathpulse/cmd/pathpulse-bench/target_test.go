@@ -1,0 +1,45 @@
+package main
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestNormalizeTarget(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      string
+		want    string
+		wantErr string
+	}{
+		{name: "numeric", in: "127.0.0.1:9000", want: "127.0.0.1:9000"},
+		{name: "localhost", in: "localhost:9000", want: "127.0.0.1:9000"},
+		{name: "other address", in: "10.1.2.3:443", want: "10.1.2.3:443"},
+		{name: "bad port text", in: "127.0.0.1:http-nope", wantErr: "--target"},
+		{name: "port out of range", in: "127.0.0.1:70000", wantErr: "--target"},
+		{name: "port zero", in: "127.0.0.1:0", wantErr: "port must be"},
+		{name: "no port", in: "127.0.0.1", wantErr: "--target"},
+		{name: "ipv6 literal", in: "[::1]:9000", wantErr: "--target"},
+		{name: "unresolvable", in: "no-such-host.invalid:9000", wantErr: "--target"},
+		{name: "empty host", in: ":9000", wantErr: "no destination address"},
+		{name: "unspecified", in: "0.0.0.0:9000", wantErr: "no destination address"},
+		{name: "empty", in: "", wantErr: "--target"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := normalizeTarget(tt.in)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("normalizeTarget(%q) = %q, %v; want error containing %q", tt.in, got, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("normalizeTarget(%q): %v", tt.in, err)
+			}
+			if got != tt.want {
+				t.Errorf("normalizeTarget(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}

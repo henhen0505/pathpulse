@@ -64,7 +64,7 @@ func TestPercentileMonotonicInP(t *testing.T) {
 	}
 }
 
-// runResult reports cpu_pct_samples in temporal order after computing
+// runResult reports agent_process_cpu_pct_samples in temporal order after computing
 // percentiles from the same slice, so none of these helpers may sort the
 // caller's slice in place.
 func TestSampleHelpersDoNotMutateInput(t *testing.T) {
@@ -74,13 +74,6 @@ func TestSampleHelpersDoNotMutateInput(t *testing.T) {
 	_ = medianFloat64(floats)
 	if !reflect.DeepEqual(floats, floatsCopy) {
 		t.Errorf("float samples mutated: got %v, want %v", floats, floatsCopy)
-	}
-
-	uints := []uint64{9, 1, 8, 2, 7, 3}
-	uintsCopy := append([]uint64(nil), uints...)
-	_ = medianUint64(uints)
-	if !reflect.DeepEqual(uints, uintsCopy) {
-		t.Errorf("uint samples mutated: got %v, want %v", uints, uintsCopy)
 	}
 }
 
@@ -104,36 +97,6 @@ func TestMedianFloat64(t *testing.T) {
 			}
 			if p50 := percentile(tt.samples, 50); got != p50 {
 				t.Errorf("medianFloat64 = %v, percentile(50) = %v; want equal", got, p50)
-			}
-		})
-	}
-}
-
-func TestMedianUint64(t *testing.T) {
-	const gib = uint64(1) << 30
-	tests := []struct {
-		name    string
-		samples []uint64
-		want    uint64
-	}{
-		{"nil", nil, 0},
-		{"empty", []uint64{}, 0},
-		{"one", []uint64{9}, 9},
-		{"odd", []uint64{30, 10, 20}, 20},
-		{"even exact", []uint64{40, 10, 30, 20}, 25},
-		// Integer division: the half is truncated, not rounded.
-		{"even truncates", []uint64{4, 1, 3, 2}, 2},
-		{"two truncates", []uint64{1, 2}, 1},
-		{"zeros", []uint64{0, 0, 0}, 0},
-		{"rss-scale values", []uint64{10 * gib, 8 * gib}, 9 * gib},
-		{"near max does not overflow", []uint64{math.MaxUint64 - 1, math.MaxUint64 - 3}, math.MaxUint64 - 2},
-		{"max pair", []uint64{math.MaxUint64, math.MaxUint64}, math.MaxUint64},
-		{"max with small", []uint64{0, math.MaxUint64}, math.MaxUint64 / 2},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := medianUint64(tt.samples); got != tt.want {
-				t.Errorf("medianUint64(%v) = %d, want %d", tt.samples, got, tt.want)
 			}
 		})
 	}

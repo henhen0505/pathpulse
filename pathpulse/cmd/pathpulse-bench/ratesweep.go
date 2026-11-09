@@ -35,6 +35,7 @@ type rateSweepConfig struct {
 	Quick       bool
 	Out         string
 	ClkTck      int64
+	Comm        string // this tool's own comm, matched against the daemon's edges
 }
 
 func runRateSweepCmd(ctx context.Context, args []string) error {
@@ -98,7 +99,23 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		return err
 	}
 
-	if cfg.Target == "" {
+	client := &http.Client{Timeout: 5 * time.Second}
+	if err := verifyAgent(client, cfg.MetricsAddr, cfg.AgentPID, cfg.ClkTck); err != nil {
+		return err
+	}
+	comm, err := selfComm()
+	if err != nil {
+		return fmt.Errorf("reading own comm: %w", err)
+	}
+	cfg.Comm = comm
+
+	if cfg.Target != "" {
+		target, err := normalizeTarget(cfg.Target)
+		if err != nil {
+			return err
+		}
+		cfg.Target = target
+	} else {
 		addr, stop, err := startSelfTarget()
 		if err != nil {
 			return fmt.Errorf("starting self-target listener: %w", err)
@@ -162,12 +179,21 @@ type runResult struct {
 
 	ContaminationWarning bool `json:"contamination_warning"`
 
-	CPUPctSamples []float64 `json:"cpu_pct_samples"`
-	CPUPctP50     float64   `json:"cpu_pct_p50"`
-	CPUPctP95     float64   `json:"cpu_pct_p95"`
+	// AgentProcessCPUPctMean is the headline CPU figure: cumulative ticks
+	// over the whole steady phase. The per-second samples are quantized to
+	// 1/CLK_TCK of a second and are kept as diagnostics, with their p50 and
+	// p95.
+	AgentProcessCPUPctSamples []float64 `json:"agent_process_cpu_pct_samples"`
+	AgentProcessCPUPctMean    float64   `json:"agent_process_cpu_pct_mean"`
+	AgentProcessCPUPctP50     float64   `json:"agent_process_cpu_pct_p50"`
+	AgentProcessCPUPctP95     float64   `json:"agent_process_cpu_pct_p95"`
 
 	RSSUserspaceBytesSamples []uint64 `json:"rss_userspace_bytes_samples"`
 	RSSUserspacePeakBytes    uint64   `json:"rss_userspace_peak_bytes"`
+	// VmHWMBytes is the kernel's lifetime RSS high-water mark at the end of
+	// the steady phase; it catches peaks between the 1 Hz samples but covers
+	// every earlier run too, so it is only per-rate when rates ascend.
+	VmHWMBytes uint64 `json:"vmhwm_bytes"`
 
 	BPFKernelMemBytes   uint64 `json:"bpf_kernel_mem_bytes"`
 	BPFKernelMemSource  string `json:"bpf_kernel_mem_source"`
@@ -178,9 +204,12 @@ type ratePointResult struct {
 	TargetRatePerSec int         `json:"target_rate_per_sec"`
 	Runs             []runResult `json:"runs"`
 
-	MedianCPUPctP50    float64 `json:"median_of_medians_cpu_pct_p50"`
-	MedianCPUPctP95    float64 `json:"median_of_medians_cpu_pct_p95"`
-	MedianRSSPeakBytes uint64  `json:"median_of_medians_rss_peak_bytes"`
+	AgentProcessCPUPctMeanRunMedian float64 `json:"agent_process_cpu_pct_mean_run_median"`
+	AgentProcessCPUPctP50RunMedian  float64 `json:"agent_process_cpu_pct_p50_run_median"`
+	AgentProcessCPUPctP95RunMedian  float64 `json:"agent_process_cpu_pct_p95_run_median"`
+
+	MaxRSSPeakBytes uint64 `json:"max_rss_peak_bytes"`
+	VmHWMBytes      uint64 `json:"vmhwm_bytes"`
 }
 
 type rateSweepReport struct {
@@ -191,8 +220,11 @@ type rateSweepReport struct {
 	ClkTck         int64             `json:"clk_tck"`
 	GeneratedAt    string            `json:"generated_at"`
 	AssumptionNote string            `json:"assumption_note"`
+	CPUScopeNote   string            `json:"cpu_scope_note"`
 	Points         []ratePointResult `json:"points"`
 }
+
+const cpuScopeNote = "agent process CPU, excludes BPF time, includes 10 Hz observer"
 
 const soleInitiatorAssumption = "This tool assumes it is the sole TCP initiator to its target destination(s) " +
 	"during the measurement window. observed_attempts exceeding generator_n for the same destinations " +
@@ -208,12 +240,16 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 		ClkTck:         cfg.ClkTck,
 		GeneratedAt:    time.Now().Format(time.RFC3339),
 		AssumptionNote: soleInitiatorAssumption,
+		CPUScopeNote:   cpuScopeNote,
+	}
+
+	if !ratesAscending(cfg.Rates) {
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rates %v are not ascending; vmhwm_bytes is a lifetime peak, so a lower rate after a higher one reports the earlier peak\n", cfg.Rates)
 	}
 
 	for _, rate := range cfg.Rates {
 		point := ratePointResult{TargetRatePerSec: rate}
-		var cpuP50s, cpuP95s []float64
-		var rssPeaks []uint64
+		var cpuMeans, cpuP50s, cpuP95s []float64
 
 		for i := 0; i < cfg.Repeats; i++ {
 			if ctx.Err() != nil {
@@ -229,18 +265,29 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 					result.ObservedAttempts, result.GeneratorN, rate, i, soleInitiatorAssumption)
 			}
 			point.Runs = append(point.Runs, result)
-			cpuP50s = append(cpuP50s, result.CPUPctP50)
-			cpuP95s = append(cpuP95s, result.CPUPctP95)
-			rssPeaks = append(rssPeaks, result.RSSUserspacePeakBytes)
+			cpuMeans = append(cpuMeans, result.AgentProcessCPUPctMean)
+			cpuP50s = append(cpuP50s, result.AgentProcessCPUPctP50)
+			cpuP95s = append(cpuP95s, result.AgentProcessCPUPctP95)
+			point.MaxRSSPeakBytes = max(point.MaxRSSPeakBytes, result.RSSUserspacePeakBytes)
+			point.VmHWMBytes = max(point.VmHWMBytes, result.VmHWMBytes)
 		}
 
-		point.MedianCPUPctP50 = medianFloat64(cpuP50s)
-		point.MedianCPUPctP95 = medianFloat64(cpuP95s)
-		point.MedianRSSPeakBytes = medianUint64(rssPeaks)
+		point.AgentProcessCPUPctMeanRunMedian = medianFloat64(cpuMeans)
+		point.AgentProcessCPUPctP50RunMedian = medianFloat64(cpuP50s)
+		point.AgentProcessCPUPctP95RunMedian = medianFloat64(cpuP95s)
 		report.Points = append(report.Points, point)
 	}
 
 	return report, nil
+}
+
+func ratesAscending(rates []int) bool {
+	for i := 1; i < len(rates); i++ {
+		if rates[i] < rates[i-1] {
+			return false
+		}
+	}
+	return true
 }
 
 func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, destKey string) (runResult, error) {
@@ -256,18 +303,23 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, ctx.Err()
 	}
 
+	if cfg.Comm == "" {
+		return runResult{}, fmt.Errorf("own comm is empty; cannot tell this tool's edges from other traffic")
+	}
+
 	attemptsAtStart, errsAtStart := gen.Snapshot()
 	preMetrics, err := fetchMetrics(client, cfg.MetricsAddr)
 	if err != nil {
 		return runResult{}, fmt.Errorf("pre-window metrics fetch: %w", err)
 	}
+	preAt := time.Now()
 
 	cpu := newCPUSampler(cfg.AgentPID, cfg.ClkTck)
 	if err := cpu.Prime(); err != nil {
 		return runResult{}, fmt.Errorf("priming cpu sampler: %w", err)
 	}
 
-	sampler := newTopSampler(client, cfg.MetricsAddr, cfg.Steady, map[string]bool{destKey: true})
+	sampler := newTopSampler(client, cfg.MetricsAddr, cfg.Steady, map[string]bool{destKey: true}, cfg.Comm)
 	if err := sampler.Prime(); err != nil {
 		return runResult{}, fmt.Errorf("priming top sampler: %w", err)
 	}
@@ -351,11 +403,21 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, fmt.Errorf("no samples collected (cpu=%d rss=%d) in a %v steady phase", len(cpuSamples), len(rssSamples), cfg.Steady)
 	}
 
+	cpuMean, err := cpu.Mean()
+	if err != nil {
+		return runResult{}, fmt.Errorf("cpu mean: %w", err)
+	}
+	mem, err := readStatusMem(cfg.AgentPID)
+	if err != nil {
+		return runResult{}, fmt.Errorf("vmhwm read: %w", err)
+	}
+
 	attemptsAtEnd, errsAtEnd := gen.Snapshot()
 	postMetrics, err := fetchMetrics(client, cfg.MetricsAddr)
 	if err != nil {
 		return runResult{}, fmt.Errorf("post-window metrics fetch: %w", err)
 	}
+	postAt := time.Now()
 	observed := sampler.Finish()
 	bpfBytes, bpfSource, bpfWarning := bpfKernelMemory(cfg.AgentPID)
 
@@ -371,10 +433,16 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	generatorN := attemptsAtEnd - attemptsAtStart
 	dialErrors := errsAtEnd - errsAtStart
 
-	deltaRing := metricsDelta(preMetrics, postMetrics, "bpf_ring_reserve_failed")
-	deltaMeta := metricsDelta(preMetrics, postMetrics, "bpf_metadata_insert_fail")
-	deltaQueue := metricsDelta(preMetrics, postMetrics, "go_queue_overflow")
-	deltaOutcomeDropped := metricsDelta(preMetrics, postMetrics, "bpf_outcome_dropped")
+	if err := requireUptimeAdvanced(preMetrics, postMetrics, postAt.Sub(preAt)); err != nil {
+		return runResult{}, err
+	}
+	var deltas [4]int64
+	for i, key := range [4]string{"bpf_ring_reserve_failed", "bpf_metadata_insert_fail", "go_queue_overflow", "bpf_outcome_dropped"} {
+		if deltas[i], err = counterDelta(preMetrics, postMetrics, key); err != nil {
+			return runResult{}, err
+		}
+	}
+	deltaRing, deltaMeta, deltaQueue, deltaOutcomeDropped := deltas[0], deltas[1], deltas[2], deltas[3]
 	// deltaMeta (bpf_metadata_insert_fail) is deliberately NOT included:
 	// see accounting.go and the DeltaMetadataInsertFail field comment above.
 	totalExplained := deltaRing + deltaQueue
@@ -385,30 +453,32 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 
 	return runResult{
-		RunIndex:                 runIndex,
-		Warmup:                   cfg.Warmup.Seconds(),
-		Steady:                   cfg.Steady.Seconds(),
-		Cooldown:                 cfg.Cooldown.Seconds(),
-		GeneratorN:               generatorN,
-		GeneratorDialErrors:      dialErrors,
-		ObservedAttempts:         observed,
-		MetricsPre:               preMetrics,
-		MetricsPost:              postMetrics,
-		DeltaRingReserveFailed:   deltaRing,
-		DeltaMetadataInsertFail:  deltaMeta,
-		DeltaGoQueueOverflow:     deltaQueue,
-		DeltaOutcomeDropped:      deltaOutcomeDropped,
-		TotalExplained:           totalExplained,
-		Unexplained:              unexplained,
-		ContaminationWarning:     observed > generatorN,
-		CPUPctSamples:            cpuSamples,
-		CPUPctP50:                percentile(cpuSamples, 50),
-		CPUPctP95:                percentile(cpuSamples, 95),
-		RSSUserspaceBytesSamples: rssSamples,
-		RSSUserspacePeakBytes:    rssPeak,
-		BPFKernelMemBytes:        bpfBytes,
-		BPFKernelMemSource:       bpfSource,
-		BPFKernelMemWarning:      bpfWarning,
+		RunIndex:                  runIndex,
+		Warmup:                    cfg.Warmup.Seconds(),
+		Steady:                    cfg.Steady.Seconds(),
+		Cooldown:                  cfg.Cooldown.Seconds(),
+		GeneratorN:                generatorN,
+		GeneratorDialErrors:       dialErrors,
+		ObservedAttempts:          observed,
+		MetricsPre:                preMetrics,
+		MetricsPost:               postMetrics,
+		DeltaRingReserveFailed:    deltaRing,
+		DeltaMetadataInsertFail:   deltaMeta,
+		DeltaGoQueueOverflow:      deltaQueue,
+		DeltaOutcomeDropped:       deltaOutcomeDropped,
+		TotalExplained:            totalExplained,
+		Unexplained:               unexplained,
+		ContaminationWarning:      observed > generatorN,
+		AgentProcessCPUPctSamples: cpuSamples,
+		AgentProcessCPUPctMean:    cpuMean,
+		AgentProcessCPUPctP50:     percentile(cpuSamples, 50),
+		AgentProcessCPUPctP95:     percentile(cpuSamples, 95),
+		RSSUserspaceBytesSamples:  rssSamples,
+		RSSUserspacePeakBytes:     rssPeak,
+		VmHWMBytes:                mem.VmHWMBytes,
+		BPFKernelMemBytes:         bpfBytes,
+		BPFKernelMemSource:        bpfSource,
+		BPFKernelMemWarning:       bpfWarning,
 	}, nil
 }
 

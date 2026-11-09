@@ -66,12 +66,12 @@ func TestTopResponseWireContract(t *testing.T) {
 		t.Errorf("ranked edges did not round-trip:\n got  %+v\n want %+v", got.Ranked, daemonResp.Ranked)
 	}
 
-	s := newTopSampler(srv.Client(), srv.URL, 30*time.Second, map[string]bool{"127.0.0.1:9000": true})
+	s := newTopSampler(srv.Client(), srv.URL, 30*time.Second, map[string]bool{"127.0.0.1:9000": true}, "pathpulse-bench")
 	if err := s.Prime(); err != nil {
 		t.Fatalf("Prime: %v", err)
 	}
-	if s.baselineSum != 12+3 {
-		t.Errorf("sampler matched %d attempts for 127.0.0.1:9000, want 15", s.baselineSum)
+	if s.baselineSum != 12 {
+		t.Errorf("sampler matched %d attempts for 127.0.0.1:9000, want 12 (the curl edge is another comm)", s.baselineSum)
 	}
 }
 
@@ -104,11 +104,12 @@ func TestMetricsWireContract(t *testing.T) {
 		"bpf_outcome_dropped":          1,
 		"go_queue_overflow":            4,
 		"go_edge_cardinality_overflow": 9,
+		"uptime_seconds":               77,
 	}
 	for key, value := range want {
 		v, present := got[key]
 		if !present {
-			t.Errorf("/metrics has no %q key; metricsDelta would silently read it as 0", key)
+			t.Errorf("/metrics has no %q key; counterDelta would reject the run", key)
 			continue
 		}
 		if v != value {
