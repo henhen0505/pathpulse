@@ -43,3 +43,26 @@ func TestNormalizeTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestRejectDaemonTarget(t *testing.T) {
+	tests := []struct {
+		name    string
+		target  string
+		daemon  string
+		wantErr bool
+	}{
+		{"same address", "127.0.0.1:7780", "http://127.0.0.1:7780", true},
+		{"same after normalizing the host name", "127.0.0.1:7780", "http://localhost:7780/", true},
+		{"other port", "127.0.0.1:9000", "http://127.0.0.1:7780", false},
+		{"other host", "127.0.0.2:7780", "http://127.0.0.1:7780", false},
+		{"daemon url without port", "127.0.0.1:80", "http://127.0.0.1", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := rejectDaemonTarget(tt.target, tt.daemon)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("rejectDaemonTarget(%q, %q) = %v, wantErr %v", tt.target, tt.daemon, err, tt.wantErr)
+			}
+		})
+	}
+}

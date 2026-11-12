@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"pathpulse/internal/aggregate"
@@ -112,6 +115,9 @@ type topSampler struct {
 	// edges and for other commands' edges to the same destinations.
 	own     foldState
 	foreign foldState
+
+	// Polls counts successful Poll calls, so a stalled poller shows up.
+	Polls int
 }
 
 // foldState is the clean-interval accumulator for one set of edges. Only poll
@@ -215,6 +221,7 @@ func (s *topSampler) Poll(gen uint64) error {
 	if err != nil {
 		return err
 	}
+	s.Polls++
 	s.own = foldTopSample(s.own, gen, windowStart, sum)
 	s.foreign = foldTopSample(s.foreign, gen, windowStart, foreign)
 
@@ -267,3 +274,26 @@ func drainAndClose(body io.ReadCloser) {
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, 1<<20))
 	_ = body.Close()
 }
+
+// connCounter counts the TCP connects the bench's own HTTP client makes to
+// the daemon. The kernel hook counts every connect on the host, so these show
+// up in the daemon's insert counters and have to be told apart from the
+// generator's.
+type connCounter struct {
+	n atomic.Uint64
+}
+
+// newCountingClient returns an HTTP client whose transport counts each dial.
+// Callers should close idle connections when done.
+func newCountingClient(timeout time.Duration) (*http.Client, *connCounter, func()) {
+	c := &connCounter{}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	dialer := &net.Dialer{}
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c.n.Add(1)
+		return dialer.DialContext(ctx, network, addr)
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}, c, tr.CloseIdleConnections
+}
+
+func (c *connCounter) Count() uint64 { return c.n.Load() }

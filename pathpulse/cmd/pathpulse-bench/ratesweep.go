@@ -126,6 +126,9 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := rejectDaemonTarget(target, cfg.MetricsAddr); err != nil {
+			return err
+		}
 		cfg.Target = target
 	} else {
 		addr, stop, err := startSelfTarget()
@@ -180,11 +183,11 @@ type runResult struct {
 	// so it is biased low; use observed_attempts_clean.
 	ObservedAttemptsFullWindow uint64 `json:"observed_attempts_full_window"`
 
-	// MetricsPre and MetricsPost bracket the steady phase (the inner
+	// MetricsInnerPre and MetricsInnerPost bracket the steady phase (the inner
 	// bracket); MetricsOuterPre and MetricsOuterPost bracket the whole run
 	// from before the generator started to after the pipeline drained.
-	MetricsPre       map[string]uint64 `json:"metrics_pre"`
-	MetricsPost      map[string]uint64 `json:"metrics_post"`
+	MetricsInnerPre  map[string]uint64 `json:"metrics_inner_pre"`
+	MetricsInnerPost map[string]uint64 `json:"metrics_inner_post"`
 	MetricsOuterPre  map[string]uint64 `json:"metrics_outer_pre"`
 	MetricsOuterPost map[string]uint64 `json:"metrics_outer_post"`
 
@@ -200,6 +203,25 @@ type runResult struct {
 	// DrainStable is false if go_events_processed was still moving when the
 	// drain limit passed; the pipeline residual is not trustworthy then.
 	DrainStable bool `json:"drain_stable"`
+
+	// ObserverConnects counts the bench's own HTTP connects to the daemon over
+	// the outer bracket; the hook counts them host-wide. MissedHookEstimate is
+	// hook_gap plus the idle background estimate. It cannot resolve fewer
+	// missed hooks than the background count, which is itself an estimate.
+	ObserverConnects   int64   `json:"observer_connects"`
+	MissedHookEstimate float64 `json:"missed_hook_estimate"`
+
+	// Agent CPU% from cumulative ticks: idle (no generator, no observer),
+	// observer only (/top polling, no generator; 0 when the window is skipped),
+	// and the steady-phase mean is agent_process_cpu_pct_mean.
+	AgentProcessCPUPctIdle         float64 `json:"agent_process_cpu_pct_idle"`
+	AgentProcessCPUPctObserverOnly float64 `json:"agent_process_cpu_pct_observer_only"`
+
+	// TopPolls is the number of /top polls the steady-phase sampler made; at
+	// top_poll_interval_ms it shows stalls. AgentUptimeSeconds is the daemon
+	// uptime at inner post, because vmhwm_bytes is a lifetime peak.
+	TopPolls           int    `json:"top_polls"`
+	AgentUptimeSeconds uint64 `json:"agent_uptime_seconds"`
 
 	lossResult
 	cleanResult
@@ -362,7 +384,8 @@ func ratesAscending(rates []int) bool {
 }
 
 func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, destKey string) (runResult, error) {
-	client := &http.Client{Timeout: 5 * time.Second}
+	client, observer, closeIdle := newCountingClient(5 * time.Second)
+	defer closeIdle()
 	fetch := func() (map[string]uint64, error) { return fetchMetrics(client, cfg.MetricsAddr) }
 	sleep := func(d time.Duration) error {
 		select {
@@ -377,20 +400,39 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, fmt.Errorf("own comm is empty; cannot tell this tool's edges from other traffic")
 	}
 
-	// Idle read: background traffic with no generator running.
+	// Observer-only read: /api/v1/top polled at the normal rate with no
+	// generator, so the observer's own CPU cost is visible.
+	observerCPU, err := observerOnlyCPU(ctx, client, cfg)
+	if err != nil {
+		return runResult{}, err
+	}
+
+	// Idle read: background traffic with no generator running and no observer.
 	idleStart, err := fetch()
 	if err != nil {
 		return runResult{}, fmt.Errorf("idle-start metrics fetch: %w", err)
 	}
 	idleStartAt := time.Now()
+	idleCPU := newCPUSampler(cfg.AgentPID, cfg.ClkTck)
+	if err := idleCPU.Prime(); err != nil {
+		return runResult{}, fmt.Errorf("priming cpu sampler (idle): %w", err)
+	}
 	if err := sleep(idleDuration); err != nil {
 		return runResult{}, err
+	}
+	if _, err := idleCPU.Sample(); err != nil {
+		return runResult{}, fmt.Errorf("idle cpu sample: %w", err)
+	}
+	idleCPUMean, err := idleCPU.Mean()
+	if err != nil {
+		return runResult{}, fmt.Errorf("idle cpu mean: %w", err)
 	}
 	outerPre, err := fetch()
 	if err != nil {
 		return runResult{}, fmt.Errorf("outer-pre metrics fetch: %w", err)
 	}
 	outerPreAt := time.Now()
+	observerAtPre := observer.Count()
 	idleElapsed := outerPreAt.Sub(idleStartAt)
 	idleRate, err := idleConnectRate(idleStart, outerPre, idleElapsed)
 	if err != nil {
@@ -541,6 +583,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, fmt.Errorf("outer-post metrics fetch: %w", err)
 	}
 	outerElapsed := time.Since(outerPreAt)
+	observerConnects := int64(observer.Count() - observerAtPre)
 
 	generatorTotal, _ := gen.Snapshot()
 	preconnect := gen.PreconnectErrors()
@@ -576,6 +619,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	blockers := claimBlockers(claimInputs{
 		PipelineResidual:          loss.PipelineResidual,
 		HookGap:                   loss.HookGap,
+		ObserverConnects:          observerConnects,
 		LossStatus:                clean.LossStatus,
 		MetadataInsertFailDelta:   loss.MetadataInsertFailDelta,
 		DrainStable:               drainStable,
@@ -597,8 +641,8 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		GeneratorTotalAttempts:         generatorTotal,
 		GeneratorDrained:               genDrained,
 		ObservedAttemptsFullWindow:     observed,
-		MetricsPre:                     innerPre,
-		MetricsPost:                    innerPost,
+		MetricsInnerPre:                innerPre,
+		MetricsInnerPost:               innerPost,
 		MetricsOuterPre:                outerPre,
 		MetricsOuterPost:               outerPost,
 		OuterBracketSeconds:            outerElapsed.Seconds(),
@@ -606,6 +650,12 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		IdleConnectRatePerSec:          idleRate,
 		IdleBackgroundConnectsEstimate: idleRate * outerElapsed.Seconds(),
 		DrainStable:                    drainStable,
+		ObserverConnects:               observerConnects,
+		MissedHookEstimate:             float64(loss.HookGap) + idleRate*outerElapsed.Seconds(),
+		AgentProcessCPUPctIdle:         idleCPUMean,
+		AgentProcessCPUPctObserverOnly: observerCPU,
+		TopPolls:                       sampler.Polls,
+		AgentUptimeSeconds:             innerPost["uptime_seconds"],
 		lossResult:                     loss,
 		cleanResult:                    clean,
 		recursionResult:                recursion,
@@ -713,4 +763,39 @@ func flagWasSet(flags *flag.FlagSet, name string) bool {
 		}
 	})
 	return found
+}
+
+// observerOnlyCPU polls /api/v1/top at topSamplerPollInterval for
+// observerDuration with no generator running and returns the agent's mean
+// CPU% over that span, from cumulative ticks. A zero duration skips the
+// window and reports 0.
+func observerOnlyCPU(ctx context.Context, client *http.Client, cfg rateSweepConfig) (float64, error) {
+	if observerDuration <= 0 {
+		return 0, nil
+	}
+	cpu := newCPUSampler(cfg.AgentPID, cfg.ClkTck)
+	if err := cpu.Prime(); err != nil {
+		return 0, fmt.Errorf("priming cpu sampler (observer only): %w", err)
+	}
+	ticker := time.NewTicker(topSamplerPollInterval)
+	defer ticker.Stop()
+	deadline := time.Now().Add(observerDuration)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+		if _, err := fetchTop(client, cfg.MetricsAddr, cfg.Steady); err != nil {
+			return 0, fmt.Errorf("observer-only top poll: %w", err)
+		}
+	}
+	if _, err := cpu.Sample(); err != nil {
+		return 0, fmt.Errorf("observer-only cpu sample: %w", err)
+	}
+	mean, err := cpu.Mean()
+	if err != nil {
+		return 0, fmt.Errorf("observer-only cpu mean: %w", err)
+	}
+	return mean, nil
 }

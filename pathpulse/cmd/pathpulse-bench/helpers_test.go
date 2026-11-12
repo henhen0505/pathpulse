@@ -241,9 +241,11 @@ func waitAccepts(t *testing.T, ch <-chan struct{}, n int, what string) {
 // of the test.
 func fastSequence(t *testing.T) {
 	t.Helper()
-	oldIdle, oldInterval, oldLimit := idleDuration, drainInterval, drainLimit
-	idleDuration, drainInterval, drainLimit = 20*time.Millisecond, 10*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { idleDuration, drainInterval, drainLimit = oldIdle, oldInterval, oldLimit })
+	oldIdle, oldInterval, oldLimit, oldObserver := idleDuration, drainInterval, drainLimit, observerDuration
+	idleDuration, drainInterval, drainLimit, observerDuration = 20*time.Millisecond, 10*time.Millisecond, 200*time.Millisecond, 0
+	t.Cleanup(func() {
+		idleDuration, drainInterval, drainLimit, observerDuration = oldIdle, oldInterval, oldLimit, oldObserver
+	})
 }
 
 // constMetrics serves the same all-zero counters on every read.

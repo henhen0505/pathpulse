@@ -253,9 +253,10 @@ func TestRunRatePointAccounting(t *testing.T) {
 		t.Errorf("recursion available %v, flag %v, blockers %v: the scripted loss must block the claim", res.Available, res.NoUnexplainedLossSupported, res.NoUnexplainedLossBlockers)
 	}
 	checkThroughput(t, res, 200)
-	if !reflect.DeepEqual(res.MetricsPre, innerPre) || !reflect.DeepEqual(res.MetricsPost, innerPost) ||
+	checkObserverFields(t, res, topCalls)
+	if !reflect.DeepEqual(res.MetricsInnerPre, innerPre) || !reflect.DeepEqual(res.MetricsInnerPost, innerPost) ||
 		!reflect.DeepEqual(res.MetricsOuterPre, outerPre) || !reflect.DeepEqual(res.MetricsOuterPost, outerPost) {
-		t.Errorf("metrics snapshots not reported as fetched: %v %v %v %v", res.MetricsPre, res.MetricsPost, res.MetricsOuterPre, res.MetricsOuterPost)
+		t.Errorf("metrics snapshots not reported as fetched: %v %v %v %v", res.MetricsInnerPre, res.MetricsInnerPost, res.MetricsOuterPre, res.MetricsOuterPost)
 	}
 	checkRunSamples(t, res)
 }
@@ -648,8 +649,8 @@ func TestRunCardinalityPoint(t *testing.T) {
 	if res.HoldSeconds != 0.01 {
 		t.Errorf("HoldSeconds = %v, want 0.01", res.HoldSeconds)
 	}
-	if want := float64(res.GeneratorN) / res.HoldSeconds; res.AchievedAttemptsPerSec <= 0 || res.AchievedAttemptsPerSec > want {
-		t.Errorf("AchievedAttemptsPerSec = %v, want in (0, %v] (attempts over elapsed dialing time)", res.AchievedAttemptsPerSec, want)
+	if res.AchievedAttemptsPerSec <= 0 || res.AchievedAttemptsPerSec > 1100 {
+		t.Errorf("AchievedAttemptsPerSec = %v, want in (0, 1100] (attempts over the time the dialer ran, requested 1000/s)", res.AchievedAttemptsPerSec)
 	}
 	if len(res.RSSUserspaceBytesSamples) == 0 {
 		t.Fatal("no rss samples")
@@ -876,5 +877,104 @@ func checkThroughput(t *testing.T, res runResult, target int) {
 	}
 	if res.TopPollIntervalMS != float64(topSamplerPollInterval.Milliseconds()) {
 		t.Errorf("TopPollIntervalMS = %v, want %v", res.TopPollIntervalMS, topSamplerPollInterval.Milliseconds())
+	}
+}
+
+// The dialer stops when its list runs out, so the achieved rate is judged
+// over the time it actually ran, not the whole hold.
+func TestRunCardinalityPointListExhaustedEarly(t *testing.T) {
+	skipIfShort(t)
+	a, _ := countingListener(t)
+	targets := make([]string, 50)
+	for i := range targets {
+		targets[i] = a
+	}
+	d := newFakeDaemon(t, script(t, "metrics", okReply(allCounters(nil)), okReply(allCounters(map[string]uint64{"uptime_seconds": stubDaemonUptime + 2}))), nil)
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 50 targets at 500/s take 0.1s; the hold lasts over a second.
+	res, err := runCardinalityPoint(context.Background(), client, d.URL(), os.Getpid(), 100, targets, 500, 1200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("runCardinalityPoint: %v", err)
+	}
+	if res.GeneratorN != 50 {
+		t.Fatalf("GeneratorN = %d, want 50", res.GeneratorN)
+	}
+	if res.AchievedAttemptsPerSec < 250 || res.AchievedAttemptsPerSec > 600 {
+		t.Errorf("AchievedAttemptsPerSec = %v, want near the 500/s request, not 50 / hold", res.AchievedAttemptsPerSec)
+	}
+}
+
+// checkObserverFields verifies the observer, CPU baseline, poll-count and
+// uptime fields of a run whose fake daemon served topCalls /top reads (the
+// Prime plus every Poll).
+func checkObserverFields(t *testing.T, res runResult, topCalls int) {
+	t.Helper()
+	if res.ObserverConnects < 0 {
+		t.Errorf("ObserverConnects = %d, want non-negative", res.ObserverConnects)
+	}
+	if want := float64(res.HookGap) + res.IdleBackgroundConnectsEstimate; res.MissedHookEstimate != want {
+		t.Errorf("MissedHookEstimate = %v, want hook_gap + idle estimate = %v", res.MissedHookEstimate, want)
+	}
+	for name, v := range map[string]float64{"idle": res.AgentProcessCPUPctIdle, "observer only": res.AgentProcessCPUPctObserverOnly} {
+		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+			t.Errorf("%s cpu = %v, want a finite non-negative value", name, v)
+		}
+	}
+	if res.TopPolls != topCalls-1 || res.TopPolls < 1 {
+		t.Errorf("TopPolls = %d, want %d (top reads less the prime)", res.TopPolls, topCalls-1)
+	}
+	if res.AgentUptimeSeconds != stubDaemonUptime {
+		t.Errorf("AgentUptimeSeconds = %d, want %d", res.AgentUptimeSeconds, stubDaemonUptime)
+	}
+}
+
+// With the observer window on, /top is polled with no generator running and
+// the window's CPU is reported; the observer's connects are counted.
+func TestRunRatePointObserverWindow(t *testing.T) {
+	skipIfShort(t)
+	fastSequence(t)
+	observerDuration = 400 * time.Millisecond
+	fakePATH(t, map[string]string{})
+	target := selfTarget(t)
+	host, port := splitTarget(t, target)
+
+	top := func(int) fakeReply { return okReply(topBody(1_000, rankedEdge(host, port, 1, 0))) }
+	d := newFakeDaemon(t, risingMetrics, top)
+
+	res, err := runRatePoint(context.Background(), quickRateConfig(d, target), 100, 0, target)
+	if err != nil {
+		t.Fatalf("runRatePoint: %v", err)
+	}
+	_, topCalls := d.calls()
+	// 400ms at 100ms is about 4 polls before the steady phase starts.
+	if topCalls < res.TopPolls+1+3 {
+		t.Errorf("top reads = %d with %d steady polls, want at least 3 more from the observer window", topCalls, res.TopPolls)
+	}
+	if res.AgentProcessCPUPctObserverOnly < 0 || math.IsNaN(res.AgentProcessCPUPctObserverOnly) {
+		t.Errorf("observer-only cpu = %v", res.AgentProcessCPUPctObserverOnly)
+	}
+}
+
+func TestCountingClientCountsDials(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "{}") }))
+	defer srv.Close()
+	client, counter, closeIdle := newCountingClient(time.Second)
+	get := func() {
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("get: %v", err)
+		}
+		drainAndClose(resp.Body)
+	}
+	get()
+	get()
+	if got := counter.Count(); got != 1 {
+		t.Errorf("dials after two sequential requests = %d, want 1 (connection reused)", got)
+	}
+	closeIdle()
+	get()
+	if got := counter.Count(); got != 2 {
+		t.Errorf("dials after closing idle connections = %d, want 2", got)
 	}
 }

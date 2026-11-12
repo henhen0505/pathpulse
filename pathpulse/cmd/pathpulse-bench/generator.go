@@ -66,6 +66,9 @@ func (g *rateGenerator) Run(ctx context.Context, ratePerSec int) {
 				conn, err := net.DialTimeout("tcp4", g.target, 2*time.Second)
 				if err != nil {
 					g.errors.Add(1)
+					if isPreConnectError(err) {
+						g.preconnect.Add(1)
+					}
 					return
 				}
 				_ = conn.Close()

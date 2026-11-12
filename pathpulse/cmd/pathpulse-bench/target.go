@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/url"
 )
 
 // normalizeTarget resolves s to a numeric IPv4 "ip:port". The daemon keys
@@ -21,4 +22,26 @@ func normalizeTarget(s string) (string, error) {
 		return "", fmt.Errorf("--target %q: port must be 1..65535", s)
 	}
 	return addr.String(), nil
+}
+
+// rejectDaemonTarget refuses a target equal to the daemon's own HTTP address
+// (both normalized): the bench's polling connects would then be
+// indistinguishable from its generator's.
+func rejectDaemonTarget(target, metricsAddr string) error {
+	u, err := url.Parse(metricsAddr)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("--http %q: cannot read the daemon address", metricsAddr)
+	}
+	host := u.Host
+	if u.Port() == "" {
+		host = net.JoinHostPort(u.Hostname(), "80")
+	}
+	daemon, err := normalizeTarget(host)
+	if err != nil {
+		return fmt.Errorf("--http %q: %w", metricsAddr, err)
+	}
+	if target == daemon {
+		return fmt.Errorf("--target %s is the daemon's HTTP address; the bench's own polling connects would count as generator dials", target)
+	}
+	return nil
 }

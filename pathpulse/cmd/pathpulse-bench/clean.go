@@ -73,7 +73,11 @@ func lossStatus(in lossStatusInputs) string {
 		return lossNotEvaluated
 	}
 	lo, hi := min(in.LowerBound, in.Missing), max(in.LowerBound, in.Missing)
-	if in.Coverage < coverageFloor || in.Backlog > in.Tolerance || (lo <= in.Tolerance && hi > in.Tolerance) {
+	// Backlog is counted in events, not attempts, which is conservative: one
+	// attempt can emit several events. A backlog that drained during the steady
+	// phase (negative) understates missing_attempts_clean as much as a growing
+	// one overstates it, so its magnitude is compared.
+	if in.Coverage < coverageFloor || in.Backlog > in.Tolerance || -in.Backlog > in.Tolerance || (lo <= in.Tolerance && hi > in.Tolerance) {
 		return lossUndetermined
 	}
 	if in.LowerBound > in.Tolerance {
@@ -145,6 +149,7 @@ func computeRecursion(outerPre, outerPost map[string]uint64) recursionResult {
 type claimInputs struct {
 	PipelineResidual          int64
 	HookGap                   int64
+	ObserverConnects          int64
 	LossStatus                string
 	MetadataInsertFailDelta   int64
 	DrainStable               bool
@@ -167,6 +172,7 @@ func claimBlockers(in claimInputs) []string {
 	r := in.Recursion
 	add(in.PipelineResidual != 0, "pipeline_residual_nonzero")
 	add(in.HookGap > 0, "hook_gap_positive")
+	add(in.HookGap+in.ObserverConnects > 0, "hook_gap_with_observer")
 	add(in.LossStatus != lossNone, "loss_status_"+in.LossStatus)
 	add(in.MetadataInsertFailDelta != 0, "metadata_insert_fail_nonzero")
 	add(!in.DrainStable, "drain_unstable")
@@ -203,6 +209,6 @@ func computeThroughput(generatorN, dialErrors uint64, seconds float64, target in
 		AchievedSuccessfulPerSec: float64(generatorN-dialErrors) / seconds,
 		TopPollIntervalMS:        float64(topSamplerPollInterval.Milliseconds()),
 	}
-	t.OnTarget = target > 0 && math.Abs(t.AchievedAttemptsPerSec-float64(target)) <= onTargetTolerance*float64(target)
+	t.OnTarget = target > 0 && math.Abs(t.AchievedSuccessfulPerSec-float64(target)) <= onTargetTolerance*float64(target)
 	return t, nil
 }

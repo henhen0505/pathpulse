@@ -157,6 +157,7 @@ func TestRunArgumentErrors(t *testing.T) {
 		{"rate-sweep warmup below floor", []string{"rate-sweep", "--agent-pid", "1", "--warmup", "500ms"}, "--warmup"},
 		{"rate-sweep steady below floor", []string{"rate-sweep", "--agent-pid", "1", "--steady", "2s"}, "--steady"},
 		{"rate-sweep negative cooldown", []string{"rate-sweep", "--agent-pid", "1", "--cooldown", "-1s"}, "--cooldown"},
+		{"rate-sweep negative loss tolerance", []string{"rate-sweep", "--agent-pid", "1", "--loss-tolerance", "-1"}, "--loss-tolerance"},
 		{"rate-sweep quick does not mask short steady", []string{"rate-sweep", "--agent-pid", "1", "--quick", "--steady", "1s"}, "--steady"},
 		{"rate-sweep quick does not mask zero repeats", []string{"rate-sweep", "--agent-pid", "1", "--quick", "--repeats", "0"}, "--repeats"},
 		{"rate-sweep quick does not mask bad rates", []string{"rate-sweep", "--agent-pid", "1", "--quick", "--rates", "-1"}, "--rates"},

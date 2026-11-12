@@ -214,7 +214,14 @@ func runCardinalityPoint(ctx context.Context, client *http.Client, metricsBase s
 
 	dialer := newCyclicDialer(targets)
 	dialStart := time.Now()
-	stopDialer := startDialer(ctx, func(c context.Context) { dialer.Run(c, rate) })
+	// The dialer stops when its list runs out, which can be well before the
+	// hold ends, so the rate is measured to the moment Run returns. runEnd is
+	// read only after stopDialer, which waits for that return.
+	var runEnd time.Time
+	stopDialer := startDialer(ctx, func(c context.Context) {
+		dialer.Run(c, rate)
+		runEnd = time.Now()
+	})
 	defer stopDialer()
 
 	var rssSamples []uint64
@@ -239,12 +246,15 @@ func runCardinalityPoint(ctx context.Context, client *http.Client, metricsBase s
 		}
 	}
 	ticker.Stop()
-	dialElapsed := time.Since(dialStart)
 	if len(rssSamples) == 0 {
 		return cardinalityPointResult{}, fmt.Errorf("no rss samples collected in a %v hold", hold)
 	}
 
 	stopDialer()
+	dialElapsed := runEnd.Sub(dialStart)
+	if !(dialElapsed > 0) {
+		return cardinalityPointResult{}, fmt.Errorf("dialer ran for %v", dialElapsed)
+	}
 	if !dialer.Wait(5 * time.Second) {
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: dials still in flight after 5s drain timeout\n")
 	}

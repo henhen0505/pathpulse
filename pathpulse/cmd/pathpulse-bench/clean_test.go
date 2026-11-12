@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -128,6 +129,8 @@ func TestLossStatus(t *testing.T) {
 		{"coverage at floor", with(func(i *lossStatusInputs) { i.Coverage = 0.90 }), lossNone},
 		{"backlog above tolerance", with(func(i *lossStatusInputs) { i.Backlog = 4 }), lossUndetermined},
 		{"backlog at tolerance", with(func(i *lossStatusInputs) { i.Backlog = 3 }), lossNone},
+		{"negative backlog beyond tolerance", with(func(i *lossStatusInputs) { i.Backlog = -2000; i.Missing = 2; i.LowerBound = 2 }), lossUndetermined},
+		{"negative backlog at tolerance", with(func(i *lossStatusInputs) { i.Backlog = -3 }), lossNone},
 		{"interval straddles tolerance", with(func(i *lossStatusInputs) { i.Missing = 10; i.LowerBound = 3 }), lossUndetermined},
 		{"interval straddles, lower bound well below", with(func(i *lossStatusInputs) { i.Missing = 4; i.LowerBound = 0 }), lossUndetermined},
 		{"missing at tolerance", with(func(i *lossStatusInputs) { i.Missing = 3; i.LowerBound = 0 }), lossNone},
@@ -162,7 +165,9 @@ func TestClaimBlockers(t *testing.T) {
 		want string
 	}{
 		{"pipeline residual", func(c *claimInputs) { c.PipelineResidual = -1 }, "pipeline_residual_nonzero"},
-		{"hook gap", func(c *claimInputs) { c.HookGap = 1 }, "hook_gap_positive"},
+		{"hook gap", func(c *claimInputs) { c.HookGap = 1 }, "hook_gap_positive,hook_gap_with_observer"},
+		{"hook gap hidden by observer connects", func(c *claimInputs) { c.HookGap = -2; c.ObserverConnects = 5 }, "hook_gap_with_observer"},
+		{"observer connects cover the negative gap", func(c *claimInputs) { c.HookGap = -5; c.ObserverConnects = 5 }, ""},
 		{"loss present", func(c *claimInputs) { c.LossStatus = lossPresent }, "loss_status_present"},
 		{"loss not evaluated", func(c *claimInputs) { c.LossStatus = lossNotEvaluated }, "loss_status_not_evaluated"},
 		{"insert fail", func(c *claimInputs) { c.MetadataInsertFailDelta = 1 }, "metadata_insert_fail_nonzero"},
@@ -182,8 +187,8 @@ func TestClaimBlockers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			in := cleanClaim()
 			tt.flip(&in)
-			if b := claimBlockers(in); !slices.Equal(b, []string{tt.want}) {
-				t.Errorf("blockers = %v, want [%s]", b, tt.want)
+			if b := claimBlockers(in); !slices.Equal(b, wantList(tt.want)) {
+				t.Errorf("blockers = %v, want %q", b, tt.want)
 			}
 		})
 	}
@@ -302,6 +307,7 @@ func TestComputeThroughput(t *testing.T) {
 		{"within 2 percent", 1020, 20, 10, 100, 102, 100, true, false},
 		{"just outside 2 percent", 1021, 0, 10, 100, 102.1, 102.1, false, false},
 		{"below", 900, 100, 10, 100, 90, 80, false, false},
+		{"on target attempts but errors", 1000, 300, 10, 100, 100, 70, false, false},
 		{"zero seconds", 10, 0, 0, 100, 0, 0, false, true},
 		{"nan seconds", 10, 0, math.NaN(), 100, 0, 0, false, true},
 		{"errors exceed attempts", 10, 11, 1, 100, 0, 0, false, true},
@@ -359,4 +365,11 @@ func TestAggregatePoint(t *testing.T) {
 			}
 		})
 	}
+}
+
+func wantList(s string) []string {
+	if s == "" {
+		return []string{}
+	}
+	return strings.Split(s, ",")
 }

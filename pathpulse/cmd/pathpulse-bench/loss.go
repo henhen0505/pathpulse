@@ -16,6 +16,10 @@ var (
 	drainInterval = 500 * time.Millisecond
 	// drainLimit bounds the wait for the drain.
 	drainLimit = 10 * time.Second
+	// observerDuration is how long runRatePoint polls /api/v1/top with no
+	// generator running, to measure the agent CPU the observer itself costs.
+	// Zero skips the window.
+	observerDuration = 5 * time.Second
 )
 
 // lossResult holds the per-run loss items, all derived from /metrics deltas.
