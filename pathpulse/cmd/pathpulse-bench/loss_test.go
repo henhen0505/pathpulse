@@ -32,6 +32,7 @@ func lossMaps(extra map[string]uint64) (pre, post map[string]uint64) {
 		"bpf_connect_started_emitted", "bpf_outcome_emitted", "bpf_retransmit_emitted",
 		"bpf_ring_reserve_failed", "bpf_outcome_dropped", "go_queue_overflow",
 		"go_events_processed", "bpf_metadata_insert_ok", "bpf_metadata_insert_fail",
+		"go_decode_errors", "go_ring_read_errors",
 	} {
 		pre[k] = 7
 		post[k] = 7 + lossBase[k] + extra[k]
@@ -51,6 +52,8 @@ func TestComputeLoss(t *testing.T) {
 		wantGap     int64
 		wantFail    int64
 		wantBacklog int64
+		wantDecode  int64
+		wantRingErr int64
 	}{
 		{name: "clean", gen: 100, wantDen: 160},
 		{name: "ring reserve failed", outer: map[string]uint64{"bpf_ring_reserve_failed": 3}, gen: 100, wantNum: 3, wantDen: 163},
@@ -60,6 +63,8 @@ func TestComputeLoss(t *testing.T) {
 		{name: "extra outcome", outer: map[string]uint64{"bpf_outcome_emitted": 1}, gen: 100, wantDen: 161, wantResid: 1},
 		{name: "extra retransmit", outer: map[string]uint64{"bpf_retransmit_emitted": 2}, gen: 100, wantDen: 162, wantResid: 2},
 		{name: "extra processed", outer: map[string]uint64{"go_events_processed": 5}, gen: 100, wantDen: 160, wantResid: -5},
+		{name: "decode errors", outer: map[string]uint64{"go_decode_errors": 3}, gen: 100, wantDen: 160, wantResid: -3, wantDecode: 3},
+		{name: "ring read errors", outer: map[string]uint64{"go_ring_read_errors": 2}, gen: 100, wantDen: 160, wantRingErr: 2},
 		{name: "insert fail", outer: map[string]uint64{"bpf_metadata_insert_fail": 6}, gen: 100, wantDen: 160, wantGap: -6, wantFail: 6},
 		{name: "insert ok", outer: map[string]uint64{"bpf_metadata_insert_ok": 3}, gen: 100, wantDen: 160, wantGap: -3},
 		{name: "generator ahead of hook", gen: 120, wantDen: 160, wantGap: 20},
@@ -100,6 +105,9 @@ func TestComputeLoss(t *testing.T) {
 			if got.BacklogChangeEventsSteady != tt.wantBacklog {
 				t.Errorf("BacklogChangeEventsSteady = %d, want %d", got.BacklogChangeEventsSteady, tt.wantBacklog)
 			}
+			if got.DecodeErrorsDelta != tt.wantDecode || got.RingReadErrorsDelta != tt.wantRingErr {
+				t.Errorf("error deltas = (decode %d, ring read %d), want (%d, %d)", got.DecodeErrorsDelta, got.RingReadErrorsDelta, tt.wantDecode, tt.wantRingErr)
+			}
 		})
 	}
 }
@@ -126,6 +134,18 @@ func TestComputeLossErrors(t *testing.T) {
 			mutate:  func(_, post, _, _ map[string]uint64) { delete(post, "bpf_metadata_insert_fail") },
 			gen:     100,
 			wantErr: "bpf_metadata_insert_fail",
+		},
+		{
+			name:    "outer post missing decode errors",
+			mutate:  func(_, post, _, _ map[string]uint64) { delete(post, "go_decode_errors") },
+			gen:     100,
+			wantErr: "go_decode_errors",
+		},
+		{
+			name:    "outer pre missing ring read errors",
+			mutate:  func(pre, _, _, _ map[string]uint64) { delete(pre, "go_ring_read_errors") },
+			gen:     100,
+			wantErr: "go_ring_read_errors",
 		},
 		{
 			name:    "outer pre missing key",
@@ -195,44 +215,92 @@ func TestIdleConnectRate(t *testing.T) {
 	}
 }
 
+// drainBody is a /metrics body holding every key waitDrain reads, all zero
+// except overrides, with a 1 ms ring poll interval.
+func drainBody(overrides map[string]uint64) map[string]uint64 {
+	m := map[string]uint64{"ring_poll_interval_ms": 1}
+	for _, k := range drainKeys {
+		m[k] = 0
+	}
+	for k, v := range overrides {
+		m[k] = v
+	}
+	return m
+}
+
 func TestWaitDrain(t *testing.T) {
-	processed := func(vals ...uint64) func() (map[string]uint64, error) {
+	type step = map[string]uint64
+	scripted := func(steps ...step) (func() (map[string]uint64, error), *int) {
 		i := 0
 		return func() (map[string]uint64, error) {
-			if i >= len(vals) {
-				return nil, fmt.Errorf("fetched %d times, script has %d", i+1, len(vals))
+			if i >= len(steps) {
+				return nil, fmt.Errorf("fetched %d times, script has %d", i+1, len(steps))
 			}
-			v := vals[i]
+			s := steps[i]
 			i++
-			return map[string]uint64{"go_events_processed": v}, nil
-		}
+			return s, nil
+		}, &i
 	}
-	tests := []struct {
+	type drainCase struct {
 		name       string
-		fetch      func() (map[string]uint64, error)
+		steps      []step
+		wantFetch  int
 		wantStable bool
 		wantErr    string
-	}{
-		{name: "stable at once", fetch: processed(5, 5), wantStable: true},
-		{name: "stable after moving", fetch: processed(1, 2, 3, 3), wantStable: true},
+	}
+	tests := []drainCase{
+		{name: "stable at once", steps: []step{drainBody(nil), drainBody(nil)}, wantFetch: 2, wantStable: true},
 		{
-			name: "never stable",
-			fetch: func() func() (map[string]uint64, error) {
-				var n uint64
-				return func() (map[string]uint64, error) {
-					n++
-					return map[string]uint64{"go_events_processed": n}, nil
-				}
-			}(),
+			name: "stable after moving",
+			steps: []step{
+				drainBody(map[string]uint64{"go_events_processed": 1}),
+				drainBody(map[string]uint64{"go_events_processed": 2}),
+				drainBody(map[string]uint64{"go_events_processed": 3}),
+				drainBody(map[string]uint64{"go_events_processed": 3}),
+			},
+			wantFetch: 4, wantStable: true,
 		},
-		{name: "counter decrease", fetch: processed(5, 4), wantErr: "went down"},
-		{name: "missing key", fetch: func() (map[string]uint64, error) { return map[string]uint64{}, nil }, wantErr: "go_events_processed"},
-		{name: "fetch error", fetch: func() (map[string]uint64, error) { return nil, errors.New("boom") }, wantErr: "boom"},
+		{
+			name: "interval at the limit",
+			steps: []step{
+				drainBody(map[string]uint64{"ring_poll_interval_ms": 5}),
+				drainBody(map[string]uint64{"ring_poll_interval_ms": 5}),
+			},
+			wantFetch: 2, wantStable: true,
+		},
+		{
+			name:    "interval over the limit",
+			steps:   []step{drainBody(map[string]uint64{"ring_poll_interval_ms": 6})},
+			wantErr: "ring_poll_interval_ms",
+		},
+		{name: "counter decrease", steps: []step{drainBody(map[string]uint64{"go_events_processed": 5}), drainBody(map[string]uint64{"go_events_processed": 4})}, wantErr: "went down"},
+		{name: "missing interval", steps: []step{{"go_events_processed": 1}}, wantErr: "ring_poll_interval_ms"},
+	}
+	// Each drain key, moving once and then holding still, must delay the
+	// stable verdict by one read; a missing one is an error.
+	for _, k := range drainKeys {
+		tests = append(tests,
+			drainCase{
+				name:      "moves then holds: " + k,
+				steps:     []step{drainBody(nil), drainBody(map[string]uint64{k: 1}), drainBody(map[string]uint64{k: 1})},
+				wantFetch: 3, wantStable: true,
+			},
+			drainCase{
+				name: "missing: " + k,
+				steps: func() []step {
+					b := drainBody(nil)
+					post := drainBody(nil)
+					delete(post, k)
+					return []step{b, post}
+				}(),
+				wantErr: k,
+			})
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fastSequence(t)
-			stable, err := waitDrain(context.Background(), tt.fetch)
+			fetch, n := scripted(tt.steps...)
+			stable, err := waitDrain(context.Background(), fetch)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
@@ -245,7 +313,57 @@ func TestWaitDrain(t *testing.T) {
 			if stable != tt.wantStable {
 				t.Errorf("stable = %v, want %v", stable, tt.wantStable)
 			}
+			if *n != tt.wantFetch {
+				t.Errorf("fetches = %d, want %d", *n, tt.wantFetch)
+			}
 		})
+	}
+}
+
+func TestWaitDrainNeverStable(t *testing.T) {
+	for _, k := range drainKeys {
+		t.Run(k, func(t *testing.T) {
+			fastSequence(t)
+			var n uint64
+			stable, err := waitDrain(context.Background(), func() (map[string]uint64, error) {
+				n++
+				return drainBody(map[string]uint64{k: n}), nil
+			})
+			if err != nil || stable {
+				t.Errorf("waitDrain = %v, %v; want false, nil", stable, err)
+			}
+		})
+	}
+}
+
+func TestWaitDrainFetchError(t *testing.T) {
+	fastSequence(t)
+	_, err := waitDrain(context.Background(), func() (map[string]uint64, error) { return nil, errors.New("boom") })
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("error = %v, want containing boom", err)
+	}
+}
+
+func TestRingPollHelpers(t *testing.T) {
+	if v, err := ringPollIntervalMS(map[string]uint64{"ring_poll_interval_ms": 50}); err != nil || v != 50 {
+		t.Errorf("ringPollIntervalMS = %d, %v; want 50, nil", v, err)
+	}
+	if _, err := ringPollIntervalMS(map[string]uint64{}); err == nil {
+		t.Error("missing interval: want an error")
+	}
+	pre := map[string]uint64{"go_ring_polls": 10}
+	post := map[string]uint64{"go_ring_polls": 70}
+	if got, err := ringPollRate(pre, post, 3*time.Second); err != nil || got != 20 {
+		t.Errorf("ringPollRate = %v, %v; want 20, nil", got, err)
+	}
+	if _, err := ringPollRate(pre, post, 0); err == nil {
+		t.Error("zero elapsed: want an error")
+	}
+	if _, err := ringPollRate(pre, map[string]uint64{}, time.Second); err == nil {
+		t.Error("missing key: want an error")
+	}
+	if _, err := ringPollRate(post, pre, time.Second); err == nil {
+		t.Error("decrease: want an error")
 	}
 }
 
@@ -254,7 +372,7 @@ func TestWaitDrainCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err := waitDrain(ctx, func() (map[string]uint64, error) {
-		return map[string]uint64{"go_events_processed": 1}, nil
+		return drainBody(nil), nil
 	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error = %v, want context.Canceled", err)

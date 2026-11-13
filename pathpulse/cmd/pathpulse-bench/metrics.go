@@ -27,14 +27,33 @@ type topResponse struct {
 	Ranked []aggregate.RankedEdge `json:"ranked"`
 }
 
+// syncedHeader is set by the daemon on a /metrics?sync=1 or /api/v1/top
+// response that was answered after draining the reader and pipeline. An older
+// daemon ignores ?sync=1 and answers without it.
+const syncedHeader = "X-PathPulse-Synced"
+
+// requireSynced fails unless resp carries syncedHeader: 1.
+func requireSynced(resp *http.Response, what string) error {
+	if resp.Header.Get(syncedHeader) != "1" {
+		return fmt.Errorf("%s: response has no %s: 1 header; the daemon predates synced queries", what, syncedHeader)
+	}
+	return nil
+}
+
+// fetchMetrics reads /metrics?sync=1, so the go_* counters are current with
+// the bpf_* ones. Every read, identity check included, is synced: a daemon
+// that cannot sync is rejected before any measurement starts.
 func fetchMetrics(client *http.Client, baseURL string) (map[string]uint64, error) {
-	resp, err := client.Get(baseURL + "/metrics")
+	resp, err := client.Get(baseURL + "/metrics?sync=1")
 	if err != nil {
 		return nil, fmt.Errorf("GET /metrics: %w", err)
 	}
 	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GET /metrics: status %s", resp.Status)
+	}
+	if err := requireSynced(resp, "GET /metrics"); err != nil {
+		return nil, err
 	}
 	var m map[string]uint64
 	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
@@ -52,6 +71,9 @@ func fetchTop(client *http.Client, baseURL string, window time.Duration) (topRes
 	defer drainAndClose(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return topResponse{}, fmt.Errorf("GET /api/v1/top: status %s", resp.Status)
+	}
+	if err := requireSynced(resp, "GET /api/v1/top"); err != nil {
+		return topResponse{}, err
 	}
 	var out topResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {

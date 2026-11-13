@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,6 +139,8 @@ func TestRunRatePointAccounting(t *testing.T) {
 	drain1 := counterSet(210, 150, 9, 4, 4, 7, 340, 205, 5)
 	drain2 := counterSet(210, 150, 9, 4, 4, 7, 340, 205, 5)
 	outerPost := counterSet(215, 155, 10, 5, 6, 8, 345, 300, 7)
+	outerPost["go_decode_errors"], outerPost["go_ring_read_errors"] = 2, 1
+	innerPre["go_ring_polls"], innerPost["go_ring_polls"] = 10, 40
 
 	const baseline, observed = 40, 5
 	top := func(call int) fakeReply {
@@ -193,7 +196,7 @@ func TestRunRatePointAccounting(t *testing.T) {
 	if want := 13.0 / 232.0; res.EventLossFraction != want {
 		t.Errorf("EventLossFraction = %v, want %v", res.EventLossFraction, want)
 	}
-	if want := int64(113 + 105 + 6 - 189 - 5); res.PipelineResidual != want {
+	if want := int64(113 + 105 + 6 - 189 - 5 - 2); res.PipelineResidual != want {
 		t.Errorf("PipelineResidual = %d, want %d", res.PipelineResidual, want)
 	}
 	if res.MetadataInsertOkDelta != 200 || res.MetadataInsertFailDelta != 7 {
@@ -204,6 +207,17 @@ func TestRunRatePointAccounting(t *testing.T) {
 	}
 	if want := int64(res.GeneratorTotalAttempts) - 207; res.HookGap != want {
 		t.Errorf("HookGap = %d, want G_total(%d) - 0 - 207 = %d", res.HookGap, res.GeneratorTotalAttempts, want)
+	}
+	if res.DecodeErrorsDelta != 2 || res.RingReadErrorsDelta != 1 {
+		t.Errorf("error deltas = (decode %d, ring read %d), want (2, 1)", res.DecodeErrorsDelta, res.RingReadErrorsDelta)
+	}
+	for _, b := range []string{"decode_errors", "ring_read_errors"} {
+		if !slices.Contains(res.NoUnexplainedLossBlockers, b) {
+			t.Errorf("blockers %v lack %q", res.NoUnexplainedLossBlockers, b)
+		}
+	}
+	if want := 30 / res.SteadyMeasuredSeconds; res.RingPollIntervalMS != 1 || res.RingPollsPerSec != want {
+		t.Errorf("ring poll interval %d ms, polls/s %v, want 1 and %v", res.RingPollIntervalMS, res.RingPollsPerSec, want)
 	}
 	// Inner bracket: innerPre -> innerPost. emitted +200, processed +170, overflow +4.
 	if res.BacklogChangeEventsSteady != 200-170-4 {
@@ -523,11 +537,14 @@ func TestRateSweepCmdReport(t *testing.T) {
 	// Call 0 is the identity check; each run then reads 7 times (idle start,
 	// outer pre, inner pre, inner post, two drain polls, outer post).
 	// bpf_ring_reserve_failed rises by 1 per read, so the inner bracket sees
-	// 1; started rises by 10 per read so the loss denominator is positive.
+	// 1. started rises by 10 over the first three reads of a run and then holds,
+	// so the loss denominator is positive and the drain settles. go_ring_polls
+	// rises by 5 per read.
 	metrics := func(call int) fakeReply {
 		return okReply(allCounters(map[string]uint64{
 			"bpf_ring_reserve_failed":     uint64(call),
-			"bpf_connect_started_emitted": 10 * uint64(call),
+			"go_ring_polls":               5 * uint64(call),
+			"bpf_connect_started_emitted": 10 * uint64(min(max(call-1, 0)%7, 3)),
 		}))
 	}
 	top := func(int) fakeReply { return okReply(topBody(1_000)) }
@@ -588,6 +605,12 @@ func TestRateSweepCmdReport(t *testing.T) {
 		}
 		if run.ObservedAttemptsClean != 0 || run.MissingAttemptsClean != int64(run.GeneratorNClean) {
 			t.Errorf("run %d: observed clean %d missing clean %d generator clean %d, want 0 and generator clean", i, run.ObservedAttemptsClean, run.MissingAttemptsClean, run.GeneratorNClean)
+		}
+		if run.RingPollIntervalMS != 1 || run.RingPollsPerSec != 5/run.SteadyMeasuredSeconds {
+			t.Errorf("run %d: ring poll interval %d ms, polls/s %v, want 1 and %v", i, run.RingPollIntervalMS, run.RingPollsPerSec, 5/run.SteadyMeasuredSeconds)
+		}
+		if run.DecodeErrorsDelta != 0 || run.RingReadErrorsDelta != 0 {
+			t.Errorf("run %d: error deltas = (%d, %d), want 0", i, run.DecodeErrorsDelta, run.RingReadErrorsDelta)
 		}
 		checkThroughput(t, run, 150)
 		checkRunSamples(t, run)
@@ -976,5 +999,70 @@ func TestCountingClientCountsDials(t *testing.T) {
 	get()
 	if got := counter.Count(); got != 2 {
 		t.Errorf("dials after closing idle connections = %d, want 2", got)
+	}
+}
+
+// A daemon that ignores ?sync=1, or answers 503, must fail the run at the
+// first read instead of measuring against lagging counters.
+func TestRunRatePointSyncFailures(t *testing.T) {
+	skipIfShort(t)
+	tests := []struct {
+		name     string
+		unsynced bool
+		metrics  func(int) fakeReply
+		wantErr  string
+	}{
+		{name: "no synced header", unsynced: true, metrics: constMetrics, wantErr: syncedHeader},
+		{name: "503", metrics: func(int) fakeReply { return errReply(http.StatusServiceUnavailable) }, wantErr: "status 503"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fastSequence(t)
+			fakePATH(t, map[string]string{})
+			target := selfTarget(t)
+			d := newFakeDaemon(t, tt.metrics, func(int) fakeReply { return okReply(topBody(1_000)) })
+			d.unsynced = tt.unsynced
+			_, err := runRatePoint(context.Background(), quickRateConfig(d, target), 100, 0, target)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("runRatePoint error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// An unsynced /api/v1/top reply must also fail the run.
+func TestRunRatePointUnsyncedTop(t *testing.T) {
+	skipIfShort(t)
+	fastSequence(t)
+	fakePATH(t, map[string]string{})
+	target := selfTarget(t)
+	d := newFakeDaemon(t, risingMetrics, func(int) fakeReply { return okReply(topBody(1_000)) })
+	d.topUnsynced = true
+	_, err := runRatePoint(context.Background(), quickRateConfig(d, target), 100, 0, target)
+	if err == nil || !strings.Contains(err.Error(), syncedHeader) {
+		t.Fatalf("runRatePoint error = %v, want containing %q", err, syncedHeader)
+	}
+}
+
+// A daemon missing any of the new keys must fail the run, whichever stage
+// reads it first.
+func TestRunRatePointMissingNewKeys(t *testing.T) {
+	skipIfShort(t)
+	for _, key := range []string{"go_decode_errors", "go_ring_read_errors", "go_ring_polls", "ring_poll_interval_ms"} {
+		t.Run(key, func(t *testing.T) {
+			fastSequence(t)
+			fakePATH(t, map[string]string{})
+			target := selfTarget(t)
+			metrics := func(call int) fakeReply {
+				m := allCounters(map[string]uint64{"bpf_connect_started_emitted": 10 * uint64(min(call, 3))})
+				delete(m, key)
+				return okReply(m)
+			}
+			d := newFakeDaemon(t, metrics, func(int) fakeReply { return okReply(topBody(1_000)) })
+			_, err := runRatePoint(context.Background(), quickRateConfig(d, target), 100, 0, target)
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("runRatePoint error = %v, want containing %q", err, key)
+			}
+		})
 	}
 }

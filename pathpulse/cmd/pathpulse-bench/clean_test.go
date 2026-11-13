@@ -165,6 +165,9 @@ func TestClaimBlockers(t *testing.T) {
 		want string
 	}{
 		{"pipeline residual", func(c *claimInputs) { c.PipelineResidual = -1 }, "pipeline_residual_nonzero"},
+		{"decode errors", func(c *claimInputs) { c.DecodeErrorsDelta = 1 }, "decode_errors"},
+		{"ring read errors", func(c *claimInputs) { c.RingReadErrorsDelta = 1 }, "ring_read_errors"},
+		{"both error counters", func(c *claimInputs) { c.DecodeErrorsDelta, c.RingReadErrorsDelta = 2, 3 }, "decode_errors,ring_read_errors"},
 		{"hook gap", func(c *claimInputs) { c.HookGap = 1 }, "hook_gap_positive,hook_gap_with_observer"},
 		{"hook gap hidden by observer connects", func(c *claimInputs) { c.HookGap = -2; c.ObserverConnects = 5 }, "hook_gap_with_observer"},
 		{"observer connects cover the negative gap", func(c *claimInputs) { c.HookGap = -5; c.ObserverConnects = 5 }, ""},

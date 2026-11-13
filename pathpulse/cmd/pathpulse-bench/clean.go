@@ -148,6 +148,8 @@ func computeRecursion(outerPre, outerPost map[string]uint64) recursionResult {
 // claimInputs are the values the no-unexplained-loss flag reads.
 type claimInputs struct {
 	PipelineResidual          int64
+	DecodeErrorsDelta         int64
+	RingReadErrorsDelta       int64
 	HookGap                   int64
 	ObserverConnects          int64
 	LossStatus                string
@@ -171,6 +173,8 @@ func claimBlockers(in claimInputs) []string {
 	}
 	r := in.Recursion
 	add(in.PipelineResidual != 0, "pipeline_residual_nonzero")
+	add(in.DecodeErrorsDelta > 0, "decode_errors")
+	add(in.RingReadErrorsDelta > 0, "ring_read_errors")
 	add(in.HookGap > 0, "hook_gap_positive")
 	add(in.HookGap+in.ObserverConnects > 0, "hook_gap_with_observer")
 	add(in.LossStatus != lossNone, "loss_status_"+in.LossStatus)

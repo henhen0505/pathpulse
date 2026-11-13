@@ -91,6 +91,11 @@ type fakeDaemon struct {
 	srv     *httptest.Server
 	metrics func(call int) fakeReply
 	top     func(call int) fakeReply
+	// unsynced makes successful replies omit the X-PathPulse-Synced header,
+	// like a daemon that ignores ?sync=1.
+	unsynced bool
+	// topUnsynced does the same for /api/v1/top only.
+	topUnsynced bool
 
 	mu           sync.Mutex
 	metricsCalls int
@@ -130,12 +135,15 @@ func (d *fakeDaemon) serveMetrics(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if got := r.URL.Query().Get("sync"); got != "1" {
+		d.t.Errorf("/metrics sync = %q, want \"1\"", got)
+	}
 	d.mu.Lock()
 	call := d.metricsCalls
 	d.metricsCalls++
 	d.order = append(d.order, 'M')
 	d.mu.Unlock()
-	writeReply(d.t, w, d.metrics(call))
+	writeReply(d.t, w, d.metrics(call), !d.unsynced)
 }
 
 func (d *fakeDaemon) serveTop(w http.ResponseWriter, r *http.Request) {
@@ -156,28 +164,38 @@ func (d *fakeDaemon) serveTop(w http.ResponseWriter, r *http.Request) {
 	d.topCalls++
 	d.order = append(d.order, 'T')
 	d.mu.Unlock()
-	writeReply(d.t, w, d.top(call))
+	writeReply(d.t, w, d.top(call), !d.unsynced && !d.topUnsynced)
 }
 
-func writeReply(t *testing.T, w http.ResponseWriter, reply fakeReply) {
+func writeReply(t *testing.T, w http.ResponseWriter, reply fakeReply, synced bool) {
 	if reply.status != 0 && reply.status != http.StatusOK {
 		http.Error(w, "scripted failure", reply.status)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if synced {
+		w.Header().Set(syncedHeader, "1")
+	}
 	if err := json.NewEncoder(w).Encode(reply.body); err != nil {
 		t.Errorf("encode scripted reply: %v", err)
 	}
 }
 
-// rawServer serves one fixed status/body at path, for decode-error cases
-// the typed fakeDaemon can't produce.
+// rawServer serves one fixed status/body at path, with the synced header, for
+// decode-error cases the typed fakeDaemon can't produce.
 func rawServer(t *testing.T, path string, status int, body string) *httptest.Server {
+	t.Helper()
+	return rawServerHeaders(t, path, status, body, func(h http.Header) { h.Set(syncedHeader, "1") })
+}
+
+// rawServerHeaders is rawServer with the response headers set by setHeaders.
+func rawServerHeaders(t *testing.T, path string, status int, body string, setHeaders func(http.Header)) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != path {
 			t.Errorf("request path = %q, want %q", r.URL.Path, path)
 		}
+		setHeaders(w.Header())
 		w.WriteHeader(status)
 		_, _ = w.Write([]byte(body))
 	}))
@@ -294,6 +312,10 @@ func allCounters(overrides map[string]uint64) map[string]uint64 {
 		"bpf_outcome_dropped":                0,
 		"go_events_processed":                0,
 		"go_queue_overflow":                  0,
+		"go_decode_errors":                   0,
+		"go_ring_read_errors":                0,
+		"go_ring_polls":                      0,
+		"ring_poll_interval_ms":              1,
 		"go_edge_cardinality_overflow":       0,
 		"go_aggregator_windows_completed":    0,
 		"go_recursion_read_errors":           0,

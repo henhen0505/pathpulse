@@ -193,6 +193,7 @@ func TestFetchTopWindowParam(t *testing.T) {
 				if l := r.URL.Query().Get("limit"); l != "0" {
 					t.Errorf("limit param = %q, want \"0\" (unlimited)", l)
 				}
+				w.Header().Set(syncedHeader, "1")
 				_, _ = w.Write([]byte(`{"window":{"start_ns":1,"end_ns":2},"ranked":[]}`))
 			}))
 			t.Cleanup(srv.Close)
@@ -440,9 +441,11 @@ func TestFetchReusesConnection(t *testing.T) {
 	padding := strings.Repeat(" ", 64<<10)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(syncedHeader, "1")
 		_, _ = w.Write([]byte(`{"a":1}` + padding))
 	})
 	mux.HandleFunc("/api/v1/top", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(syncedHeader, "1")
 		_, _ = w.Write([]byte(`{"window":{"start_ns":1,"end_ns":2},"ranked":[]}` + padding))
 	})
 	srv := httptest.NewUnstartedServer(mux)
@@ -506,5 +509,71 @@ func TestTopSamplerFiltersByComm(t *testing.T) {
 	}
 	if !s.matchesDestination(other) || s.matchesDestination(elsewhere) {
 		t.Error("matchesDestination must ignore comm and respect the destination")
+	}
+}
+
+func TestFetchSyncedHeader(t *testing.T) {
+	const topBodyJSON = `{"window":{"start_ns":1,"end_ns":2},"ranked":[]}`
+	endpoints := []struct {
+		name  string
+		path  string
+		body  string
+		fetch func(srv *httptest.Server) error
+	}{
+		{"metrics", "/metrics", `{"k": 1}`, func(srv *httptest.Server) error {
+			_, err := fetchMetrics(srv.Client(), srv.URL)
+			return err
+		}},
+		{"top", "/api/v1/top", topBodyJSON, func(srv *httptest.Server) error {
+			_, err := fetchTop(srv.Client(), srv.URL, 5*time.Second)
+			return err
+		}},
+	}
+	headers := []struct {
+		name    string
+		status  int
+		set     func(http.Header)
+		wantErr string
+	}{
+		{"canonical header", http.StatusOK, func(h http.Header) { h.Set(syncedHeader, "1") }, ""},
+		{"lower-case header on the wire", http.StatusOK, func(h http.Header) { h["x-pathpulse-synced"] = []string{"1"} }, ""},
+		{"missing header", http.StatusOK, func(http.Header) {}, syncedHeader},
+		{"header not 1", http.StatusOK, func(h http.Header) { h.Set(syncedHeader, "0") }, syncedHeader},
+		{"empty header", http.StatusOK, func(h http.Header) { h.Set(syncedHeader, "") }, syncedHeader},
+		{"503 without header", http.StatusServiceUnavailable, func(http.Header) {}, "status 503"},
+		{"503 with header", http.StatusServiceUnavailable, func(h http.Header) { h.Set(syncedHeader, "1") }, "status 503"},
+	}
+	for _, ep := range endpoints {
+		for _, h := range headers {
+			t.Run(ep.name+"/"+h.name, func(t *testing.T) {
+				srv := rawServerHeaders(t, ep.path, h.status, ep.body, h.set)
+				err := ep.fetch(srv)
+				if h.wantErr == "" {
+					if err != nil {
+						t.Fatalf("fetch: %v", err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), h.wantErr) {
+					t.Fatalf("error = %v, want containing %q", err, h.wantErr)
+				}
+			})
+		}
+	}
+}
+
+func TestFetchMetricsRequestsSync(t *testing.T) {
+	var gotQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery = r.URL.RawQuery
+		w.Header().Set(syncedHeader, "1")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+	if _, err := fetchMetrics(srv.Client(), srv.URL); err != nil {
+		t.Fatalf("fetchMetrics: %v", err)
+	}
+	if gotQuery != "sync=1" {
+		t.Errorf("query = %q, want sync=1", gotQuery)
 	}
 }

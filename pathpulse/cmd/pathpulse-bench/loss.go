@@ -34,9 +34,17 @@ type lossResult struct {
 	EventLossDenominator int64   `json:"event_loss_denominator"`
 	EventLossFraction    float64 `json:"event_loss_fraction"`
 
-	// Item 2: emitted - go_events_processed - go_queue_overflow over the
-	// drained outer bracket. Expected 0 exactly; reported signed.
+	// Item 2: emitted - go_events_processed - go_queue_overflow -
+	// go_decode_errors over the drained outer bracket. Expected 0 exactly;
+	// reported signed. Decode errors are subtracted so they show up in their
+	// own fields rather than as an unexplained residual.
 	PipelineResidual int64 `json:"pipeline_residual"`
+
+	// DecodeErrorsDelta and RingReadErrorsDelta are the outer-bracket deltas
+	// of go_decode_errors and go_ring_read_errors. Any nonzero value blocks
+	// the no-unexplained-loss claim.
+	DecodeErrorsDelta   int64 `json:"decode_errors_delta"`
+	RingReadErrorsDelta int64 `json:"ring_read_errors_delta"`
 
 	// Item 3: generator attempts - pre-connect dial errors - (insert_ok +
 	// insert_fail), outer bracket. Expected <= 0. The insert sum only shows
@@ -79,13 +87,15 @@ func computeLoss(outerPre, outerPost, innerPre, innerPost map[string]uint64, gen
 	o, err := deltas(outerPre, outerPost,
 		emittedKeys[0], emittedKeys[1], emittedKeys[2],
 		"bpf_ring_reserve_failed", "bpf_outcome_dropped", "go_queue_overflow",
-		"go_events_processed", "bpf_metadata_insert_ok", "bpf_metadata_insert_fail")
+		"go_events_processed", "bpf_metadata_insert_ok", "bpf_metadata_insert_fail",
+		"go_decode_errors", "go_ring_read_errors")
 	if err != nil {
 		return lossResult{}, fmt.Errorf("outer bracket: %w", err)
 	}
 	started, outcome, retransmit := o[0], o[1], o[2]
 	ringFail, outcomeDropped, queueOverflow := o[3], o[4], o[5]
 	processed, insertOk, insertFail := o[6], o[7], o[8]
+	decodeErrors, ringReadErrors := o[9], o[10]
 
 	in, err := deltas(innerPre, innerPost,
 		emittedKeys[0], emittedKeys[1], emittedKeys[2], "go_events_processed", "go_queue_overflow")
@@ -100,7 +110,9 @@ func computeLoss(outerPre, outerPost, innerPre, innerPost map[string]uint64, gen
 	res := lossResult{
 		EventLossNumerator:        ringFail + outcomeDropped + queueOverflow,
 		EventLossDenominator:      started + outcome + retransmit + ringFail + outcomeDropped,
-		PipelineResidual:          started + outcome + retransmit - processed - queueOverflow,
+		PipelineResidual:          started + outcome + retransmit - processed - queueOverflow - decodeErrors,
+		DecodeErrorsDelta:         decodeErrors,
+		RingReadErrorsDelta:       ringReadErrors,
 		HookGap:                   int64(generatorN) - int64(preconnectErrors) - (insertOk + insertFail),
 		MetadataInsertOkDelta:     insertOk,
 		MetadataInsertFailDelta:   insertFail,
@@ -126,13 +138,51 @@ func idleConnectRate(idleStart, outerPre map[string]uint64, elapsed time.Duratio
 	return float64(d) / elapsed.Seconds(), nil
 }
 
-// waitDrain polls fetch until go_events_processed is unchanged across one
-// drainInterval, or drainLimit passes. It returns whether the counter was
-// stable. A missing key or a decrease is an error.
+// drainKeys are the counters that must all hold still across one
+// drainInterval for the pipeline to count as drained.
+var drainKeys = []string{
+	emittedKeys[0], emittedKeys[1], emittedKeys[2],
+	"go_events_processed", "go_queue_overflow", "go_decode_errors", "go_ring_read_errors",
+}
+
+// ringPollIntervalMS returns the daemon's ring_poll_interval_ms gauge. A
+// missing key is an error: an older daemon has no paced reader.
+func ringPollIntervalMS(m map[string]uint64) (uint64, error) {
+	v, ok := m["ring_poll_interval_ms"]
+	if !ok {
+		return 0, fmt.Errorf("gauge %q missing from /metrics; the daemon predates the paced reader", "ring_poll_interval_ms")
+	}
+	return v, nil
+}
+
+// ringPollRate returns the go_ring_polls delta per second over elapsed.
+func ringPollRate(pre, post map[string]uint64, elapsed time.Duration) (float64, error) {
+	d, err := counterDelta(pre, post, "go_ring_polls")
+	if err != nil {
+		return 0, fmt.Errorf("ring polls: %w", err)
+	}
+	if elapsed <= 0 {
+		return 0, fmt.Errorf("ring poll window %v is not positive", elapsed)
+	}
+	return float64(d) / elapsed.Seconds(), nil
+}
+
+// waitDrain polls fetch until every drainKeys counter is unchanged across one
+// drainInterval, or drainLimit passes. It returns whether they were stable.
+// A missing key or a decrease is an error, and so is a daemon whose reader
+// pause is more than half a drainInterval: one quiet interval would then not
+// guarantee the reader had a poll in it.
 func waitDrain(ctx context.Context, fetch func() (map[string]uint64, error)) (stable bool, err error) {
 	prev, err := fetch()
 	if err != nil {
 		return false, fmt.Errorf("drain fetch: %w", err)
+	}
+	pollMS, err := ringPollIntervalMS(prev)
+	if err != nil {
+		return false, fmt.Errorf("drain: %w", err)
+	}
+	if 2*time.Duration(pollMS)*time.Millisecond > drainInterval {
+		return false, fmt.Errorf("drain: 2 x ring_poll_interval_ms (%d ms) exceeds the %v drain interval", pollMS, drainInterval)
 	}
 	deadline := time.Now().Add(drainLimit)
 	for {
@@ -145,11 +195,17 @@ func waitDrain(ctx context.Context, fetch func() (map[string]uint64, error)) (st
 		if err != nil {
 			return false, fmt.Errorf("drain fetch: %w", err)
 		}
-		d, err := counterDelta(prev, cur, "go_events_processed")
+		d, err := deltas(prev, cur, drainKeys...)
 		if err != nil {
 			return false, fmt.Errorf("drain: %w", err)
 		}
-		if d == 0 {
+		moved := false
+		for _, v := range d {
+			if v != 0 {
+				moved = true
+			}
+		}
+		if !moved {
 			return true, nil
 		}
 		if !time.Now().Before(deadline) {

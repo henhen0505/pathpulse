@@ -25,6 +25,7 @@ func serveJSON(t *testing.T, path string, v any) *httptest.Server {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(syncedHeader, "1")
 		_ = json.NewEncoder(w).Encode(v)
 	}))
 	t.Cleanup(srv.Close)

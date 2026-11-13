@@ -200,8 +200,9 @@ type runResult struct {
 	IdleSeconds                    float64 `json:"idle_seconds"`
 	IdleConnectRatePerSec          float64 `json:"idle_connect_rate_per_sec"`
 	IdleBackgroundConnectsEstimate float64 `json:"idle_background_connects_estimate"`
-	// DrainStable is false if go_events_processed was still moving when the
-	// drain limit passed; the pipeline residual is not trustworthy then.
+	// DrainStable is false if the emitted, processed, overflow, decode-error
+	// or ring-read-error counters were still moving when the drain limit
+	// passed; the pipeline residual is not trustworthy then.
 	DrainStable bool `json:"drain_stable"`
 
 	// ObserverConnects counts the bench's own HTTP connects to the daemon over
@@ -210,7 +211,12 @@ type runResult struct {
 	// MissedHookEstimate adds both back: hook_gap + observer_connects + the
 	// idle background estimate. It cannot resolve fewer missed hooks than the
 	// background count, which is itself an estimate.
-	ObserverConnects   int64   `json:"observer_connects"`
+	ObserverConnects int64 `json:"observer_connects"`
+	// RingPollIntervalMS is the daemon's ring_poll_interval_ms gauge at inner
+	// post; RingPollsPerSec is the go_ring_polls delta over the steady phase
+	// divided by its measured length.
+	RingPollIntervalMS uint64  `json:"ring_poll_interval_ms"`
+	RingPollsPerSec    float64 `json:"ring_polls_per_sec"`
 	MissedHookEstimate float64 `json:"missed_hook_estimate"`
 
 	// Agent CPU% from cumulative ticks: idle (no generator, no observer),
@@ -313,7 +319,7 @@ type rateSweepReport struct {
 	Points         []ratePointResult `json:"points"`
 }
 
-const cpuScopeNote = "agent process CPU, excludes BPF time, includes 10 Hz observer"
+const cpuScopeNote = "agent process CPU, excludes BPF time, includes 10 Hz synced observer; not the overhead verdict"
 
 const soleInitiatorAssumption = "This tool assumes it is the sole TCP initiator to its target destination(s) " +
 	"during the measurement window. foreign_attempts_clean > 0, or missing_attempts_clean below -loss_tolerance, " +
@@ -578,7 +584,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, err
 	}
 	if !drainStable {
-		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: go_events_processed still changing after %v drain limit\n", rate, runIndex, drainLimit)
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: pipeline counters still changing after %v drain limit\n", rate, runIndex, drainLimit)
 	}
 	outerPost, err := fetch()
 	if err != nil {
@@ -593,6 +599,14 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	dialErrors := errsAtEnd - errsAtStart
 
 	if err := requireUptimeAdvanced(outerPre, outerPost, outerElapsed); err != nil {
+		return runResult{}, err
+	}
+	ringIntervalMS, err := ringPollIntervalMS(innerPost)
+	if err != nil {
+		return runResult{}, err
+	}
+	ringPollsPerSec, err := ringPollRate(innerPre, innerPost, gEndAt.Sub(gStartAt))
+	if err != nil {
 		return runResult{}, err
 	}
 	loss, err := computeLoss(outerPre, outerPost, innerPre, innerPost, generatorTotal, preconnect)
@@ -620,6 +634,8 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 	blockers := claimBlockers(claimInputs{
 		PipelineResidual:          loss.PipelineResidual,
+		DecodeErrorsDelta:         loss.DecodeErrorsDelta,
+		RingReadErrorsDelta:       loss.RingReadErrorsDelta,
 		HookGap:                   loss.HookGap,
 		ObserverConnects:          observerConnects,
 		LossStatus:                clean.LossStatus,
@@ -653,6 +669,8 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		IdleBackgroundConnectsEstimate: idleRate * outerElapsed.Seconds(),
 		DrainStable:                    drainStable,
 		ObserverConnects:               observerConnects,
+		RingPollIntervalMS:             ringIntervalMS,
+		RingPollsPerSec:                ringPollsPerSec,
 		MissedHookEstimate:             float64(loss.HookGap+observerConnects) + idleRate*outerElapsed.Seconds(),
 		AgentProcessCPUPctIdle:         idleCPUMean,
 		AgentProcessCPUPctObserverOnly: observerCPU,
