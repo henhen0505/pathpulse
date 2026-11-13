@@ -14,18 +14,40 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
 )
 
 var ErrDrained = errors.New("event source drained")
 
+// ringReader is the subset of *ringbuf.Reader that Source uses. It exists so
+// the batch logic can be tested against a fake.
+type ringReader interface {
+	ReadInto(rec *ringbuf.Record) error
+	SetDeadline(t time.Time)
+	Flush() error
+	Close() error
+}
+
+// pastDeadline makes the cilium reader's epoll_wait use timeout 0.
+var pastDeadline = time.Unix(1, 0)
+
 // Source owns the loaded programs, tracing/tracepoint links, and ring-buffer
 // reader. Call Stop to detach and begin a loss-minimizing drain, then keep
-// reading until Read returns ErrDrained. Close also performs that sequence
-// defensively.
+// reading until Read or ReadBatch returns ErrDrained. Close also performs that
+// sequence defensively.
+//
+// Read and ReadBatch must not be interleaved on one Source outside tests.
 type Source struct {
 	objects connectObjects
 	links   []link.Link
-	reader  *ringbuf.Reader
+	reader  ringReader
+	wakeFD  int
+
+	rec          ringbuf.Record
+	decodeErrors atomic.Uint64
+
+	deadlineMu     sync.Mutex
+	callerDeadline time.Time
 
 	stopOnce  sync.Once
 	closeOnce sync.Once
@@ -77,6 +99,15 @@ func Open() (*Source, error) {
 		return nil, fmt.Errorf("open event ring buffer: %w", err)
 	}
 
+	// Created before any program attaches so fentry stays the last thing to
+	// go live and no error path has to detach because of it.
+	wakeFD, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+	if err != nil {
+		_ = reader.Close()
+		_ = objects.Close()
+		return nil, fmt.Errorf("create wake eventfd: %w", err)
+	}
+
 	specs := attachSpecs(&objects)
 
 	links := make([]link.Link, 0, len(specs))
@@ -86,6 +117,7 @@ func Open() (*Source, error) {
 			for _, l := range links {
 				_ = l.Close()
 			}
+			_ = unix.Close(wakeFD)
 			_ = reader.Close()
 			_ = objects.Close()
 			return nil, fmt.Errorf("attach %s: %w", spec.name, err)
@@ -97,31 +129,179 @@ func Open() (*Source, error) {
 		objects: objects,
 		links:   links,
 		reader:  reader,
+		wakeFD:  wakeFD,
 	}, nil
+}
+
+// MaxRecords is a conservative upper bound on the number of records the ring
+// can hold, used to size drain batches. It uses the smaller of the two event
+// sizes plus the 8-byte ring record header, each record rounded up to 8.
+//
+// Every reserve site in connect.bpf.c uses struct event_v2 (80 bytes, so the
+// real capacity is BufferSize/88). A smaller record type added later would
+// break this bound.
+func (s *Source) MaxRecords() int {
+	return maxRecords(ringBufferSize)
+}
+
+// ringBufferSize matches max_entries of the events map in connect.bpf.c.
+const ringBufferSize = 1 << 20
+
+func maxRecords(bufferSize int) int {
+	minEvent := min(EventV1Size, EventV2Size)
+	return bufferSize / ((minEvent+7)&^7 + 8)
 }
 
 // Read waits for and decodes one record. After Stop, it drains records that
 // were committed before the detach and eventually returns ErrDrained.
+//
+// Read honors the deadline last passed to SetDeadline. Do not interleave Read
+// with ReadBatch outside tests.
 func (s *Source) Read() (Event, error) {
-	record, err := s.reader.Read()
-	if errors.Is(err, ringbuf.ErrFlushed) {
-		s.drained.Store(true)
-		return Event{}, ErrDrained
-	}
-	if err != nil {
-		return Event{}, fmt.Errorf("read event ring buffer: %w", err)
-	}
+	for {
+		deadline := s.getDeadline()
+		s.reader.SetDeadline(deadline)
+		var rec ringbuf.Record
+		err := s.reader.ReadInto(&rec)
+		if errors.Is(err, ringbuf.ErrFlushed) {
+			s.drained.Store(true)
+			return Event{}, ErrDrained
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) && (deadline.IsZero() || time.Now().Before(deadline)) {
+			// The cilium reader latches DeadlineExceeded when a past-deadline
+			// ReadBatch wait saw nothing and records arrived afterwards. It
+			// is not ours: the latch is consumed by this return, so retrying
+			// waits on the caller's real deadline.
+			continue
+		}
+		if err != nil {
+			return Event{}, fmt.Errorf("read event ring buffer: %w", err)
+		}
 
-	event, err := DecodeEvent(record.RawSample)
-	if err != nil {
-		return Event{}, fmt.Errorf("decode kernel event: %w", err)
+		event, err := DecodeEvent(rec.RawSample)
+		if err != nil {
+			return Event{}, fmt.Errorf("decode kernel event: %w", err)
+		}
+		return event, nil
 	}
-	return event, nil
+}
+
+func (s *Source) getDeadline() time.Time {
+	s.deadlineMu.Lock()
+	defer s.deadlineMu.Unlock()
+	return s.callerDeadline
 }
 
 // SetDeadline bounds the next Read. It is mainly useful for integration tests.
 func (s *Source) SetDeadline(deadline time.Time) {
+	s.deadlineMu.Lock()
+	s.callerDeadline = deadline
+	s.deadlineMu.Unlock()
 	s.reader.SetDeadline(deadline)
+}
+
+// DecodeErrors returns how many ring records ReadBatch skipped because they
+// did not decode.
+func (s *Source) DecodeErrors() uint64 {
+	return s.decodeErrors.Load()
+}
+
+// ReadBatch appends decoded events to dst[:0] without ever blocking, until the
+// ring is empty or the batch reaches cap(dst). It returns an empty non-nil
+// batch and a nil error when the ring is empty. dst must have nonzero capacity.
+//
+// ErrDrained is returned only together with an empty batch, after Stop has
+// flushed the ring and every committed record was returned. If records were
+// consumed in the same call, they are returned with a nil error and the next
+// call reports ErrDrained without touching the reader.
+//
+// On any other error after some records were already consumed, ReadBatch
+// returns those records together with the error; consumed records are never
+// dropped. Records that fail to decode are skipped and counted in DecodeErrors.
+//
+// Each Event is fully copied out of the ring record, so reusing the record
+// and the returned batch's backing array between calls is safe only if the
+// caller is done with the previous batch.
+func (s *Source) ReadBatch(dst []Event) ([]Event, error) {
+	if cap(dst) == 0 {
+		return nil, errors.New("read event batch: dst has zero capacity")
+	}
+	if s.drained.Load() {
+		return nil, ErrDrained
+	}
+	batch := dst[:0]
+	s.reader.SetDeadline(pastDeadline)
+	for len(batch) < cap(batch) {
+		err := s.reader.ReadInto(&s.rec)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			break
+		}
+		if errors.Is(err, ringbuf.ErrFlushed) {
+			s.drained.Store(true)
+			if len(batch) == 0 {
+				return nil, ErrDrained
+			}
+			break
+		}
+		if err != nil {
+			err = fmt.Errorf("read event ring buffer: %w", err)
+			if len(batch) == 0 {
+				return nil, err
+			}
+			return batch, err
+		}
+		event, err := DecodeEvent(s.rec.RawSample)
+		if err != nil {
+			s.decodeErrors.Add(1)
+			continue
+		}
+		batch = append(batch, event)
+	}
+	return batch, nil
+}
+
+// WaitReady blocks until the ring buffer has data or Wake is called. It never
+// consumes a ring record. A pending wake is cleared before returning.
+//
+// The ring fd is level-triggered for poll, so data that arrived before the
+// call returns immediately.
+func (s *Source) WaitReady() error {
+	fds := []unix.PollFd{
+		{Fd: int32(s.objects.Events.FD()), Events: unix.POLLIN},
+		{Fd: int32(s.wakeFD), Events: unix.POLLIN},
+	}
+	for {
+		_, err := unix.Poll(fds, -1)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("poll event ring buffer: %w", err)
+		}
+		break
+	}
+	if fds[0].Revents&(unix.POLLERR|unix.POLLNVAL) != 0 {
+		return fmt.Errorf("poll event ring buffer: revents 0x%x", fds[0].Revents)
+	}
+	if fds[1].Revents&unix.POLLNVAL != 0 {
+		return errors.New("poll wake eventfd: invalid fd")
+	}
+	if fds[1].Revents&unix.POLLIN != 0 {
+		var buf [8]byte
+		if _, err := unix.Read(s.wakeFD, buf[:]); err != nil && !errors.Is(err, unix.EAGAIN) {
+			return fmt.Errorf("reset wake eventfd: %w", err)
+		}
+	}
+	return nil
+}
+
+// Wake unblocks a WaitReady. Do not call it after Close.
+func (s *Source) Wake() error {
+	one := [8]byte{1}
+	if _, err := unix.Write(s.wakeFD, one[:]); err != nil && !errors.Is(err, unix.EAGAIN) {
+		return fmt.Errorf("write wake eventfd: %w", err)
+	}
+	return nil
 }
 
 // Stop prevents new events by detaching first, then asks the reader to return
@@ -144,6 +324,9 @@ func (s *Source) Stop() error {
 			if err := s.reader.Flush(); err != nil {
 				errs = append(errs, fmt.Errorf("flush event ring buffer: %w", err))
 			}
+		}
+		if err := s.Wake(); err != nil {
+			errs = append(errs, err)
 		}
 		s.stopErr = errors.Join(errs...)
 	})
@@ -202,7 +385,13 @@ func (s *Source) ReadRecursionMisses() (map[string]uint64, error) {
 	return result, nil
 }
 
-// Close is idempotent. Call it only after no other goroutine can be in Read.
+// Close is idempotent. Call it only after no other goroutine can be in Read,
+// ReadBatch, or WaitReady.
+//
+// Close calls Stop first; stopOnce makes it wait for an in-flight Stop,
+// including its Wake, so the eventfd is closed only after the last write to it.
+// The defensive drain uses ReadBatch so a latched DeadlineExceeded in the
+// cilium reader cannot leak into a later Read.
 func (s *Source) Close() error {
 	s.closeOnce.Do(func() {
 		var errs []error
@@ -211,8 +400,9 @@ func (s *Source) Close() error {
 		}
 
 		if s.reader != nil && !s.drained.Load() {
+			dst := make([]Event, 0, 256)
 			for {
-				_, err := s.Read()
+				_, err := s.ReadBatch(dst)
 				if errors.Is(err, ErrDrained) {
 					break
 				}
@@ -221,6 +411,12 @@ func (s *Source) Close() error {
 					break
 				}
 			}
+		}
+		if s.wakeFD >= 0 {
+			if err := unix.Close(s.wakeFD); err != nil {
+				errs = append(errs, fmt.Errorf("close wake eventfd: %w", err))
+			}
+			s.wakeFD = -1
 		}
 
 		if s.reader != nil {
