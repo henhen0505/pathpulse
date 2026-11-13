@@ -913,8 +913,8 @@ func checkObserverFields(t *testing.T, res runResult, topCalls int) {
 	if res.ObserverConnects < 0 {
 		t.Errorf("ObserverConnects = %d, want non-negative", res.ObserverConnects)
 	}
-	if want := float64(res.HookGap) + res.IdleBackgroundConnectsEstimate; res.MissedHookEstimate != want {
-		t.Errorf("MissedHookEstimate = %v, want hook_gap + idle estimate = %v", res.MissedHookEstimate, want)
+	if want := float64(res.HookGap+res.ObserverConnects) + res.IdleBackgroundConnectsEstimate; res.MissedHookEstimate != want {
+		t.Errorf("MissedHookEstimate = %v, want hook_gap + observer_connects + idle estimate = %v", res.MissedHookEstimate, want)
 	}
 	for name, v := range map[string]float64{"idle": res.AgentProcessCPUPctIdle, "observer only": res.AgentProcessCPUPctObserverOnly} {
 		if v < 0 || math.IsNaN(v) || math.IsInf(v, 0) {

@@ -205,9 +205,11 @@ type runResult struct {
 	DrainStable bool `json:"drain_stable"`
 
 	// ObserverConnects counts the bench's own HTTP connects to the daemon over
-	// the outer bracket; the hook counts them host-wide. MissedHookEstimate is
-	// hook_gap plus the idle background estimate. It cannot resolve fewer
-	// missed hooks than the background count, which is itself an estimate.
+	// the outer bracket; the hook counts them host-wide. Since hook_gap is
+	// missed hooks minus observer connects minus background connects,
+	// MissedHookEstimate adds both back: hook_gap + observer_connects + the
+	// idle background estimate. It cannot resolve fewer missed hooks than the
+	// background count, which is itself an estimate.
 	ObserverConnects   int64   `json:"observer_connects"`
 	MissedHookEstimate float64 `json:"missed_hook_estimate"`
 
@@ -651,7 +653,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		IdleBackgroundConnectsEstimate: idleRate * outerElapsed.Seconds(),
 		DrainStable:                    drainStable,
 		ObserverConnects:               observerConnects,
-		MissedHookEstimate:             float64(loss.HookGap) + idleRate*outerElapsed.Seconds(),
+		MissedHookEstimate:             float64(loss.HookGap+observerConnects) + idleRate*outerElapsed.Seconds(),
 		AgentProcessCPUPctIdle:         idleCPUMean,
 		AgentProcessCPUPctObserverOnly: observerCPU,
 		TopPolls:                       sampler.Polls,
