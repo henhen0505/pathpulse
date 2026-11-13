@@ -1,6 +1,6 @@
 # ADR 0005: Daemon architecture and bounded pipeline
 
-- Status: accepted
+- Status: accepted, amended by ADR 0007
 - Date: 2026-09-15
 
 ## Decision
@@ -17,7 +17,7 @@ read-only: neither can reconfigure or unload the privileged agent.
 ```text
 signal handler (main goroutine)
   |
-  +-- readerG: source.Read() -> decode -> eventChan (bounded, cap 4096)
+  +-- readerG: source.ReadBatch() (paced, ADR 0007) -> eventChan (bounded, cap 4096)
   |
   +-- pipelineG: eventChan -> enrich -> aggregator.Observe + live-subscriber fanout
   |      |
@@ -58,6 +58,10 @@ driven entirely by the drain chain, not by context cancellation directly:
   `for e := range eventChan` or `case e, ok := <-eventChan; if !ok { ... }`,
   never a `case <-ctx.Done(): return` branch.
 
+`readerG` may also select on `stopping`, a channel closed after
+`source.Stop()` returns, to end a pacing wait early (ADR 0007). It still
+exits only on `ErrDrained` and never on `ctx.Done()`.
+
 If either goroutine selected on `ctx.Done()`, Go's `select` would pick
 between it and the channel non-deterministically once the context is
 canceled, and could exit before the drain finishes — which would make the
@@ -71,7 +75,7 @@ makes `source.Read()` eventually return `ErrDrained` and start the chain.
 | Boundary | Type | Cap | Overflow policy | Counter |
 |---|---|---|---|---|
 | eventChan (reader -> pipeline) | `chan bpf.Event` | 4096 | drop-newest, non-blocking send | `go_queue_overflow` |
-| per-live-subscriber chan | `chan bpf.Event` | 256 | drop-newest per subscriber | `live_subscriber_drops` |
+| per-live-subscriber chan | `chan bpf.Event` | 1024 | drop-newest per subscriber | `live_subscriber_drops` |
 | topReqChan (transport -> pipeline) | `chan topRequest` | 16 | block | n/a |
 | topRequest.resp (pipeline -> requester) | `chan topResult` | **1 (buffered)** | pipelineG's send never blocks | n/a |
 | subscribeChan / unsubscribeChan (transport -> pipeline) | `chan subscriberOp` | 16 | block | n/a |
@@ -114,9 +118,9 @@ shared state anywhere in the pipeline.
 2. Cancel context.
 3. HTTP server `Shutdown(timeout)` — stop accepting, drain in-flight requests.
 4. Unix socket listener closes — stop accepting new connections.
-5. `source.Stop()` — detach BPF hooks, flush ring buffer (existing
+5. `source.Stop()` — detach BPF hooks, flush ring buffer, wake the reader (existing
    `Source` semantics, unchanged).
-6. `readerG` drains remaining ring records into `eventChan`.
+6. `readerG` drains remaining ring records into `eventChan` back to back; no pacing once Stop has run.
 7. `readerG` closes `eventChan` once it observes `ErrDrained`.
 8. `pipelineG` drains `eventChan`, processes remaining events, then calls
    `aggregator.Flush()`.
@@ -246,7 +250,7 @@ builds a `topRequest`, sends it on `topReqChan`, and returns whatever comes
 back on the request's 1-buffered response channel — identical to the Unix
 socket's `top` handling, just fronted by HTTP instead of a socket read
 loop. It never calls an `Aggregator` method itself. `/healthz`, `/readyz`,
-and `/metrics` do not need this indirection: they read atomic
+and `/metrics` do not need this indirection (`/metrics` needs none unless `?sync=1`, ADR 0007): they read atomic
 counters/flags maintained by `readerG`/`pipelineG` as they run (e.g. an
 `atomic.Uint64` per counter, or a small `atomic.Pointer` to an immutable
 health snapshot swapped in periodically) plus `Source.ReadStats()`, none of

@@ -198,22 +198,31 @@ func TestShutdownWithSlowRingPoll(t *testing.T) {
 
 // TestSyncedMetricsResidualZero dials about 5k connects, stops, and checks
 // that a synced /metrics read accounts for every record the BPF side emitted.
+// Background host traffic can add records between the sync and the counter
+// read, so a nonzero residual is retried, but only while the emitted sum is
+// still moving: a nonzero residual on a read whose emitted sum equals the
+// previous read's is a sync failure.
 func TestSyncedMetricsResidualZero(t *testing.T) {
 	d := startSyncedDaemon(t, agent.DefaultRingPollInterval)
 	defer d.stop(t)
 
 	dialN(reserveClosedPorts(t, 1)[0], 5000)
 
-	var residual float64
-	for attempt := 0; attempt < 5; attempt++ {
+	const maxAttempts = 5
+	var prevEmitted float64
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		m := d.syncedMetrics(t)
 		emitted := m["bpf_connect_started_emitted"] + m["bpf_outcome_emitted"] + m["bpf_retransmit_emitted"]
-		residual = emitted - m["go_events_processed"] - m["go_queue_overflow"] - m["go_decode_errors"]
+		residual := emitted - m["go_events_processed"] - m["go_queue_overflow"] - m["go_decode_errors"]
 		t.Log(fmt.Sprintf("attempt %d: emitted=%.0f processed=%.0f overflow=%.0f decode_errors=%.0f residual=%.0f",
 			attempt, emitted, m["go_events_processed"], m["go_queue_overflow"], m["go_decode_errors"], residual))
 		if residual == 0 {
 			return
 		}
+		if attempt > 0 && emitted == prevEmitted {
+			t.Fatalf("residual = %.0f with emitted unchanged at %.0f since the previous synced read; sync did not cover all committed records", residual, emitted)
+		}
+		prevEmitted = emitted
 	}
-	t.Errorf("residual = %.0f after 5 synced reads, want 0", residual)
+	t.Errorf("residual still nonzero after %d synced reads while emitted kept changing", maxAttempts)
 }

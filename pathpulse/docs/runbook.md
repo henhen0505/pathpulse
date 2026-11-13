@@ -53,11 +53,14 @@ JSON keys (`internal/agent/health.go`).
 | Counter | Meaning | Nonzero/climbing indicates | Urgency |
 |---|---|---|---|
 | `go_queue_overflow` | `eventChan` was full; a decoded event was dropped (drop-newest, ADR 0005) | User-space can't keep up with the reader; sits next to `bpf_ring_reserve_failed` as the other half of the loss-accounting story | Investigate; urgent if sustained (see section 3, "high connection-rate event loss") |
-| `go_live_subscriber_drops` | A live-subscriber channel (256 cap) was full; an event was dropped for that one subscriber | A `pathpulse live` client is reading too slowly | Informational unless a client depends on completeness |
+| `go_live_subscriber_drops` | A live-subscriber channel (1024 cap) was full; an event was dropped for that one subscriber | A `pathpulse live` client is reading too slowly | Informational unless a client depends on completeness |
 | `go_enrichment_misses` | cgroup-to-unit-name resolution failed (both `/proc` and `/sys/fs/cgroup` fallback) | Process exited before enrichment, or cgroup ID reuse raced the cache TTL | Informational; numeric cgroup ID remains authoritative (ADR 0005) |
 | `go_edge_cardinality_overflow` | A new `EdgeKey` was rejected because the current window already holds `DefaultMaxEdges` unique edges | Destination cardinality exceeded the bound; existing edges keep accumulating, new ones are dropped for the rest of the window | Investigate if sustained (see section 3, "high destination cardinality") |
 | `go_aggregator_windows_completed` | A 5s aggregation window rotated | Informational; expected steady climb (~1 every 5s) | Informational |
 | `go_recursion_read_errors` | A read of the per-program recursion-miss counters failed, so that snapshot has no `bpf_recursion_misses_*` keys | The kernel refused the program-info read | Expected 0; investigate if it climbs |
+| `go_ring_polls` | readerG drain passes, including ones that ended in a read error | Informational; with pacing it should run at about min(events/s, 1000/`ring_poll_interval_ms` + synced queries/s) (see section 3, "pacing health") | Informational |
+| `go_decode_errors` | Ring records that did not decode (skipped, never delivered) | An ABI mismatch between the BPF object and the Go decoder, or a corrupt record | Urgent: expected 0. Do not trust the rest of the counters until it is explained |
+| `go_ring_read_errors` | A `ReadBatch` or `WaitReady` call failed; the reader sleeps 2 ms and retries | A broken ring reader. Events are not being drained, and shutdown would wait on it | Urgent: expected 0 |
 | `go_events_processed` | Events that made it through `pipelineG` | Informational; primary throughput signal | Informational |
 | `go_batches_dropped` | `batchChan` (cap 12) was full when `onComplete` tried to enqueue a batch | Collector unreachable for >60s, or sender stuck retrying | Investigate; expected during a known outage (ADR 0006), urgent if collector is supposed to be up |
 | `go_batches_sent` | Batch POSTed and accepted (`204`, including idempotent duplicates) | Informational; primary delivery-health signal | Informational |
@@ -67,6 +70,17 @@ JSON keys (`internal/agent/health.go`).
 | `go_batches_convert_errors` | `WindowToBatch` failed or panicked inside `onComplete` | A bug in batch conversion, not a delivery problem | Urgent -- indicates a code defect, not load |
 | `uptime_seconds` | Seconds since `Engine.Run` started | -- | Informational |
 | `live_subscribers` | Current count of connected `live`/streaming clients | -- | Informational |
+| `ring_poll_interval_ms` | Gauge, not a counter: the configured `--ring-poll-interval` in whole milliseconds (0 means pacing is off). Not included in batch `agent_counters` | -- | Informational |
+
+With the paced reader (ADR 0007), plain `/metrics` is a lock-free snapshot, so
+`go_*` counters can trail `bpf_*` by up to `ring_poll_interval_ms`. To compare
+the two sides (for example `bpf_*_emitted` against `go_events_processed` plus
+`go_queue_overflow` plus `go_decode_errors`), read `/metrics?sync=1`: it makes
+the reader drain everything committed before the request and answers with an
+`X-PathPulse-Synced: 1` header. A synced read that cannot complete returns
+`503` (a reader sync is capped at 2 s, the whole request at 5 s). A nonzero
+`go_decode_errors` or `go_ring_read_errors` is urgent: an ABI mismatch or a
+broken reader, not load.
 
 No numeric alert thresholds (e.g. "`go_queue_overflow` > N/min is urgent")
 exist yet -- **pending benchmark validation** via `cmd/pathpulse-bench`
@@ -100,7 +114,9 @@ load numbers exist.
 - **Symptom:** `go_queue_overflow` and/or `bpf_ring_reserve_failed` climb
   while `go_events_processed` keeps climbing too (the pipeline isn't stalled,
   it's just shedding load); logs show repeated
-  `"agent: eventChan overflow, event dropped"` warnings.
+  `"agent: eventChan overflow, event dropped"` warnings. The warning is one
+  line per delivered ring batch (at most 1024 events), with a `count` field
+  giving the number dropped in that batch, so sum `count`, not lines.
 - **Likely cause:** connection rate exceeds what user-space (or the kernel
   ring buffer) can drain, i.e. above the supported load.
 - **This is not a bug to "fix" blindly.** Per `docs/PROJECT_SCOPE.md`'s
@@ -110,6 +126,24 @@ load numbers exist.
   results once run, section 6) rather than assuming it's an outage. If loss
   appears below the documented supported rate, that is a real regression --
   investigate before dismissing it as expected.
+- **Step from quiet to busy (transient).** The reader drains the ring in bursts
+  at most `--ring-poll-interval` apart. A step from near-idle to more than
+  about 4096/`I` events/s (`I` in seconds; about 80,000/s at 50 ms) can
+  overflow `eventChan` for one cycle, until the rate term shortens the sleep.
+  The drops are counted in `go_queue_overflow`. A short burst of overflow at
+  the start of a load step that then stops climbing is this, not a regression.
+
+### Pacing health
+
+- **Check:** `go_ring_polls` per second should be about
+  min(events/s, 1000/`ring_poll_interval_ms` + synced queries/s). At the
+  default 50 ms that is about 20/s plus any synced queries when busy, and near
+  0 when idle. Far above that, with `go_ring_read_errors` climbing, means the
+  reader is failing and retrying every 2 ms. Far above that with no errors
+  means pacing is off (`ring_poll_interval_ms` is 0).
+- **Hammering `/api/v1/top`.** Each synced request wakes the reader once. A
+  loopback client polling `top` or `/metrics?sync=1` in a tight loop therefore
+  costs CPU (and raises `go_ring_polls`), not events. Poll at human rates.
 
 ### Postgres/database issues (collector side)
 
@@ -188,7 +222,10 @@ number. In order, during a normal `SIGTERM`/`SIGINT` shutdown:
 
 Steps 3-4 (HTTP `Shutdown`, Unix listener close) run concurrently with step 2
 above -- they are independent reactions to the same context cancellation, not
-a sequential predecessor (ADR 0005). Startup, for reference:
+a sequential predecessor (ADR 0005). The messages are unchanged by the paced
+reader (ADR 0007), and step 6 (the reader's final drain) does not wait out
+`--ring-poll-interval`: a pacing wait ends as soon as `source.Stop` returns.
+Startup, for reference:
 
 | Message | Meaning |
 |---|---|
@@ -196,7 +233,7 @@ a sequential predecessor (ADR 0005). Startup, for reference:
 | `startup: bpf source opened` | BPF programs loaded and attached |
 | `startup: collector output enabled` (fields: `collector_url`, `agent_id`, `run_id`) | `--collector-url` was set; bearer token is never included in this or any log line |
 | `startup: collector output disabled` | No `--collector-url`; agent runs local-only |
-| `agent: engine configured` (fields: `window`, `max_edges`, `batch_output`, and `agent_id`/`run_id` when enabled) | `NewEngine` finished wiring options |
+| `agent: engine configured` (fields: `window`, `max_edges`, `batch_output`, `ring_poll_interval`, and `agent_id`/`run_id` when enabled) | `NewEngine` finished wiring options |
 | `agent: engine started` | `Run`'s main loop is about to start |
 
 Per-event warnings/errors (not part of the shutdown sequence, can occur any
@@ -204,7 +241,8 @@ time under load):
 
 | Message | Meaning |
 |---|---|
-| `agent: eventChan overflow, event dropped` | See section 3, "high connection-rate event loss" |
+| `agent: eventChan overflow, event dropped` (field: `count`) | See section 3, "high connection-rate event loss" |
+| `agent: ring read failed` / `agent: ring wait failed` (fields: `err`, `suppressed`) | The ring reader hit an error and is retrying every 2 ms (`go_ring_read_errors`). Logged at most once per second; `suppressed` counts the rest. Urgent |
 | `agent: batchChan overflow, batch dropped` (field: `sequence`) | See section 3, "collector unreachable" |
 | `agent: batch conversion failed, window dropped` (fields: `sequence`, `err`) | Code defect (`go_batches_convert_errors`), not a load issue -- investigate |
 
@@ -269,6 +307,23 @@ operator doesn't file a ticket for something already scoped intentionally:
     socket failed to bind, or one in its startup or shutdown window, is not
     detected.
 
+- **Live latency and burst behavior (paced reader, ADR 0007).** Events reach
+  `pathpulse live`, `top`'s window and the aggregator in bursts up to
+  `--ring-poll-interval` (default 50 ms) after the kernel emits them; the first
+  event after an idle period is immediate. `top` and `/metrics?sync=1` are
+  synced and see everything committed before the request; plain `/metrics`
+  can trail by up to the interval. `--ring-poll-interval` accepts 0 (pacing
+  off) or 1ms to 250ms.
+- **`GOMAXPROCS` is an optional, unmeasured knob.** On a many-core host the Go
+  scheduler's idle-thread wakeups were the dominant CPU cost before pacing.
+  Setting `GOMAXPROCS` low is a possible further reduction, but it has not
+  been measured and is not needed on the target VM (already 2 there).
+- **Known reader limits.** The reader never exits on a persistent ring read
+  error (shutdown would wait on it; it retries every 2 ms rather than
+  spinning), the synced-query waiter list grows during such an error,
+  `HealthSnapshot` after `Close` reads closed maps, and the HTTP server has no
+  `WriteTimeout` (loopback only). See ADR 0007.
+
 ### Performance targets: not yet empirically confirmed
 
 `docs/PROJECT_SCOPE.md`'s acceptance targets are stated as **hypotheses**,
@@ -312,7 +367,12 @@ endpoints as an unprivileged observer -- it never needs root itself. Start
 `pathpulse run` first, then point `pathpulse-bench` at its PID and HTTP
 address. It has unit tests (`go test ./cmd/pathpulse-bench/`; the BPF
 memlock test needs root and skips otherwise) but has not yet produced
-numbers against a real benchmark VM; when it has, this section should be
+numbers against a real benchmark VM. Its loss checks need synced counters:
+it must read `/metrics?sync=1` and require the `X-PathPulse-Synced: 1`
+header, otherwise `go_*` can trail `bpf_*` by up to the poll interval and read
+as loss. For an A/B baseline on the same binary, start the daemon with
+`--ring-poll-interval 0` (pacing off) and compare against the default. When it
+has produced numbers, this section should be
 updated with a pointer to the resulting report rather than duplicating
 numbers here.
 

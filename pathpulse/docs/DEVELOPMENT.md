@@ -58,6 +58,25 @@ The test binary looks for `pathpulse-dial-helper` in its own directory;
 set `PATHPULSE_DIAL_HELPER` to override that. `make integration` runs the
 same steps (it calls `sudo` itself, so run it as your normal user).
 
+### Ring drain pacing
+
+`pathpulse run` drains the BPF ring buffer in paced bursts rather than waking
+once per event (ADR 0007). `--ring-poll-interval` sets the longest pause
+between drains:
+
+```bash
+sudo ./bin/pathpulse run --ring-poll-interval 50ms   # default
+sudo ./bin/pathpulse run --ring-poll-interval 0      # pacing off
+```
+
+Accepted values are `0` (pacing off: drain continuously while data is pending,
+block when the ring is empty) or `1ms` to `250ms`. Anything else is a usage
+error. Live events arrive up to the interval late; `top` and
+`/metrics?sync=1` are synced and unaffected, while plain `/metrics` `go_*`
+counters can trail `bpf_*` by up to the interval. The effective value is
+exposed as the `ring_poll_interval_ms` gauge in `/metrics`. Use `0` for an
+unpaced baseline when comparing CPU.
+
 ## First real event
 
 `live` and `top` are root-free thin clients: they talk to `pathpulse run`'s

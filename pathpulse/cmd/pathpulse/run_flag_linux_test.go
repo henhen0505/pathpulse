@@ -22,6 +22,9 @@ func TestRingPollFlag(t *testing.T) {
 	}{
 		{"default", nil, agent.DefaultRingPollInterval, false},
 		{"zero", []string{"--ring-poll-interval", "0"}, 0, false},
+		{"sub-millisecond", []string{"--ring-poll-interval", "500us"}, 0, true},
+		{"min", []string{"--ring-poll-interval", "1ms"}, time.Millisecond, false},
+		{"explicit default", []string{"--ring-poll-interval", "50ms"}, 50 * time.Millisecond, false},
 		{"max", []string{"--ring-poll-interval", "250ms"}, 250 * time.Millisecond, false},
 		{"negative", []string{"--ring-poll-interval=-1ms"}, 0, true},
 		{"over max", []string{"--ring-poll-interval", "251ms"}, 0, true},

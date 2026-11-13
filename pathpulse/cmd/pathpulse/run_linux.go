@@ -30,6 +30,7 @@ const (
 	cgroupScanInterval  = 30 * time.Second
 	httpShutdownTimeout = 5 * time.Second
 	maxRingPollInterval = 250 * time.Millisecond
+	minRingPollInterval = time.Millisecond
 
 	// collectorTokenEnvVar is read first (ADR 0006): the --collector-token
 	// flag is only a fallback for when it is unset, since a flag's value is
@@ -44,10 +45,10 @@ var agentIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA
 // ringPollFlag registers --ring-poll-interval on fs and returns a getter that
 // validates the parsed value (0 disables pacing).
 func ringPollFlag(fs *flag.FlagSet) func() (time.Duration, error) {
-	v := fs.Duration("ring-poll-interval", agent.DefaultRingPollInterval, "longest pause between ring buffer drains (0 disables pacing, max 250ms)")
+	v := fs.Duration("ring-poll-interval", agent.DefaultRingPollInterval, "longest pause between ring buffer drains (0 disables pacing, otherwise 1ms to 250ms)")
 	return func() (time.Duration, error) {
-		if *v < 0 || *v > maxRingPollInterval {
-			return 0, fmt.Errorf("--ring-poll-interval must be between 0 and %s, got %s", maxRingPollInterval, *v)
+		if *v < 0 || *v > maxRingPollInterval || (*v > 0 && *v < minRingPollInterval) {
+			return 0, fmt.Errorf("--ring-poll-interval must be 0 or between %s and %s, got %s", minRingPollInterval, maxRingPollInterval, *v)
 		}
 		return *v, nil
 	}
