@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/bits"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -43,14 +45,22 @@ import (
 // before close, close before flush, flush before closing subscribers),
 // which this file preserves; nothing depends on 3-4 completing first.
 
-// EventSource is the subset of *bpf.Source's method set Engine depends on
-// (Read/Stop/ReadStats). Engine takes this interface rather than the
-// concrete type so tests can substitute a mock source without touching the
-// kernel; *bpf.Source satisfies it unchanged.
+// EventSource is the subset of *bpf.Source's method set Engine depends on.
+// Engine takes this interface rather than the concrete type so tests can
+// substitute a mock source without touching the kernel; *bpf.Source satisfies
+// it unchanged.
+//
+// ReadBatch never blocks and returns ErrDrained only with an empty batch.
+// WaitReady blocks until data is pending or Wake is called and never consumes.
+// Wake must not be called after the source is closed; Engine guarantees that.
 type EventSource interface {
-	Read() (bpf.Event, error)
+	ReadBatch(dst []bpf.Event) ([]bpf.Event, error)
+	WaitReady() error
+	Wake() error
+	MaxRecords() int
 	Stop() error
 	ReadStats() (map[string]uint64, error)
+	DecodeErrors() uint64
 }
 
 // recursionMissReader is implemented by sources that can report per-program
@@ -83,6 +93,15 @@ type Engine struct {
 	nextSubscriberID atomic.Uint64
 	done             chan struct{}
 
+	// Paced drain (see readerG). stopping is closed by Run's ctx goroutine
+	// after source.Stop returns; it is the only shutdown signal readerG
+	// selects on. poke is a cap-1 channel with non-blocking sends.
+	ringInterval time.Duration
+	syncCap      time.Duration
+	stopping     chan struct{}
+	poke         chan struct{}
+	rs           readerSync
+
 	startedAt time.Time
 	ready     atomic.Bool
 
@@ -95,21 +114,46 @@ type Engine struct {
 	batchesDropped             atomic.Uint64
 	batchConvertErrors         atomic.Uint64
 	recursionReadErrors        atomic.Uint64
+	ringPolls                  atomic.Uint64
+	ringReadErrors             atomic.Uint64
 }
 
 const (
 	eventChanCap     = 4096
-	subscriberBufCap = 256
+	subscriberBufCap = 1024
 	topReqChanCap    = 16
 	subscriberOpsCap = 16
 	// batchChanCap is one minute of five-second windows (ADR 0006).
 	batchChanCap = 12
+
+	// DefaultRingPollInterval is the longest readerG sleeps between ring
+	// drains when events are flowing.
+	DefaultRingPollInterval = 50 * time.Millisecond
+
+	// readBatchCap is the ReadBatch buffer size; drainRing loops until the
+	// ring is empty, so this only bounds per-call memory.
+	readBatchCap = 1024
+	// paceK is the target number of events per drain when the rate is high
+	// enough to shorten the sleep below the interval (see nextSleep).
+	paceK = 256
+	// minErrorSleep is slept after every ring read or wait error, whatever
+	// the interval and even once stopping is closed, so a persistent error
+	// cannot spin the reader.
+	minErrorSleep = 2 * time.Millisecond
+	// errLogInterval rate-limits the ring error Warn.
+	errLogInterval = time.Second
+	// defaultSyncCap bounds how long Sync/Query wait for the reader.
+	defaultSyncCap = 2 * time.Second
 )
 
 // ErrEngineStopped is returned by Subscribe/Query when pipelineG has already
 // exited (the caller-side leak guard described on those methods), distinct
 // from ctx.Err() so callers can tell the two apart if they care to.
 var ErrEngineStopped = errors.New("agent: engine stopped")
+
+// ErrSyncTimeout is returned by Query/Sync when the reader did not complete a
+// drain within the sync cap.
+var ErrSyncTimeout = errors.New("agent: reader sync timed out")
 
 // topRequest is topReqChan's element type (ADR 0005's channel-boundary
 // table). resp is 1-buffered so pipelineG's reply send never blocks even if
@@ -118,6 +162,9 @@ type topRequest struct {
 	windowNS uint64
 	limit    int
 	resp     chan topResult
+	// barrier requests only that pipelineG first processes everything already
+	// in eventChan; the reply is empty and Rank is skipped.
+	barrier bool
 }
 
 type topResult struct {
@@ -168,6 +215,13 @@ func WithBatchOutput(agentID, runID string, sc SenderCounters) Option {
 	}
 }
 
+// WithRingPollInterval sets the longest sleep between ring drains. Zero means
+// no pacing: the reader drains continuously while data is pending and blocks in
+// WaitReady when the ring is empty. Negative values are treated as zero.
+func WithRingPollInterval(d time.Duration) Option {
+	return func(e *Engine) { e.ringInterval = max(d, 0) }
+}
+
 // NewEngine builds an Engine around an already-open Source. window is the
 // aggregator's fixed window duration, set once here; a per-request
 // window_ns in the wire protocol (see Query) never changes it.
@@ -181,13 +235,17 @@ func NewEngine(source EventSource, enricher enrich.Enricher, window time.Duratio
 		subscriberOps: make(chan subscriberOp, subscriberOpsCap),
 		done:          make(chan struct{}),
 		clock:         batch.SystemClock,
+		ringInterval:  DefaultRingPollInterval,
+		syncCap:       defaultSyncCap,
+		stopping:      make(chan struct{}),
+		poke:          make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(e)
 	}
 	e.aggregator = aggregate.NewAggregatorWithLimit(window, nil, e.onWindowComplete, maxEdges)
 
-	fields := []any{"window", window, "max_edges", maxEdges, "batch_output", e.batchChan != nil}
+	fields := []any{"window", window, "max_edges", maxEdges, "batch_output", e.batchChan != nil, "ring_poll_interval", e.ringInterval}
 	if e.batchChan != nil {
 		fields = append(fields, "agent_id", e.agentID, "run_id", e.runID)
 	}
@@ -264,11 +322,12 @@ func (e *Engine) Run(ctx context.Context) error {
 	e.ready.Store(true)
 	e.log.Info("agent: engine started")
 
-	// source.Stop() is the trigger that makes readerG's blocking Read()
-	// eventually return ErrDrained (step 5). This goroutine's only job is
-	// relaying ctx cancellation into that call; it is deliberately not
-	// readerG or pipelineG, so it never conflicts with the binding
-	// constraint that those two must not select on ctx.Done().
+	// source.Stop() is the trigger that makes readerG's ReadBatch eventually
+	// return ErrDrained (step 5). This goroutine's only job is relaying ctx
+	// cancellation into that call and then closing stopping, which cuts
+	// short any pacing sleep; it is deliberately not readerG or pipelineG, so
+	// it never conflicts with the binding constraint that those two must not
+	// select on ctx.Done().
 	go func() {
 		<-ctx.Done()
 		e.log.Info("shutdown: context canceled", "step", 2)
@@ -277,6 +336,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		} else {
 			e.log.Info("shutdown: source.Stop called", "step", 5)
 		}
+		close(e.stopping)
 	}()
 
 	go e.readerG()
@@ -287,29 +347,257 @@ func (e *Engine) Run(ctx context.Context) error {
 	return nil
 }
 
-// readerG exits only on ErrDrained (governance constraint, ADR 0005) --
-// any other Read error is logged nowhere yet but must not stop the reader,
-// since only ErrDrained means the drain-then-close chain is safe to start.
+// readerSync is the state shared between readerG and Sync callers. mu is
+// held only for list/flag updates and, in syncReader, the eventfd write.
+type readerSync struct {
+	mu      sync.Mutex
+	idle    bool // readerG is (about to be) blocked in WaitReady
+	exited  bool // readerG has seen ErrDrained; the source may be closed
+	waiters []chan struct{}
+}
+
+// take removes and returns the registered waiters. Whoever holds the returned
+// slice is the only party that may close them (or put them back).
+func (r *readerSync) take() []chan struct{} {
+	r.mu.Lock()
+	ws := r.waiters
+	r.waiters = nil
+	r.mu.Unlock()
+	return ws
+}
+
+func (r *readerSync) putBack(ws []chan struct{}) {
+	if len(ws) == 0 {
+		return
+	}
+	r.mu.Lock()
+	r.waiters = append(ws[:len(ws):len(ws)], r.waiters...)
+	r.mu.Unlock()
+}
+
+// goIdle reports whether readerG may block in WaitReady. It refuses when a
+// waiter arrived during the drain.
+func (r *readerSync) goIdle() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.waiters) > 0 {
+		return false
+	}
+	r.idle = true
+	return true
+}
+
+func (r *readerSync) leaveIdle() {
+	r.mu.Lock()
+	r.idle = false
+	r.mu.Unlock()
+}
+
+// exit marks the reader gone and closes every waiter still registered.
+func (r *readerSync) exit() {
+	r.mu.Lock()
+	r.exited = true
+	ws := r.waiters
+	r.waiters = nil
+	r.mu.Unlock()
+	release(ws)
+}
+
+// release closes each waiter; callers must own ws exclusively (see take).
+func release(ws []chan struct{}) {
+	for _, w := range ws {
+		close(w)
+	}
+}
+
+// nextSleep is how long readerG sleeps after a drain that consumed n records
+// when the previous drain started elapsed ago: min(interval, elapsed*k/n), so
+// a high rate shortens the sleep to about k events' worth of time. The product
+// is computed in 128 bits so no interval or elapsed value can overflow.
+func nextSleep(interval, elapsed time.Duration, n, k int) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	if n <= 0 {
+		return interval
+	}
+	if elapsed <= 0 || k <= 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(elapsed), uint64(k))
+	if hi >= uint64(n) {
+		return interval
+	}
+	q, _ := bits.Div64(hi, lo, uint64(n))
+	if q >= uint64(interval) {
+		return interval
+	}
+	return time.Duration(q)
+}
+
+// pace sleeps for d, returning early on a Sync poke or when stopping closes.
+func (e *Engine) pace(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-e.poke:
+	case <-e.stopping:
+	}
+}
+
+// deliver offers each event to eventChan without blocking: blocking here would
+// back up the kernel ring buffer itself, where drops lose all attribution (ADR
+// 0005). Drops are counted per event and logged once per batch.
+func (e *Engine) deliver(batch []bpf.Event) {
+	var dropped uint64
+	for i := range batch {
+		select {
+		case e.eventChan <- batch[i]:
+		default:
+			dropped++
+		}
+	}
+	if dropped > 0 {
+		e.queueOverflow.Add(dropped)
+		e.log.Warn("agent: eventChan overflow, event dropped", "count", dropped)
+	}
+}
+
+// drainRing calls ReadBatch until the ring is empty, maxRec records have been
+// consumed, ErrDrained arrives, or another error occurs, delivering after each
+// call. Records that fail to decode are not in the batch but still count
+// toward maxRec (via the DecodeErrors delta), so the bound holds under a
+// decode-error flood. A partial batch returned with an error is delivered.
+func (e *Engine) drainRing(buf []bpf.Event, maxRec int) (int, error) {
+	consumed := 0
+	for consumed < maxRec {
+		before := e.source.DecodeErrors()
+		batch, err := e.source.ReadBatch(buf)
+		bad := int(e.source.DecodeErrors() - before)
+		e.deliver(batch)
+		consumed += len(batch) + bad
+		if err != nil {
+			return consumed, err
+		}
+		if len(batch) == 0 && bad == 0 {
+			break
+		}
+	}
+	return consumed, nil
+}
+
+// readerG drains the ring in paced bursts instead of waking per event. It
+// exits only on ErrDrained (governance constraint, ADR 0005) and selects on
+// stopping, never ctx.Done(): only ErrDrained means the drain-then-close chain
+// is safe to start. WaitReady and ReadBatch alternate: after every WaitReady
+// return the ring is drained to empty (or ErrDrained) before waiting again,
+// and WaitReady is never called after ErrDrained.
 func (e *Engine) readerG() {
+	buf := make([]bpf.Event, 0, readBatchCap)
+	maxRec := max(e.source.MaxRecords(), 1)
+	var lastStart, lastLog time.Time
+	var suppressed uint64
+
+	noteErr := func(what string, err error) {
+		e.ringReadErrors.Add(1)
+		if now := time.Now(); lastLog.IsZero() || now.Sub(lastLog) >= errLogInterval {
+			e.log.Warn("agent: ring "+what+" failed", "err", err, "suppressed", suppressed)
+			lastLog = now
+			suppressed = 0
+		} else {
+			suppressed++
+		}
+	}
+
 	for {
-		event, err := e.source.Read()
+		ws := e.rs.take()
+		start := time.Now()
+		elapsed := e.ringInterval
+		if !lastStart.IsZero() {
+			elapsed = start.Sub(lastStart)
+		}
+		lastStart = start
+
+		n, err := e.drainRing(buf, maxRec)
+		e.ringPolls.Add(1)
+
 		if errors.Is(err, bpf.ErrDrained) {
+			release(ws)
+			e.rs.exit()
 			close(e.eventChan)
 			e.log.Info("shutdown: readerG drained, eventChan closed", "step", 7)
 			return
 		}
 		if err != nil {
+			// The drain did not reach an empty ring, so waiters cannot be
+			// told their records are in eventChan yet.
+			e.rs.putBack(ws)
+			noteErr("read", err)
+			time.Sleep(minErrorSleep)
 			continue
 		}
+		release(ws)
 
-		// Non-blocking: blocking here would back up the kernel ring buffer
-		// itself, where drops lose all attribution (ADR 0005).
-		select {
-		case e.eventChan <- event:
-		default:
-			e.queueOverflow.Add(1)
-			e.log.Warn("agent: eventChan overflow, event dropped")
+		if n > 0 {
+			e.pace(nextSleep(e.ringInterval, elapsed, n, paceK))
+			continue
 		}
+		if !e.rs.goIdle() {
+			continue
+		}
+		if werr := e.source.WaitReady(); werr != nil {
+			noteErr("wait", werr)
+			time.Sleep(minErrorSleep)
+		}
+		e.rs.leaveIdle()
+	}
+}
+
+// syncReader returns once readerG has completed a full drain that started after
+// the call, so every record committed to the ring before the call is in
+// eventChan (or counted as dropped). It returns nil at once if readerG has
+// exited. It never touches the source after exit: Close may already have run.
+func (e *Engine) syncReader(ctx context.Context) error {
+	w := make(chan struct{})
+
+	e.rs.mu.Lock()
+	if e.rs.exited {
+		e.rs.mu.Unlock()
+		return nil
+	}
+	e.rs.waiters = append(e.rs.waiters, w)
+	wasIdle := e.rs.idle
+	var wakeErr error
+	if wasIdle {
+		// Held across the write on purpose: exit() cannot complete, so
+		// Close cannot start, until this returns.
+		wakeErr = e.source.Wake()
+	}
+	e.rs.mu.Unlock()
+
+	if wakeErr != nil {
+		return fmt.Errorf("agent: wake reader: %w", wakeErr)
+	}
+	if !wasIdle {
+		select {
+		case e.poke <- struct{}{}:
+		default:
+		}
+	}
+
+	t := time.NewTimer(e.syncCap)
+	defer t.Stop()
+	select {
+	case <-w:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return ErrSyncTimeout
 	}
 }
 
@@ -328,6 +616,10 @@ func (e *Engine) pipelineG() {
 					case op := <-e.subscriberOps:
 						e.applySubscriberOp(op, subscribers)
 					case req := <-e.topReqChan:
+						if req.barrier {
+							req.resp <- topResult{}
+							break
+						}
 						w := e.aggregator.Current()
 						req.resp <- topResult{window: w, ranked: aggregate.Rank(w, req.limit)}
 					default:
@@ -354,6 +646,13 @@ func (e *Engine) pipelineG() {
 			e.observeAndFanOut(event, subscribers)
 
 		case req := <-e.topReqChan:
+			// Every request first processes what is already queued, so a
+			// Sync'd reply reflects the events the reader just delivered.
+			e.processPending(subscribers)
+			if req.barrier {
+				req.resp <- topResult{}
+				continue
+			}
 			window := e.aggregator.Current()
 			// resp is 1-buffered with pipelineG its only writer, so this
 			// send always completes immediately, even if the requester has
@@ -366,6 +665,25 @@ func (e *Engine) pipelineG() {
 		case op := <-e.subscriberOps:
 			e.applySubscriberOp(op, subscribers)
 		}
+	}
+}
+
+// processPending handles exactly the events queued in eventChan at entry, via
+// the normal path.
+func (e *Engine) processPending(subscribers map[uint64]chan bpf.Event) {
+	e.processN(len(e.eventChan), subscribers)
+}
+
+// processN receives exactly n events, stopping early if the channel closes, so
+// a closed channel never feeds zero-value events to the aggregator.
+func (e *Engine) processN(n int, subscribers map[uint64]chan bpf.Event) {
+	for ; n > 0; n-- {
+		event, ok := <-e.eventChan
+		if !ok {
+			return
+		}
+		e.eventsProcessed.Add(1)
+		e.observeAndFanOut(event, subscribers)
 	}
 }
 
@@ -459,36 +777,58 @@ func (e *Engine) Subscribe(ctx context.Context) (<-chan bpf.Event, func(), error
 	return ch, unsubscribe, nil
 }
 
-// Query sends a topRequest on topReqChan and waits for pipelineG's reply.
-// windowNS documents what window duration the caller expects/requested; it
-// does not change the Aggregator's own fixed window (set once in NewEngine)
-// -- Current() always reflects the live in-progress window regardless. This
-// caller-side wait selects on ctx.Done() deliberately: unlike
-// readerG/pipelineG's own exit conditions, a client-facing query respecting
-// its caller's timeout is exactly what the 1-buffered response channel
-// exists to make safe (ADR 0005).
+// Query waits for the reader to deliver everything committed to the ring
+// before the call (see syncReader), then sends a topRequest on topReqChan and
+// waits for pipelineG's reply. If the sync fails the error is returned rather
+// than a possibly stale answer. windowNS documents what window duration the
+// caller expects/requested; it does not change the Aggregator's own fixed
+// window (set once in NewEngine) -- Current() always reflects the live
+// in-progress window regardless. This caller-side wait selects on ctx.Done()
+// deliberately: unlike readerG/pipelineG's own exit conditions, a
+// client-facing query respecting its caller's timeout is exactly what the
+// 1-buffered response channel exists to make safe (ADR 0005).
 func (e *Engine) Query(ctx context.Context, windowNS uint64, limit int) (TopResponse, error) {
-	resp := make(chan topResult, 1)
-	req := topRequest{windowNS: windowNS, limit: limit, resp: resp}
+	if err := e.syncReader(ctx); err != nil {
+		return TopResponse{}, err
+	}
+	result, err := e.request(ctx, topRequest{windowNS: windowNS, limit: limit})
+	if err != nil {
+		return TopResponse{}, err
+	}
+	return TopResponse{
+		Window: WindowSummary{StartNS: result.window.StartNS, EndNS: result.window.EndNS},
+		Ranked: result.ranked,
+	}, nil
+}
+
+// Sync returns once every record committed to the ring before the call has
+// been through the aggregator (or counted as dropped).
+func (e *Engine) Sync(ctx context.Context) error {
+	if err := e.syncReader(ctx); err != nil {
+		return err
+	}
+	_, err := e.request(ctx, topRequest{barrier: true})
+	return err
+}
+
+func (e *Engine) request(ctx context.Context, req topRequest) (topResult, error) {
+	req.resp = make(chan topResult, 1)
 
 	select {
 	case e.topReqChan <- req:
 	case <-ctx.Done():
-		return TopResponse{}, ctx.Err()
+		return topResult{}, ctx.Err()
 	case <-e.done:
-		return TopResponse{}, ErrEngineStopped
+		return topResult{}, ErrEngineStopped
 	}
 
 	select {
-	case result := <-resp:
-		return TopResponse{
-			Window: WindowSummary{StartNS: result.window.StartNS, EndNS: result.window.EndNS},
-			Ranked: result.ranked,
-		}, nil
+	case result := <-req.resp:
+		return result, nil
 	case <-ctx.Done():
-		return TopResponse{}, ctx.Err()
+		return topResult{}, ctx.Err()
 	case <-e.done:
-		return TopResponse{}, ErrEngineStopped
+		return topResult{}, ErrEngineStopped
 	}
 }
 
@@ -551,6 +891,10 @@ func (e *Engine) HealthSnapshot() HealthSnapshot {
 		BatchesDrainAbandoned:      sc.BatchesDrainAbandoned,
 		BatchConvertErrors:         e.batchConvertErrors.Load(),
 		RecursionReadErrors:        e.recursionReadErrors.Load(),
+		RingPolls:                  e.ringPolls.Load(),
+		DecodeErrors:               e.source.DecodeErrors(),
+		RingReadErrors:             e.ringReadErrors.Load(),
+		RingPollIntervalMS:         uint64(e.ringInterval / time.Millisecond),
 		BPFStats:                   bpfStats,
 	}
 }

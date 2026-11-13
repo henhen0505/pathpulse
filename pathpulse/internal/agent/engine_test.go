@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -21,80 +20,6 @@ import (
 	"pathpulse/internal/enrich"
 	"pathpulse/internal/sender"
 )
-
-// mockSource implements EventSource. Scripted events are returned in order;
-// once exhausted, behavior depends on blockUntilStop: if true, Read blocks
-// until Stop() is called (mirroring *bpf.Source's real Stop-then-drain
-// contract) before returning ErrDrained; if false, Read returns ErrDrained
-// immediately, letting the engine's pipeline drain and Run return on its
-// own without needing ctx cancellation.
-//
-// startGate, if non-nil, must be closed before Read will return anything --
-// this lets a test register a subscriber (or otherwise synchronize) before
-// any scripted event reaches the pipeline.
-type mockSource struct {
-	mu             sync.Mutex
-	events         []bpf.Event
-	idx            int
-	blockUntilStop bool
-	stopCh         chan struct{}
-	stopOnce       sync.Once
-	startGate      chan struct{}
-
-	statsMu  sync.Mutex
-	stats    map[string]uint64
-	statsErr error
-}
-
-func newMockSource(events []bpf.Event, blockUntilStop bool) *mockSource {
-	return &mockSource{
-		events:         events,
-		blockUntilStop: blockUntilStop,
-		stopCh:         make(chan struct{}),
-		stats:          map[string]uint64{},
-	}
-}
-
-func (m *mockSource) Read() (bpf.Event, error) {
-	if m.startGate != nil {
-		<-m.startGate
-	}
-
-	m.mu.Lock()
-	if m.idx < len(m.events) {
-		event := m.events[m.idx]
-		m.idx++
-		m.mu.Unlock()
-		return event, nil
-	}
-	block := m.blockUntilStop
-	m.mu.Unlock()
-
-	if block {
-		<-m.stopCh
-	}
-	return bpf.Event{}, bpf.ErrDrained
-}
-
-func (m *mockSource) Stop() error {
-	m.stopOnce.Do(func() { close(m.stopCh) })
-	return nil
-}
-
-func (m *mockSource) ReadStats() (map[string]uint64, error) {
-	m.statsMu.Lock()
-	defer m.statsMu.Unlock()
-	if m.statsErr != nil {
-		return nil, m.statsErr
-	}
-	out := make(map[string]uint64, len(m.stats))
-	for k, v := range m.stats {
-		out[k] = v
-	}
-	return out, nil
-}
-
-var _ EventSource = (*mockSource)(nil)
 
 // mockEnricher is a trivial enrich.Enricher that never resolves anything.
 // delay, if set, is slept on every Resolve call so a test can make
@@ -205,8 +130,12 @@ func TestEventChanOverflow(t *testing.T) {
 		t.Fatalf("Run() = %v, want nil", err)
 	}
 
-	if got := engine.HealthSnapshot().QueueOverflow; got == 0 {
+	snap := engine.HealthSnapshot()
+	if snap.QueueOverflow == 0 {
 		t.Errorf("QueueOverflow = 0, want > 0 (expected eventChan, cap %d, to overflow with %d events queued)", eventChanCap, n)
+	}
+	if got := snap.EventsProcessed + snap.QueueOverflow; got != n {
+		t.Errorf("processed %d + overflow %d = %d, want %d", snap.EventsProcessed, snap.QueueOverflow, got, n)
 	}
 }
 
@@ -219,7 +148,7 @@ func TestSubscribeAndReceive(t *testing.T) {
 		connectOutcomeEvent("10.0.0.3", 22, aggregate.OutcomeEstablished, 3),
 	}
 	source := newMockSource(events, false)
-	source.startGate = make(chan struct{})
+	source.hold()
 
 	engine := NewEngine(source, &mockEnricher{}, time.Hour, aggregate.DefaultMaxEdges)
 
@@ -243,7 +172,7 @@ func TestSubscribeAndReceive(t *testing.T) {
 	waitFor(t, time.Second, func() bool {
 		return engine.HealthSnapshot().LiveSubscribers == 1
 	})
-	close(source.startGate)
+	source.openGate()
 
 	received := make([]bpf.Event, 0, len(events))
 	for i := 0; i < len(events); i++ {
@@ -297,7 +226,7 @@ func TestSubscriberDrops(t *testing.T) {
 		events[i] = connectOutcomeEvent("10.0.0.1", 443, aggregate.OutcomeEstablished, uint64(i+1))
 	}
 	source := newMockSource(events, false)
-	source.startGate = make(chan struct{})
+	source.hold()
 
 	engine := NewEngine(source, &mockEnricher{}, time.Hour, aggregate.DefaultMaxEdges)
 
@@ -320,7 +249,7 @@ func TestSubscriberDrops(t *testing.T) {
 	waitFor(t, time.Second, func() bool {
 		return engine.HealthSnapshot().LiveSubscribers == 1
 	})
-	close(source.startGate)
+	source.openGate()
 
 	select {
 	case err := <-runErr:
@@ -402,6 +331,10 @@ func TestHealthSnapshotJSON(t *testing.T) {
 		EdgeCardinalityOverflow:    4,
 		AggregatorWindowsCompleted: 5,
 		EventsProcessed:            6,
+		RingPolls:                  9,
+		DecodeErrors:               10,
+		RingReadErrors:             11,
+		RingPollIntervalMS:         50,
 		BPFStats: map[string]uint64{
 			"ring_reserve_failed": 7,
 			"outcome_dropped":     8,
@@ -434,6 +367,10 @@ func TestHealthSnapshotJSON(t *testing.T) {
 		"go_batches_drain_abandoned":      0,
 		"go_batches_convert_errors":       0,
 		"go_recursion_read_errors":        0,
+		"go_ring_polls":                   9,
+		"go_decode_errors":                10,
+		"go_ring_read_errors":             11,
+		"ring_poll_interval_ms":           50,
 		"uptime_seconds":                  42,
 		"live_subscribers":                3,
 	}

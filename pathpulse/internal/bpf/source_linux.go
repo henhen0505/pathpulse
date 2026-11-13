@@ -52,8 +52,11 @@ type Source struct {
 	stopOnce  sync.Once
 	closeOnce sync.Once
 	stopErr   error
-	closeErr  error
-	drained   atomic.Bool
+	// flushFailed is set by Stop when Flush returned an error; Close then
+	// skips its drain, which would otherwise never see ErrFlushed.
+	flushFailed bool
+	closeErr    error
+	drained     atomic.Bool
 }
 
 // attachSpec pairs a program with the description used in error messages.
@@ -158,6 +161,9 @@ func maxRecords(bufferSize int) int {
 // Read honors the deadline last passed to SetDeadline. Do not interleave Read
 // with ReadBatch outside tests.
 func (s *Source) Read() (Event, error) {
+	if s.drained.Load() {
+		return Event{}, ErrDrained
+	}
 	for {
 		deadline := s.getDeadline()
 		s.reader.SetDeadline(deadline)
@@ -322,6 +328,7 @@ func (s *Source) Stop() error {
 		s.links = nil
 		if s.reader != nil {
 			if err := s.reader.Flush(); err != nil {
+				s.flushFailed = true
 				errs = append(errs, fmt.Errorf("flush event ring buffer: %w", err))
 			}
 		}
@@ -399,7 +406,7 @@ func (s *Source) Close() error {
 			errs = append(errs, err)
 		}
 
-		if s.reader != nil && !s.drained.Load() {
+		if s.reader != nil && !s.drained.Load() && !s.flushFailed {
 			dst := make([]Event, 0, 256)
 			for {
 				_, err := s.ReadBatch(dst)
