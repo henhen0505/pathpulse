@@ -16,6 +16,13 @@ import (
 const (
 	defaultTopWindow = 30 * time.Second
 	defaultTopLimit  = 10
+
+	// syncedRequestTimeout bounds one synced request end to end: the reader
+	// sync (itself capped separately) plus pipelineG's barrier, which can have
+	// up to a full event queue to work through before it answers.
+	syncedRequestTimeout = 5 * time.Second
+
+	syncedHeader = "X-PathPulse-Synced"
 )
 
 // ServeHTTP binds addr and serves ADR 0005's four HTTP endpoints until the
@@ -84,7 +91,17 @@ func handleReadyz(engine *Engine) http.HandlerFunc {
 }
 
 func handleMetrics(engine *Engine) http.HandlerFunc {
-	return func(w http.ResponseWriter, _ *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		synced := r.URL.Query().Get("sync") == "1"
+		if synced {
+			ctx, cancel := context.WithTimeout(r.Context(), syncedRequestTimeout)
+			defer cancel()
+			if err := engine.Sync(ctx); err != nil {
+				http.Error(w, fmt.Sprintf("sync failed: %v", err), http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set(syncedHeader, "1")
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(engine.HealthSnapshot())
 	}
@@ -115,11 +132,14 @@ func handleTop(engine *Engine) http.HandlerFunc {
 			limit = parsed
 		}
 
-		resp, err := engine.Query(r.Context(), windowNS, limit)
+		ctx, cancel := context.WithTimeout(r.Context(), syncedRequestTimeout)
+		defer cancel()
+		resp, err := engine.Query(ctx, windowNS, limit)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
+		w.Header().Set(syncedHeader, "1")
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 	}

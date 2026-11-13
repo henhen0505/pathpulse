@@ -131,7 +131,9 @@ func serveLiveUnix(ctx context.Context, conn net.Conn, engine *Engine, maxEvents
 }
 
 func serveTopUnix(ctx context.Context, conn net.Conn, engine *Engine, windowNS uint64, limit int) {
-	resp, err := engine.Query(ctx, windowNS, limit)
+	qctx, cancel := context.WithTimeout(ctx, syncedRequestTimeout)
+	defer cancel()
+	resp, err := engine.Query(qctx, windowNS, limit)
 	if err != nil {
 		_ = json.NewEncoder(conn).Encode(map[string]string{"error": err.Error()})
 		return

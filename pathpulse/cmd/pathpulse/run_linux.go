@@ -29,6 +29,7 @@ const (
 	enrichmentCacheMax  = 10000
 	cgroupScanInterval  = 30 * time.Second
 	httpShutdownTimeout = 5 * time.Second
+	maxRingPollInterval = 250 * time.Millisecond
 
 	// collectorTokenEnvVar is read first (ADR 0006): the --collector-token
 	// flag is only a fallback for when it is unset, since a flag's value is
@@ -39,6 +40,18 @@ const (
 
 // agentIDPattern matches a canonical 8-4-4-4-12 hex UUID, any case.
 var agentIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// ringPollFlag registers --ring-poll-interval on fs and returns a getter that
+// validates the parsed value (0 disables pacing).
+func ringPollFlag(fs *flag.FlagSet) func() (time.Duration, error) {
+	v := fs.Duration("ring-poll-interval", agent.DefaultRingPollInterval, "longest pause between ring buffer drains (0 disables pacing, max 250ms)")
+	return func() (time.Duration, error) {
+		if *v < 0 || *v > maxRingPollInterval {
+			return 0, fmt.Errorf("--ring-poll-interval must be between 0 and %s, got %s", maxRingPollInterval, *v)
+		}
+		return *v, nil
+	}
+}
 
 // run is the pathpulse daemon (ADR 0005): it loads/attaches BPF, wires the
 // Engine, and starts both transports, then waits for cancellation to drive
@@ -53,7 +66,8 @@ func run(ctx context.Context, args []string, stdout io.Writer) (returnErr error)
 	collectorCA := flags.String("collector-ca", "", "path to a PEM file added to the collector TLS trust store (dev/private CAs)")
 	agentID := flags.String("agent-id", "", "agent UUID; required when --collector-url is set")
 	collectorToken := flags.String("collector-token", "", "collector bearer token; prefer the "+collectorTokenEnvVar+" environment variable instead")
-	const usage = "usage: pathpulse run [--socket path] [--http addr] [--window 5s] [--collector-url url] [--collector-ca path] [--agent-id uuid] [--collector-token token]"
+	ringPollInterval := ringPollFlag(flags)
+	const usage = "usage: pathpulse run [--socket path] [--http addr] [--window 5s] [--ring-poll-interval 50ms] [--collector-url url] [--collector-ca path] [--agent-id uuid] [--collector-token token]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -62,6 +76,10 @@ func run(ctx context.Context, args []string, stdout io.Writer) (returnErr error)
 	}
 	if *window <= 0 {
 		return errors.New("--window must be positive")
+	}
+	ringInterval, err := ringPollInterval()
+	if err != nil {
+		return fmt.Errorf("%s: %w", usage, err)
 	}
 	if *collectorURL != "" && !agentIDPattern.MatchString(*agentID) {
 		return errors.New("--agent-id must be a UUID when --collector-url is set")
@@ -122,7 +140,7 @@ func run(ctx context.Context, args []string, stdout io.Writer) (returnErr error)
 	enricher := enrich.NewCachingEnricher(resolver, enrichmentCacheTTL, enrichmentCacheMax)
 	go resolver.StartScanning(runCtx, cgroupScanInterval)
 
-	opts := []agent.Option{agent.WithLogger(log)}
+	opts := []agent.Option{agent.WithLogger(log), agent.WithRingPollInterval(ringInterval)}
 	var sdr *sender.Sender
 	if *collectorURL != "" {
 		runID, err := batch.NewRunID()
