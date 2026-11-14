@@ -56,6 +56,8 @@ type calibrateReport struct {
 	GeneratedAt       string            `json:"generated_at"`
 	StealLimitPct     float64           `json:"steal_limit_pct"`
 	MaxIdlePct        float64           `json:"max_idle_pct"`
+	Gates             gateConstants     `json:"gates"`
+	ProtocolGates     gateConstants     `json:"protocol_gates"`
 	BlocksRequested   int               `json:"blocks_requested"`
 	Runs              []calibrateRun    `json:"runs"`
 	PerWorker         []calibrateWorker `json:"per_worker"`
@@ -170,6 +172,8 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 		GeneratedAt:     time.Now().Format(time.RFC3339),
 		StealLimitPct:   cfg.StealLimitPct,
 		MaxIdlePct:      cfg.MaxIdlePct,
+		Gates:           cfg.calibrateGates(),
+		ProtocolGates:   protocolGateConstants(),
 		BlocksRequested: cfg.Blocks,
 		Runs:            []calibrateRun{},
 	}
@@ -198,7 +202,9 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 				return fail(block, w, true, fmt.Errorf("pass %d W=%d: %w", block, w, err))
 			}
 			run := calibrateRun{Block: block, Workers: w, Arm: arm}
-			run.Status, run.Reason = classifyBlock([]armResult{arm}, cfg.StealLimitPct)
+			g := cfg.calibrateGates()
+			reasons := append(armReasons([]armResult{arm}), blockGates([]armResult{arm}, runCfg.Load, g)...)
+			run.Status, run.Reason = classifyReasons(reasons, []armResult{arm}, g.StealLimitPct)
 			report.Runs = append(report.Runs, run)
 			report.refresh()
 			if cfg.Out != "" {

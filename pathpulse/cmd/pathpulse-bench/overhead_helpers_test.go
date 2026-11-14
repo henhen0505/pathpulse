@@ -18,8 +18,15 @@ import (
 
 // fakeLoad advances its counters on a fast ticker while started. Each tick
 // is 10 attempts; errEach of them fail, preEach of those before connect.
+//
+// A fixed-rate fakeLoad (rate > 0) is paced by the host's virtual clock
+// instead: its counters are rate x virtual time since Start, so a window of
+// Steady virtual time holds exactly rate x Steady attempts whatever the real
+// scheduling did. With errors it counts whole 10-attempt ticks.
 type fakeLoad struct {
 	h        *fakeHost
+	rate     int
+	vstart   time.Time
 	attempts atomic.Uint64
 	errs     atomic.Uint64
 	pre      atomic.Uint64
@@ -29,8 +36,30 @@ type fakeLoad struct {
 	wg       sync.WaitGroup
 }
 
+// vsync sets the counters to the fixed rate's count at the virtual now.
+func (l *fakeLoad) vsync() {
+	ns := uint64(l.h.vNow().Sub(l.vstart).Nanoseconds())
+	att := uint64(l.rate) * ns / 1e9
+	if l.errEach > 0 || l.preEach > 0 {
+		att -= att % 10
+	}
+	l.attempts.Store(att)
+	l.errs.Store(att / 10 * l.errEach)
+	l.pre.Store(att / 10 * l.preEach)
+}
+
 func (l *fakeLoad) Start(ctx context.Context) func() {
 	runCtx, cancel := context.WithCancel(ctx)
+	if l.rate > 0 {
+		l.vstart = l.h.vNow()
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				cancel()
+				l.h.logf("stop-load")
+			})
+		}
+	}
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
@@ -61,6 +90,9 @@ func (l *fakeLoad) Wait(time.Duration) bool { return true }
 
 func (l *fakeLoad) Snapshot() loadCounts {
 	l.h.logf("load")
+	if l.rate > 0 {
+		l.vsync()
+	}
 	return loadCounts{Attempts: l.attempts.Load(), Errors: l.errs.Load(), Preconnect: l.pre.Load()}
 }
 
@@ -114,6 +146,7 @@ type fakeHost struct {
 	loadErr   uint64
 	preErr    uint64
 
+	vclock  time.Time
 	pending *httptest.Server
 	load    *fakeLoad
 	started int
@@ -130,6 +163,24 @@ func (h *fakeHost) logf(format string, args ...any) {
 	h.mu.Lock()
 	h.log = append(h.log, fmt.Sprintf(format, args...))
 	h.mu.Unlock()
+}
+
+// vNow is the host's virtual clock: it moves only when a sleep is taken.
+func (h *fakeHost) vNow() time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.vclock.IsZero() {
+		h.vclock = time.Unix(1_700_000_000, 0)
+	}
+	return h.vclock
+}
+
+func (h *fakeHost) vSleep(ctx context.Context, d time.Duration) error {
+	h.vNow()
+	h.mu.Lock()
+	h.vclock = h.vclock.Add(d)
+	h.mu.Unlock()
+	return sleepCtx(ctx, d)
 }
 
 func (h *fakeHost) logCopy() []string {
@@ -253,14 +304,18 @@ func (h *fakeHost) env() *overheadEnv {
 				{Key: "vcs.revision", Value: "abc123"}, {Key: "vcs.modified", Value: "false"},
 			}}, nil
 		},
-		newLoad: func(_ loadSpec, _ string) (loadGen, error) {
+		newLoad: func(spec loadSpec, _ string) (loadGen, error) {
 			l := &fakeLoad{h: h, errEach: h.loadErr, preEach: h.preErr}
+			if spec.Kind != loadClosed {
+				l.rate = spec.Rate
+			}
 			h.mu.Lock()
 			h.load = l
 			h.mu.Unlock()
 			return l, nil
 		},
-		sleep:   sleepCtx,
+		sleep:   h.vSleep,
+		now:     h.vNow,
 		tempDir: func() (string, error) { return h.t.TempDir(), nil },
 	}
 }

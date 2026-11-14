@@ -101,6 +101,7 @@ type overheadEnv struct {
 	tempDir    func() (string, error)
 	freeAddr   func() (string, error)
 	identityOK func(client *http.Client, base string, pid int, clkTck int64) (map[string]uint64, error)
+	now        func() time.Time
 }
 
 func liveOverheadEnv(clkTck int64) *overheadEnv {
@@ -135,6 +136,7 @@ func liveOverheadEnv(clkTck int64) *overheadEnv {
 		tempDir:    func() (string, error) { return os.MkdirTemp("", "pathpulse-bench-") },
 		freeAddr:   freeLoopbackAddr,
 		identityOK: verifyAgent,
+		now:        time.Now,
 	}
 }
 
@@ -366,7 +368,7 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	// read takes one window edge in a fixed order: /proc/stat, this
 	// process, the agent, then the generator counts.
 	read := func() (edge, string, error) {
-		e := edge{at: time.Now()}
+		e := edge{at: env.now()}
 		var err error
 		if e.sys, err = env.sysStat(); err != nil {
 			return e, codeWindowReadSystem, fmt.Errorf("/proc/stat: %w", err)
@@ -553,10 +555,13 @@ type overheadBlock struct {
 	Order  []string `json:"order"`
 	Status string   `json:"status"`
 	Reason string   `json:"reason,omitempty"`
-	// InvalidReasons is the union of the arms' reasons and the block-level
-	// closed-loop gate reasons.
+	// InvalidReasons is the union of the arms' reasons and the block gate
+	// reasons.
 	InvalidReasons []invalidReason `json:"invalid_reasons"`
-	Arms           []armResult     `json:"arms"`
+	// StealTriggeredBy lists the arms whose steal was over the limit.
+	StealTriggeredBy []string `json:"steal_triggered_by,omitempty"`
+	rateParity
+	Arms []armResult `json:"arms"`
 }
 
 // armLabels returns the two arm labels for a mode, in canonical order.
@@ -631,26 +636,6 @@ func classifyReasons(reasons []invalidReason, arms []armResult, limitPct float64
 	return blockValid, ""
 }
 
-// closedLoopValidity checks a closed-loop block's saturation: every arm
-// without the agent must have system idle below --max-idle-pct, and in every
-// arm the dial errors (connect and pre-connect) must be at most
-// --max-connect-error-frac of the attempts. A load that left the CPU idle, or
-// that ran out of ports, does not show what the agent costs at saturation.
-// It returns the reasons, empty when the block counts.
-func closedLoopValidity(arms []armResult, cfg overheadConfig) []invalidReason {
-	var out []invalidReason
-	for i := range arms {
-		a := &arms[i]
-		if !a.AgentPresent && a.System != nil && a.System.IdlePctOfTotal >= cfg.MaxIdlePct {
-			out = append(out, newInvalidReason(codeNotSaturated, a, "%s-arm idle %.1f%% is not below --max-idle-pct %v", a.Label, a.System.IdlePctOfTotal, cfg.MaxIdlePct))
-		}
-		if f := a.errorFraction(); f > cfg.MaxConnectErrFrac {
-			out = append(out, newInvalidReason(codeDialErrors, a, "connect errors %.1f%% in arm %s exceed --max-connect-error-frac %v (port exhaustion?)", 100*f, a.Label, cfg.MaxConnectErrFrac))
-		}
-	}
-	return out
-}
-
 // errorFraction is the window's dial errors over its attempts; 0 with no
 // attempts, which an arm that measured nothing has already been invalidated for.
 func (a *armResult) errorFraction() float64 {
@@ -673,11 +658,11 @@ func runBlock(ctx context.Context, env *overheadEnv, cfg overheadConfig, idx int
 			break
 		}
 	}
-	b.InvalidReasons = armReasons(b.Arms)
-	if cfg.Load.Kind == loadClosed {
-		b.InvalidReasons = append(b.InvalidReasons, closedLoopValidity(b.Arms, cfg)...)
-	}
-	b.Status, b.Reason = classifyReasons(b.InvalidReasons, b.Arms, cfg.StealLimitPct)
+	g := cfg.gates()
+	b.InvalidReasons = append(armReasons(b.Arms), blockGates(b.Arms, cfg.Load, g)...)
+	b.StealTriggeredBy = stealArms(b.Arms, g.StealLimitPct)
+	b.rateParity = blockRateParity(b.Arms, cfg.Load)
+	b.Status, b.Reason = classifyReasons(b.InvalidReasons, b.Arms, g.StealLimitPct)
 	if (b.Status == blockInvalid || b.Status == blockExcludedEnvironment) && len(b.Arms) < len(order) {
 		b.Reason += fmt.Sprintf("; arm %s not run", order[len(b.Arms)])
 	}
@@ -686,15 +671,19 @@ func runBlock(ctx context.Context, env *overheadEnv, cfg overheadConfig, idx int
 
 type overheadReport struct {
 	reportHeader
-	SchemaVersion  int             `json:"schema_version"`
-	Mode           string          `json:"mode"`
-	OverheadMode   string          `json:"overhead_mode"`
-	Load           string          `json:"load"`
-	ClkTck         int64           `json:"clk_tck"`
-	GeneratedAt    string          `json:"generated_at"`
-	Seed           int64           `json:"seed"`
-	BlockOrder     [][2]string     `json:"block_order"`
-	StealLimitPct  float64         `json:"steal_limit_pct"`
+	SchemaVersion int         `json:"schema_version"`
+	Mode          string      `json:"mode"`
+	OverheadMode  string      `json:"overhead_mode"`
+	Load          string      `json:"load"`
+	ClkTck        int64       `json:"clk_tck"`
+	GeneratedAt   string      `json:"generated_at"`
+	Seed          int64       `json:"seed"`
+	BlockOrder    [][2]string `json:"block_order"`
+	StealLimitPct float64     `json:"steal_limit_pct"`
+	// Gates are the constants this run applied; ProtocolGates are the protocol
+	// values, so a run on other constants can be told from one on the protocol.
+	Gates          gateConstants   `json:"gates"`
+	ProtocolGates  gateConstants   `json:"protocol_gates"`
 	Requested      int             `json:"blocks_requested"`
 	BlocksValid    int             `json:"blocks_valid"`
 	BlocksExcluded int             `json:"blocks_excluded_steal"`
@@ -745,6 +734,8 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		Seed:          cfg.Seed,
 		BlockOrder:    orders,
 		StealLimitPct: cfg.StealLimitPct,
+		Gates:         cfg.gates(),
+		ProtocolGates: protocolGateConstants(),
 		Requested:     cfg.Blocks,
 		Blocks:        []overheadBlock{},
 	}

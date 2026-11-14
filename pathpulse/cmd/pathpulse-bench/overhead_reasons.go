@@ -47,6 +47,9 @@ const (
 	codeDialErrors                  = "dial_errors"
 	codeCPUUsPerSuccess             = "cpu_us_per_success"
 	codeLoadNotDrained              = "load_not_drained"
+	// codeGateInputsMissing marks an arm that recorded no reason yet lacks a
+	// field a block gate needs, so the gate could not be applied.
+	codeGateInputsMissing = "gate_inputs_missing"
 )
 
 // fixedReasonCauses maps each code whose cause does not depend on the arm.
@@ -74,6 +77,7 @@ var fixedReasonCauses = map[string]string{
 	codeTreatmentCheckFailed:        causeAgent,
 	codeLossCompute:                 causeAgent,
 	codeSystemCPU:                   causeHarness,
+	codeGateInputsMissing:           causeHarness,
 	codeProcessCPU:                  causeHarness,
 	codeGeneratorCountsDecreased:    causeHarness,
 	codeGeneratorCountsInconsistent: causeHarness,
