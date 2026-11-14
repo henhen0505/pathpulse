@@ -202,6 +202,9 @@ type runResult struct {
 	// GeneratorDrained is false if dials were still in flight when the
 	// generator's drain timeout expired.
 	GeneratorDrained bool `json:"generator_drained"`
+	// PacerStats: the window is the steady phase, the total the generator's
+	// whole life.
+	PacerStats
 	// ObservedAttemptsFullWindow is the diagnostic whole-window sum. It loses
 	// the dials that land in a window after its last poll before a rotation,
 	// so it is biased low; use observed_attempts_clean.
@@ -553,6 +556,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 
 	attemptsAtStart, errsAtStart := gen.Snapshot()
+	pacerAtStart := gen.PacerSnapshot()
 	stealStart := readStealSample()
 	gStartAt := time.Now()
 	sampler := newTopSampler(client, cfg.MetricsAddr, cfg.Steady, map[string]bool{destKey: true}, cfg.Comm)
@@ -642,6 +646,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 
 	attemptsAtEnd, errsAtEnd := gen.Snapshot()
+	pacerAtEnd := gen.PacerSnapshot()
 	stealEnd := readStealSample()
 	gEndAt := time.Now()
 	if err := sampler.Poll(attemptsAtEnd); err != nil {
@@ -687,6 +692,9 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 
 	generatorTotal, _ := gen.Snapshot()
 	preconnect := gen.PreconnectErrors()
+	var pacerStats PacerStats
+	pacerStats.window(pacerAtStart, pacerAtEnd)
+	pacerStats.TotalDropped = gen.PacerSnapshot().Dropped
 	generatorN := attemptsAtEnd - attemptsAtStart
 	dialErrors := errsAtEnd - errsAtStart
 
@@ -750,6 +758,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		GeneratorPreconnectErrors:      preconnect,
 		GeneratorTotalAttempts:         generatorTotal,
 		GeneratorDrained:               genDrained,
+		PacerStats:                     pacerStats,
 		ObservedAttemptsFullWindow:     observed,
 		MetricsInnerPre:                innerPre,
 		MetricsInnerPost:               innerPost,

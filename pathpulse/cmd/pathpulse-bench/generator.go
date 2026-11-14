@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"math/bits"
 	"net"
 	"os"
 	"strconv"
@@ -23,7 +25,21 @@ type rateGenerator struct {
 	// preconnect counts the subset of errors that failed before the connect
 	// hook could have run; see isPreConnectError.
 	preconnect atomic.Uint64
-	wg         sync.WaitGroup
+	// pacerDropped counts scheduled dials that were skipped because a wake
+	// came more than pacerMaxLag late; see pacer.
+	pacerDropped atomic.Uint64
+	wg           sync.WaitGroup
+
+	// histMu guards hist, the number of wakes that dispatched n dials, by n.
+	// Wakes that dispatch nothing are not counted.
+	histMu sync.Mutex
+	hist   map[int]uint64
+
+	// now, newWake and dial are the clock, the wake source and the dial
+	// function. newRateGenerator sets the real ones; tests replace them.
+	now     func() time.Time
+	newWake func(period time.Duration) (wake <-chan time.Time, stop func())
+	dial    func(addr string, timeout time.Duration) (net.Conn, error)
 }
 
 // isPreConnectError reports whether a dial error came from socket(2), i.e.
@@ -39,10 +55,93 @@ func isPreConnectError(err error) bool {
 }
 
 func newRateGenerator(target string) *rateGenerator {
-	return &rateGenerator{target: target}
+	return &rateGenerator{
+		target: target,
+		hist:   make(map[int]uint64),
+		now:    time.Now,
+		newWake: func(period time.Duration) (<-chan time.Time, func()) {
+			t := time.NewTicker(period)
+			return t.C, t.Stop
+		},
+		dial: func(addr string, timeout time.Duration) (net.Conn, error) {
+			return net.DialTimeout("tcp4", addr, timeout)
+		},
+	}
 }
 
-// Run dials at ratePerSec until ctx is canceled. Each dial runs in its own
+const (
+	// pacerMaxLag bounds how far behind schedule the pacer will catch up.
+	// Dials more than this late are dropped, not made up, so a stall never
+	// turns into a long burst. It must stay well under the agent's ring-poll
+	// interval so a catch-up burst lands inside one drain.
+	pacerMaxLag = 10 * time.Millisecond
+	// pacerMinWake is the shortest wake period. Go timers wake at about 1 ms
+	// granularity, so a shorter period only produces late wakes.
+	pacerMinWake = time.Millisecond
+)
+
+// pacer is the dial schedule: dial k (counting from 1) is due k/rate after
+// the start. It is pure arithmetic on elapsed time; the caller owns the clock.
+type pacer struct {
+	rate    uint64
+	max     uint64 // most dials one wake may dispatch
+	issued  uint64
+	dropped uint64
+}
+
+func newPacer(ratePerSec int) *pacer {
+	rate := uint64(ratePerSec)
+	// ceil(rate * pacerMaxLag / 1s). The product is formed in 128 bits and its
+	// high word is far below the divisor, so Div64 cannot panic.
+	hi, lo := bits.Mul64(rate, uint64(pacerMaxLag))
+	q, r := bits.Div64(hi, lo, uint64(time.Second))
+	if r != 0 {
+		q++
+	}
+	if q < 1 {
+		q = 1
+	}
+	return &pacer{rate: rate, max: q}
+}
+
+// pacerDue is floor(elapsed * rate / 1s), the number of dials due by elapsed.
+// The product is formed in 128 bits, so it cannot overflow. The quotient
+// exceeds 64 bits only if elapsed*rate >= 2^64 * 1e9, which an int64 elapsed
+// reaches only at rates above about 2e9/s; it then saturates.
+func pacerDue(elapsed time.Duration, rate uint64) uint64 {
+	if elapsed <= 0 {
+		return 0
+	}
+	hi, lo := bits.Mul64(uint64(elapsed), rate)
+	if hi >= uint64(time.Second) {
+		return math.MaxUint64
+	}
+	q, _ := bits.Div64(hi, lo, uint64(time.Second))
+	return q
+}
+
+// step is one wake at the given elapsed time. It returns how many dials to
+// dispatch now and how many to drop. Dropped dials count as scheduled, so
+// they are never made up later.
+func (p *pacer) step(elapsed time.Duration) (dispatch, dropped uint64) {
+	due := pacerDue(elapsed, p.rate)
+	done := p.issued + p.dropped
+	if due <= done {
+		return 0, 0
+	}
+	backlog := due - done
+	if backlog > p.max {
+		dropped = backlog - p.max
+		backlog = p.max
+	}
+	p.dropped += dropped
+	p.issued += backlog
+	return backlog, dropped
+}
+
+// Run dials at ratePerSec until ctx is canceled. The schedule starts when Run
+// is called: dial k is due at k/ratePerSec, and each wake dispatches the dials
+// that have come due (see pacer), never one early. Each dial runs in its own
 // goroutine so a slow or hanging dial never throttles the requested rate;
 // Run returns as soon as ctx is canceled, but dials already in flight keep
 // running until they finish or Wait's timeout elapses.
@@ -50,31 +149,120 @@ func (g *rateGenerator) Run(ctx context.Context, ratePerSec int) {
 	if ratePerSec <= 0 {
 		return
 	}
-	interval := time.Duration(float64(time.Second) / float64(ratePerSec))
-	if interval <= 0 {
-		interval = time.Nanosecond
+	period := time.Second / time.Duration(ratePerSec)
+	if period < pacerMinWake {
+		period = pacerMinWake
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	p := newPacer(ratePerSec)
+	// t0 is taken before the wake source starts, so no wake can fire at an
+	// elapsed time shorter than its period.
+	t0 := g.now()
+	wake, stopWake := g.newWake(period)
+	defer stopWake()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-wake:
+		}
+		dispatch, dropped := p.step(g.now().Sub(t0))
+		if dropped > 0 {
+			g.pacerDropped.Add(dropped)
+		}
+		sent := 0
+		for uint64(sent) < dispatch && ctx.Err() == nil {
 			g.attempts.Add(1)
 			g.wg.Add(1)
-			go func() {
-				defer g.wg.Done()
-				conn, err := net.DialTimeout("tcp4", g.target, 2*time.Second)
-				if err != nil {
-					g.errors.Add(1)
-					if isPreConnectError(err) {
-						g.preconnect.Add(1)
-					}
-					return
-				}
-				_ = conn.Close()
-			}()
+			go g.dialOnce()
+			sent++
+		}
+		if sent > 0 {
+			g.histMu.Lock()
+			g.hist[sent]++
+			g.histMu.Unlock()
+		}
+	}
+}
+
+func (g *rateGenerator) dialOnce() {
+	defer g.wg.Done()
+	conn, err := g.dial(g.target, 2*time.Second)
+	if err != nil {
+		g.errors.Add(1)
+		if isPreConnectError(err) {
+			g.preconnect.Add(1)
+		}
+		return
+	}
+	_ = conn.Close()
+}
+
+// pacerSnapshot is the pacer's cumulative accounting at one instant.
+type pacerSnapshot struct {
+	Dropped uint64
+	// Hist maps a dial count n to the wakes that dispatched exactly n dials.
+	Hist map[int]uint64
+}
+
+// PacerSnapshot returns the pacer's cumulative drops and dispatch histogram.
+// It is safe while Run is active.
+func (g *rateGenerator) PacerSnapshot() *pacerSnapshot {
+	s := &pacerSnapshot{Dropped: g.pacerDropped.Load()}
+	g.histMu.Lock()
+	s.Hist = make(map[int]uint64, len(g.hist))
+	for k, v := range g.hist {
+		s.Hist[k] = v
+	}
+	g.histMu.Unlock()
+	return s
+}
+
+// PacerStats is the pacer accounting for one window of a fixed-rate load,
+// plus the generator's whole-life drops. It is embedded in the arm and
+// repeat records, so these names are flat JSON fields.
+type PacerStats struct {
+	// WindowDropped is the dials skipped inside the window.
+	WindowDropped uint64 `json:"window_pacer_dropped"`
+	// TotalDropped is the dials skipped over the generator's whole life.
+	TotalDropped uint64 `json:"arm_total_pacer_dropped"`
+	// MaxDispatch is the most dials one wake dispatched in the window.
+	MaxDispatch uint64 `json:"pacer_max_dispatch"`
+	// Wakes1 .. Wakes6Plus count the window's wakes by how many dials each
+	// dispatched. Wakes that dispatched none are not counted.
+	Wakes1     uint64 `json:"pacer_wakes_1"`
+	Wakes2     uint64 `json:"pacer_wakes_2"`
+	Wakes3to5  uint64 `json:"pacer_wakes_3_5"`
+	Wakes6Plus uint64 `json:"pacer_wakes_6_plus"`
+}
+
+// window fills the window fields from two snapshots, start then end. A nil
+// snapshot (a load with no pacer) leaves them untouched.
+func (s *PacerStats) window(c0, c1 *pacerSnapshot) {
+	if c0 == nil || c1 == nil {
+		return
+	}
+	s.WindowDropped = c1.Dropped - c0.Dropped
+	s.MaxDispatch, s.Wakes1, s.Wakes2, s.Wakes3to5, s.Wakes6Plus = 0, 0, 0, 0, 0
+	for n, v := range c1.Hist {
+		d := v - c0.Hist[n]
+		if d == 0 {
+			continue
+		}
+		if uint64(n) > s.MaxDispatch {
+			s.MaxDispatch = uint64(n)
+		}
+		switch {
+		case n == 1:
+			s.Wakes1 += d
+		case n == 2:
+			s.Wakes2 += d
+		case n <= 5:
+			s.Wakes3to5 += d
+		default:
+			s.Wakes6Plus += d
 		}
 	}
 }

@@ -29,6 +29,8 @@ type loadCounts struct {
 	Attempts   uint64
 	Errors     uint64
 	Preconnect uint64
+	// Pacer is the fixed-rate pacer's accounting; nil for a load without one.
+	Pacer *pacerSnapshot
 }
 
 // loadGen is the load an overhead arm runs. Start begins generating and
@@ -151,7 +153,7 @@ func closedTargets(target string, n int) ([]string, error) {
 	return out, nil
 }
 
-// fixedLoad is the fixed-rate load: rateGenerator at a ticker rate.
+// fixedLoad is the fixed-rate load: rateGenerator on its dial schedule.
 type fixedLoad struct {
 	gen  *rateGenerator
 	rate int
@@ -165,7 +167,7 @@ func (f *fixedLoad) Wait(timeout time.Duration) bool { return f.gen.Wait(timeout
 
 func (f *fixedLoad) Snapshot() loadCounts {
 	a, e := f.gen.Snapshot()
-	return loadCounts{Attempts: a, Errors: e, Preconnect: f.gen.PreconnectErrors()}
+	return loadCounts{Attempts: a, Errors: e, Preconnect: f.gen.PreconnectErrors(), Pacer: f.gen.PacerSnapshot()}
 }
 
 // closedLoopDialer is the closed-loop load: workers goroutines, each dialing

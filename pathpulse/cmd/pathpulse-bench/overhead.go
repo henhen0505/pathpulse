@@ -278,8 +278,21 @@ type armResult struct {
 	TotalPreconnectErrors uint64 `json:"arm_total_preconnect_errors"`
 	LoadDrained           bool   `json:"load_drained"`
 
+	// PacerStats is set for fixed loads only. A dropped dial lowers
+	// attempts_per_sec, which the rate gate already checks, so these fields
+	// explain a shortfall and are not gated themselves.
+	*PacerStats
+
 	AgentAbsentVerified bool         `json:"agent_absent_verified"`
 	Agent               *onArmResult `json:"agent,omitempty"`
+}
+
+// pacerStats returns the arm's pacer record, creating it on first use.
+func (a *armResult) pacerStats() *PacerStats {
+	if a.PacerStats == nil {
+		a.PacerStats = &PacerStats{}
+	}
+	return a.PacerStats
 }
 
 // recordTWOverflow sets the TCPTimeWaitOverflow delta from the start reading
@@ -460,6 +473,9 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	}
 	final := load.Snapshot()
 	arm.TotalAttempts, arm.TotalPreconnectErrors = final.Attempts, final.Preconnect
+	if final.Pacer != nil {
+		arm.pacerStats().TotalDropped = final.Pacer.Dropped
+	}
 	if tw, err := readSockstatTW(env.readFile); err != nil {
 		arm.invalidate(codeTWEndRead, "%v", err)
 	} else {
@@ -516,6 +532,9 @@ func (a *armResult) measure(env *overheadEnv, cfg overheadConfig, t0, t1 time.Ti
 	if errs > attempts || pre > errs {
 		a.invalidate(codeGeneratorCountsInconsistent, "attempts %d, errors %d, pre-connect %d", attempts, errs, pre)
 		return
+	}
+	if c0.Pacer != nil && c1.Pacer != nil {
+		a.pacerStats().window(c0.Pacer, c1.Pacer)
 	}
 	a.WindowAttempts, a.WindowSuccesses = attempts, attempts-errs
 	a.PreconnectErrors, a.ConnectErrors = pre, errs-pre
