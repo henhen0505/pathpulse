@@ -258,7 +258,7 @@ func TestReportRecordsGates(t *testing.T) {
 	if p := protocolGateConstants(); p.FixedRateTolerance != 0.01 || p.FixedMaxDialErrors != 0 || p.ClosedMaxIdlePct != 1.0 {
 		t.Errorf("protocol constants = %+v", p)
 	}
-	if len(raw.Blocks) != 1 {
+	if len(raw.Blocks) != 2 {
 		t.Fatalf("blocks = %d", len(raw.Blocks))
 	}
 	blk := raw.Blocks[0]

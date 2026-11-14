@@ -18,8 +18,15 @@ import (
 )
 
 // recommendThroughputTol is how close to the best throughput a W must be to
-// be recommended.
-const recommendThroughputTol = 0.05
+// be recommended: 2% below the best is the widest gap still counted as
+// saturated (docs/benchmark-protocol.md, calibration).
+const recommendThroughputTol = 0.02
+
+// minCalibrationPasses is how many valid runs a W needs before it can be
+// recommended or counted as the best, so one lucky run cannot pick W
+// (docs/benchmark-protocol.md, calibration). It is also the default --blocks
+// for calibrate mode.
+const minCalibrationPasses = 3
 
 // calibrateRun is one off arm at one W.
 type calibrateRun struct {
@@ -46,7 +53,13 @@ type calibrateWorker struct {
 
 type calibrateReport struct {
 	reportHeader
-	SchemaVersion     int               `json:"schema_version"`
+	SchemaVersion int `json:"schema_version"`
+	// Calibrate randomizes nothing; the seed fields record what the run would
+	// have used, derived the same way as for the paired modes.
+	Seed              uint64            `json:"seed"`
+	SeedSource        string            `json:"seed_source"`
+	SeedMethod        string            `json:"seed_method"`
+	NotableProcesses  notableSnapshots  `json:"notable_processes"`
 	Mode              string            `json:"mode"`
 	OverheadMode      string            `json:"overhead_mode"`
 	Load              string            `json:"load"`
@@ -114,33 +127,36 @@ func summarizeWorkers(workers []int, runs []calibrateRun) []calibrateWorker {
 	return out
 }
 
-// recommendWorkers picks the smallest W whose throughput is within 5% of the
-// best across the list, with idle below maxIdle and no dial errors. perWorker
-// is in ascending W. It returns nil and the reason when none qualifies.
+// recommendWorkers picks the smallest W whose throughput is within
+// recommendThroughputTol of the best across the list, with idle below maxIdle
+// and no dial errors. A W with fewer than minCalibrationPasses valid runs is
+// skipped and cannot be the best. perWorker is in ascending W. It returns nil
+// and the reason when none qualifies.
 func recommendWorkers(perWorker []calibrateWorker, maxIdle float64) (*int, string) {
+	tolPct := 100 * recommendThroughputTol
 	best, bestW := 0.0, 0
 	for _, s := range perWorker {
-		if s.SuccessesPerSec != nil && *s.SuccessesPerSec > best {
+		if s.RunsValid >= minCalibrationPasses && s.SuccessesPerSec != nil && *s.SuccessesPerSec > best {
 			best, bestW = *s.SuccessesPerSec, s.Workers
 		}
 	}
 	if bestW == 0 {
-		return nil, "no worker count had a valid run with successes"
+		return nil, fmt.Sprintf("no worker count had at least %d valid runs with successes", minCalibrationPasses)
 	}
 	var why []string
 	for _, s := range perWorker {
 		switch {
-		case s.SuccessesPerSec == nil:
-			why = append(why, fmt.Sprintf("W=%d: no valid run", s.Workers))
+		case s.RunsValid < minCalibrationPasses || s.SuccessesPerSec == nil:
+			why = append(why, fmt.Sprintf("W=%d: %d valid runs, need %d", s.Workers, s.RunsValid, minCalibrationPasses))
 		case *s.SuccessesPerSec < (1-recommendThroughputTol)*best:
-			why = append(why, fmt.Sprintf("W=%d: %.0f/s is more than 5%% below the best %.0f/s", s.Workers, *s.SuccessesPerSec, best))
+			why = append(why, fmt.Sprintf("W=%d: %.0f/s is more than %g%% below the best %.0f/s", s.Workers, *s.SuccessesPerSec, tolPct, best))
 		case *s.IdlePct >= maxIdle:
 			why = append(why, fmt.Sprintf("W=%d: idle %.1f%% is not below --max-idle-pct %v", s.Workers, *s.IdlePct, maxIdle))
 		case *s.ConnectErrFrac > 0:
 			why = append(why, fmt.Sprintf("W=%d: dial errors %.2f%%", s.Workers, 100**s.ConnectErrFrac))
 		default:
 			w := s.Workers
-			return &w, fmt.Sprintf("smallest W within 5%% of the best %.0f/s (W=%d) with idle %.1f%% below %v and no dial errors", best, bestW, *s.IdlePct, maxIdle)
+			return &w, fmt.Sprintf("smallest W within %g%% of the best %.0f/s (W=%d) with idle %.1f%% below %v and no dial errors", tolPct, best, bestW, *s.IdlePct, maxIdle)
 		}
 	}
 	return nil, fmt.Sprintf("no W qualifies (best %.0f/s at W=%d); %s", best, bestW, strings.Join(why, "; "))
@@ -163,6 +179,9 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 	report := calibrateReport{
 		reportHeader:    reportHeader{Provenance: cfg.Provenance},
 		SchemaVersion:   overheadSchemaVersion,
+		Seed:            cfg.Seed,
+		SeedSource:      cfg.SeedSource,
+		SeedMethod:      seedMethod,
 		Mode:            "overhead",
 		OverheadMode:    overheadCalibrate,
 		Load:            "closed:" + joinInts(cfg.Workers),
@@ -177,8 +196,10 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 		BlocksRequested: cfg.Blocks,
 		Runs:            []calibrateRun{},
 	}
+	report.NotableProcesses.Start = scanNotable(env.readDir, env.readFile)
 	fail := func(block, w int, interrupted bool, cause error) (calibrateReport, error) {
 		finishProvenance(&report.Provenance, env.provenanceSource())
+		report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
 		report.FailedAt = &failedAt{Mode: report.Mode, RepeatIndex: block}
 		report.Error = cause.Error()
 		if interrupted {
@@ -218,6 +239,7 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 	report.Complete = true
 	report.refresh()
 	finishProvenance(&report.Provenance, env.provenanceSource())
+	report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
 	if cfg.Out != "" {
 		if err := writeFinal(cfg.Out, report); err != nil {
 			return report, err

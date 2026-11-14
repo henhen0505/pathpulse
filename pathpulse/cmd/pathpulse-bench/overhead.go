@@ -29,7 +29,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"math/rand/v2"
 	"net/http"
 	"os"
 	"runtime/debug"
@@ -56,11 +55,13 @@ const (
 )
 
 type overheadConfig struct {
-	AgentBin      string
-	Mode          string
-	Load          loadSpec
-	Blocks        int
-	Seed          int64
+	AgentBin string
+	Mode     string
+	Load     loadSpec
+	Blocks   int
+	// Seed orders the blocks; SeedSource is seedDerived or seedExplicit.
+	Seed          uint64
+	SeedSource    string
 	Warmup        time.Duration
 	Steady        time.Duration
 	SettleTW      uint64
@@ -87,6 +88,7 @@ type overheadEnv struct {
 	client     *http.Client
 	clkTck     int64
 	readFile   func(string) ([]byte, error)
+	readDir    func(string) ([]os.DirEntry, error)
 	procs      func() ([]int, error)
 	bpfProgs   func() ([]string, error)
 	isRoot     func() bool
@@ -118,6 +120,7 @@ func liveOverheadEnv(clkTck int64) *overheadEnv {
 		client:   &http.Client{Timeout: 10 * time.Second},
 		clkTck:   clkTck,
 		readFile: os.ReadFile,
+		readDir:  os.ReadDir,
 		procs:    pathpulseProcs,
 		bpfProgs: listBPFProgramNames,
 		isRoot:   func() bool { return os.Geteuid() == 0 },
@@ -610,20 +613,24 @@ func armLabels(mode string) [2]string {
 	return [2]string{"on", "off"}
 }
 
-// blockOrders returns the arm order of each block, drawn from seed: the same
-// arguments give the same orders.
-func blockOrders(mode string, blocks int, seed int64) [][2]string {
+// blockOrders returns the arm order of each block: exactly half the blocks run
+// the test arm first, placed by a seeded shuffle, so a position effect cannot
+// bias the paired delta. The same arguments give the same orders. blocks must
+// be even.
+func blockOrders(mode string, blocks int, seed uint64) ([][2]string, error) {
+	if blocks%2 != 0 {
+		return nil, fmt.Errorf("blocks: %d is odd; --mode %s needs an even count so exactly half run the test arm first", blocks, mode)
+	}
 	labels := armLabels(mode)
-	rng := rand.New(rand.NewPCG(uint64(seed), 0x6f766572))
 	out := make([][2]string, blocks)
-	for i := range out {
-		if rng.IntN(2) == 1 {
-			out[i] = [2]string{labels[1], labels[0]}
-		} else {
+	for i, testFirst := range testFirstSchedule(blocks, seed) {
+		if testFirst {
 			out[i] = labels
+		} else {
+			out[i] = [2]string{labels[1], labels[0]}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // armReasons is the union of the arms' reasons, in arm order.
@@ -715,7 +722,9 @@ type overheadReport struct {
 	Load          string      `json:"load"`
 	ClkTck        int64       `json:"clk_tck"`
 	GeneratedAt   string      `json:"generated_at"`
-	Seed          int64       `json:"seed"`
+	Seed          uint64      `json:"seed"`
+	SeedSource    string      `json:"seed_source"`
+	SeedMethod    string      `json:"seed_method"`
 	BlockOrder    [][2]string `json:"block_order"`
 	StealLimitPct float64     `json:"steal_limit_pct"`
 	// Gates are the constants this run applied; ProtocolGates are the protocol
@@ -731,6 +740,8 @@ type overheadReport struct {
 	// IncompleteBlock holds the arms completed in the block a fatal error
 	// (including cancellation) interrupted. It is not counted in any tally.
 	IncompleteBlock *incompleteBlock `json:"incomplete_block,omitempty"`
+	// NotableProcesses are diagnostic warnings only; they never gate a block.
+	NotableProcesses notableSnapshots `json:"notable_processes"`
 	// Closed-loop settings, present with a closed load.
 	NumIPs            int      `json:"num_ips,omitempty"`
 	MaxIdlePct        *float64 `json:"max_idle_pct,omitempty"`
@@ -760,7 +771,10 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 			return overheadReport{}, err
 		}
 	}
-	orders := blockOrders(cfg.Mode, cfg.Blocks, cfg.Seed)
+	orders, err := blockOrders(cfg.Mode, cfg.Blocks, cfg.Seed)
+	if err != nil {
+		return overheadReport{}, err
+	}
 	report := overheadReport{
 		reportHeader:  reportHeader{Provenance: cfg.Provenance},
 		SchemaVersion: overheadSchemaVersion,
@@ -770,6 +784,8 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		ClkTck:        cfg.ClkTck,
 		GeneratedAt:   time.Now().Format(time.RFC3339),
 		Seed:          cfg.Seed,
+		SeedSource:    cfg.SeedSource,
+		SeedMethod:    seedMethod,
 		BlockOrder:    orders,
 		StealLimitPct: cfg.StealLimitPct,
 		Gates:         cfg.gates(),
@@ -781,8 +797,10 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		report.NumIPs = max(cfg.Load.NumIPs, 1)
 		report.MaxIdlePct, report.MaxConnectErrFrac = &cfg.MaxIdlePct, &cfg.MaxConnectErrFrac
 	}
+	report.NotableProcesses.Start = scanNotable(env.readDir, env.readFile)
 	fail := func(index int, cause error) (overheadReport, error) {
 		finishProvenance(&report.Provenance, env.provenanceSource())
+		report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
 		report.FailedAt = &failedAt{Mode: report.Mode, RepeatIndex: index}
 		report.Error = cause.Error()
 		report.tally()
@@ -811,6 +829,7 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 	report.Complete = true
 	report.tally()
 	finishProvenance(&report.Provenance, env.provenanceSource())
+	report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
 	if cfg.Out != "" {
 		if err := writeFinal(cfg.Out, report); err != nil {
 			return report, err

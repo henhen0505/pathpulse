@@ -407,7 +407,7 @@ func TestCancelIsNotAnInvalidBlock(t *testing.T) {
 
 func TestRecommendWorkers(t *testing.T) {
 	w := func(n int, succ, idle, errs float64) calibrateWorker {
-		return calibrateWorker{Workers: n, RunsValid: 1, SuccessesPerSec: f64(succ), IdlePct: f64(idle), ConnectErrFrac: f64(errs)}
+		return calibrateWorker{Workers: n, RunsValid: minCalibrationPasses, SuccessesPerSec: f64(succ), IdlePct: f64(idle), ConnectErrFrac: f64(errs)}
 	}
 	tests := []struct {
 		name   string
@@ -415,14 +415,14 @@ func TestRecommendWorkers(t *testing.T) {
 		want   int // 0 means nil
 		reason string
 	}{
-		{"smallest within 5 percent", []calibrateWorker{w(1, 1000, 80, 0), w(2, 9600, 2, 0), w(4, 10000, 1, 0), w(8, 9900, 1, 0)}, 2, "smallest W"},
-		{"exactly 5 percent below qualifies", []calibrateWorker{w(1, 9500, 1, 0), w(2, 10000, 1, 0)}, 1, ""},
-		{"just over 5 percent below does not", []calibrateWorker{w(1, 9499, 1, 0), w(2, 10000, 1, 0)}, 2, ""},
+		{"smallest within 2 percent", []calibrateWorker{w(1, 1000, 80, 0), w(2, 9850, 2, 0), w(4, 10000, 1, 0), w(8, 9900, 1, 0)}, 2, "smallest W"},
+		{"exactly 2 percent below qualifies", []calibrateWorker{w(1, 9800, 1, 0), w(2, 10000, 1, 0)}, 1, ""},
+		{"just over 2 percent below does not", []calibrateWorker{w(1, 9799, 1, 0), w(2, 10000, 1, 0)}, 2, ""},
 		{"idle too high skips to larger", []calibrateWorker{w(1, 10000, 30, 0), w(2, 10000, 3, 0)}, 2, ""},
 		{"errors disqualify", []calibrateWorker{w(1, 10000, 1, 0.001), w(2, 9990, 1, 0)}, 2, ""},
 		{"none idle", []calibrateWorker{w(1, 10000, 30, 0), w(2, 10000, 20, 0)}, 0, "not below --max-idle-pct"},
 		{"none errors", []calibrateWorker{w(1, 10000, 1, 0.5), w(2, 10000, 1, 0.5)}, 0, "dial errors"},
-		{"no valid runs", []calibrateWorker{{Workers: 1}, {Workers: 2}}, 0, "no worker count had a valid run"},
+		{"no valid runs", []calibrateWorker{{Workers: 1}, {Workers: 2}}, 0, "no worker count had at least 3 valid runs"},
 		{"one without a valid run", []calibrateWorker{{Workers: 1, RunsInvalid: 1}, w(2, 10000, 1, 0)}, 2, ""},
 	}
 	for _, tt := range tests {
@@ -460,6 +460,7 @@ func calibrateCfg(t *testing.T, workers ...int) overheadConfig {
 	cfg.Load = loadSpec{Kind: loadClosed, Workers: workers[0], NumIPs: 2}
 	cfg.Workers = workers
 	cfg.MaxIdlePct = 5
+	cfg.Blocks = minCalibrationPasses
 	return cfg
 }
 
@@ -467,14 +468,16 @@ func TestCalibrateRecommendsAgainstFake(t *testing.T) {
 	fastWaits(t)
 	h := newFakeHost(t)
 	// W=1 and 2 leave the CPU idle; 4 saturates; 8 is no faster.
-	h.sysScript = append(append(append(armScript(600), armScript(200)...), armScript(20)...), armScript(10)...)
+	for range minCalibrationPasses {
+		h.sysScript = append(append(append(append(h.sysScript, armScript(600)...), armScript(200)...), armScript(20)...), armScript(10)...)
+	}
 	env := calibrateEnv(h, map[int]uint64{1: 1, 2: 10, 4: 200, 8: 20})
 	cfg := calibrateCfg(t, 1, 2, 4, 8)
 	report, err := runCalibrate(context.Background(), env, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !report.Complete || len(report.Runs) != 4 || len(report.PerWorker) != 4 || h.started != 0 {
+	if !report.Complete || len(report.Runs) != 4*minCalibrationPasses || len(report.PerWorker) != 4 || h.started != 0 {
 		t.Fatalf("report complete %v runs %d per_worker %d daemons started %d", report.Complete, len(report.Runs), len(report.PerWorker), h.started)
 	}
 	if report.RecommendedW == nil || *report.RecommendedW != 4 {
@@ -486,6 +489,9 @@ func TestCalibrateRecommendsAgainstFake(t *testing.T) {
 			t.Errorf("run %d = %+v", i, r)
 		}
 		s := report.PerWorker[i]
+		if s.RunsValid != minCalibrationPasses {
+			t.Errorf("W=%d valid runs = %d", w, s.RunsValid)
+		}
 		if s.Workers != w || s.SuccessesPerSec == nil || s.IdlePct == nil || s.ConnectErrFrac == nil || s.StealPct == nil {
 			t.Errorf("per_worker %d = %+v", i, s)
 		}
@@ -503,7 +509,9 @@ func TestCalibrateRecommendsAgainstFake(t *testing.T) {
 func TestCalibrateNoQualifierIsNull(t *testing.T) {
 	fastWaits(t)
 	h := newFakeHost(t)
-	h.sysScript = append(armScript(300), armScript(250)...)
+	for range minCalibrationPasses {
+		h.sysScript = append(append(h.sysScript, armScript(300)...), armScript(250)...)
+	}
 	env := calibrateEnv(h, map[int]uint64{1: 10, 2: 10})
 	report, err := runCalibrate(context.Background(), env, calibrateCfg(t, 1, 2))
 	if err != nil {
@@ -585,5 +593,35 @@ func TestCalibrateCancelWritesFailedPartial(t *testing.T) {
 	}
 	if !fileExists(partialPath(cfg.Out)) || fileExists(cfg.Out) {
 		t.Error("want a partial and no final")
+	}
+}
+
+// A W with fewer than minCalibrationPasses valid runs is skipped, however good
+// its numbers are, and cannot set the best throughput.
+func TestRecommendWorkersSkipsThinW(t *testing.T) {
+	thin := calibrateWorker{Workers: 1, RunsValid: minCalibrationPasses - 1, SuccessesPerSec: f64(20000), IdlePct: f64(0.5), ConnectErrFrac: f64(0)}
+	ok := calibrateWorker{Workers: 2, RunsValid: minCalibrationPasses, SuccessesPerSec: f64(10000), IdlePct: f64(0.5), ConnectErrFrac: f64(0)}
+	got, reason := recommendWorkers([]calibrateWorker{thin, ok}, 5)
+	if got == nil || *got != 2 || !strings.Contains(reason, "(W=2)") {
+		t.Fatalf("recommended %v (%s), want W=2 judged against its own best", got, reason)
+	}
+	got, reason = recommendWorkers([]calibrateWorker{thin}, 5)
+	if got != nil || !strings.Contains(reason, "at least 3 valid runs") {
+		t.Errorf("only a thin W: recommended %v (%s)", got, reason)
+	}
+	if minCalibrationPasses != 3 || recommendThroughputTol != 0.02 {
+		t.Errorf("constants = %d, %v", minCalibrationPasses, recommendThroughputTol)
+	}
+}
+
+func TestCalibrateBlocksDefaultsToThree(t *testing.T) {
+	if got := effectiveBlocks(overheadCalibrate, false, 10); got != 3 {
+		t.Errorf("calibrate default = %d, want 3", got)
+	}
+	if got := effectiveBlocks(overheadCalibrate, true, 5); got != 5 {
+		t.Errorf("calibrate explicit = %d, want 5", got)
+	}
+	if got := effectiveBlocks(overheadOnOff, false, 10); got != 10 {
+		t.Errorf("on-off default = %d, want 10", got)
 	}
 }

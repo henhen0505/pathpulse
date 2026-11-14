@@ -41,8 +41,8 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 	agentBin := flags.String("agent-bin", "", "path to the pathpulse binary, which must be named pathpulse (required for --mode on-off)")
 	mode := flags.String("mode", overheadOnOff, "on-off, aa (off vs off, the noise-floor control), or calibrate (off arms only, to choose the closed-loop W)")
 	load := flags.String("load", "fixed:1000", "load: fixed:RATE, closed:W, or with --mode calibrate closed:W1,W2,...")
-	blocks := flags.Int("blocks", 10, "number of blocks (one on arm and one off arm each)")
-	seed := flags.Int64("seed", 1, "seed for the arm order of each block")
+	blocks := flags.Int("blocks", 10, "number of blocks (one on arm and one off arm each; even for on-off and aa; calibrate defaults to 3 passes)")
+	seed := flags.Uint64("seed", 0, "plumbing runs only: fix the arm-order seed (default: derived from the boot id, which a published run needs)")
 	warmup := flags.Duration("warmup", 10*time.Second, "warmup before the measured window")
 	steady := flags.Duration("steady", 60*time.Second, "measured window")
 	settleTW := flags.Uint64("settle-tw", 100, "wait until /proc/net/sockstat TCP tw is at or below this before each arm")
@@ -74,9 +74,6 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 			return err
 		}
 		spec = loadSpec{Kind: loadClosed, Workers: workerList[0]}
-		if !flagWasSet(flags, "blocks") {
-			*blocks = 1
-		}
 	} else if spec, err = parseLoadSpec(*load); err != nil {
 		return err
 	}
@@ -101,8 +98,12 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 			}
 		}
 	}
+	*blocks = effectiveBlocks(*mode, flagWasSet(flags, "blocks"), *blocks)
 	if *blocks < 1 {
 		return fmt.Errorf("--blocks: %d must be at least 1", *blocks)
+	}
+	if *mode != overheadCalibrate && *blocks%2 != 0 {
+		return fmt.Errorf("--blocks: %d is odd; --mode %s needs an even count so exactly half the blocks run the test arm first", *blocks, *mode)
 	}
 	if *warmup < 0 || *steady <= 0 || *settleMax <= 0 {
 		return fmt.Errorf("--warmup must not be negative; --steady and --settle-max must be positive")
@@ -134,13 +135,27 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 		*out = fmt.Sprintf("pathpulse-bench-overhead-%s.json", time.Now().Format("20060102-150405"))
 	}
 
+	seedLoad := spec.String()
+	if *mode == overheadCalibrate {
+		seedLoad = "closed:" + joinInts(workerList)
+	}
+	var explicitSeed *uint64
+	if flagWasSet(flags, "seed") {
+		explicitSeed = seed
+	}
+	runSeed, seedSource, err := resolveSeed(explicitSeed, readTrimmed(liveProvenance, bootIDPath), *mode, seedLoad)
+	if err != nil {
+		return err
+	}
+
 	clkTck := detectClkTck()
 	cfg := overheadConfig{
 		AgentBin:          bin,
 		Mode:              *mode,
 		Load:              spec,
 		Blocks:            *blocks,
-		Seed:              *seed,
+		Seed:              runSeed,
+		SeedSource:        seedSource,
 		Warmup:            *warmup,
 		Steady:            *steady,
 		SettleTW:          *settleTW,
@@ -160,8 +175,10 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 		"mode":                   *mode,
 		"load":                   spec.String(),
 		"blocks":                 *blocks,
-		"seed":                   *seed,
-		"block_order":            orderFor(*mode, *blocks, *seed),
+		"seed":                   runSeed,
+		"seed_source":            seedSource,
+		"seed_method":            seedMethod,
+		"block_order":            orderFor(*mode, *blocks, runSeed),
 		"warmup":                 warmup.String(),
 		"steady":                 steady.String(),
 		"settle_tw":              *settleTW,
@@ -200,6 +217,15 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 	return nil
 }
 
+// effectiveBlocks is --blocks, except that calibrate defaults to
+// minCalibrationPasses passes when the flag is not given.
+func effectiveBlocks(mode string, set bool, blocks int) int {
+	if mode == overheadCalibrate && !set {
+		return minCalibrationPasses
+	}
+	return blocks
+}
+
 func orDefault(s string) string {
 	if s == "" {
 		return "default"
@@ -208,11 +234,13 @@ func orDefault(s string) string {
 }
 
 // orderFor is the arm order of each block; calibrate has no arm pairs.
-func orderFor(mode string, blocks int, seed int64) any {
+func orderFor(mode string, blocks int, seed uint64) any {
 	if mode == overheadCalibrate {
 		return nil
 	}
-	return blockOrders(mode, blocks, seed)
+	// The block count was checked by the caller, so this cannot fail.
+	orders, _ := blockOrders(mode, blocks, seed)
+	return orders
 }
 
 func recommendedText(w *int, reason string) string {

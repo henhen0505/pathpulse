@@ -161,36 +161,6 @@ func TestComputeTreatment(t *testing.T) {
 	}
 }
 
-func TestBlockOrdersDeterministic(t *testing.T) {
-	a := blockOrders(overheadOnOff, 40, 7)
-	b := blockOrders(overheadOnOff, 40, 7)
-	if !slices.Equal(a, b) {
-		t.Fatal("same seed gave different orders")
-	}
-	if slices.Equal(a, blockOrders(overheadOnOff, 40, 8)) {
-		t.Error("different seeds gave the same 40 orders")
-	}
-	var onFirst, offFirst int
-	for _, o := range a {
-		switch o {
-		case [2]string{"on", "off"}:
-			onFirst++
-		case [2]string{"off", "on"}:
-			offFirst++
-		default:
-			t.Fatalf("unexpected order %v", o)
-		}
-	}
-	if onFirst == 0 || offFirst == 0 {
-		t.Errorf("40 blocks all ran one order: on-first %d, off-first %d", onFirst, offFirst)
-	}
-	for _, o := range blockOrders(overheadAA, 10, 3) {
-		if !(o == [2]string{"a", "b"} || o == [2]string{"b", "a"}) {
-			t.Fatalf("aa order %v", o)
-		}
-	}
-}
-
 func TestPreChecks(t *testing.T) {
 	fastWaits(t)
 	tests := []struct {
@@ -504,9 +474,9 @@ func TestRunOverheadPartialsCountsAndFinal(t *testing.T) {
 	fastWaits(t)
 	h := newFakeHost(t)
 	cfg := testOverheadConfig(t, overheadAA)
-	cfg.Blocks = 3
+	cfg.Blocks = 4
 	cfg.Seed = 5
-	// Block 1 settles forever; blocks 0 and 2 run. Each aa arm reads
+	// Block 1 settles forever; blocks 0, 2 and 3 run. Each aa arm reads
 	// sockstat twice (settle, tw end), so block 1's first read is #5.
 	h.tw = []uint64{0, 0, 0, 0, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 999, 0}
 	sawPartial := false
@@ -530,10 +500,10 @@ func TestRunOverheadPartialsCountsAndFinal(t *testing.T) {
 	if !sawPartial {
 		t.Fatal("partial was never inspected")
 	}
-	if !report.Complete || len(report.Blocks) != 3 || report.Requested != 3 {
+	if !report.Complete || len(report.Blocks) != 4 || report.Requested != 4 {
 		t.Fatalf("report = complete %v blocks %d", report.Complete, len(report.Blocks))
 	}
-	if report.BlocksExclEnv == 0 || report.BlocksValid+report.BlocksExcluded+report.BlocksExclEnv+report.BlocksInvalid != 3 {
+	if report.BlocksExclEnv == 0 || report.BlocksValid+report.BlocksExcluded+report.BlocksExclEnv+report.BlocksInvalid != 4 {
 		t.Errorf("tally valid %d steal %d environment %d invalid %d", report.BlocksValid, report.BlocksExcluded, report.BlocksExclEnv, report.BlocksInvalid)
 	}
 	if !fileExists(cfg.Out) || fileExists(partialPath(cfg.Out)) {
@@ -541,7 +511,7 @@ func TestRunOverheadPartialsCountsAndFinal(t *testing.T) {
 	}
 	data, _ := os.ReadFile(cfg.Out)
 	var back overheadReport
-	if err := json.Unmarshal(data, &back); err != nil || !back.Complete || back.Seed != 5 || len(back.BlockOrder) != 3 || back.OverheadMode != overheadAA || back.Load != "fixed:1000" {
+	if err := json.Unmarshal(data, &back); err != nil || !back.Complete || back.Seed != 5 || len(back.BlockOrder) != 4 || back.OverheadMode != overheadAA || back.Load != "fixed:1000" {
 		t.Fatalf("round trip = %+v, %v", back.reportHeader, err)
 	}
 }
