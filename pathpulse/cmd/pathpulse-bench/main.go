@@ -6,10 +6,11 @@
 // and HTTP endpoints as an unprivileged observer. It never needs root
 // itself.
 //
-// Two modes:
+// Three modes:
 //
 //	pathpulse-bench rate-sweep       [flags]
 //	pathpulse-bench cardinality-sweep [flags]
+//	pathpulse-bench reconcile         [flags]
 package main
 
 import (
@@ -31,7 +32,7 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	const usage = "usage: pathpulse-bench <rate-sweep|cardinality-sweep> [flags]"
+	const usage = "usage: pathpulse-bench <rate-sweep|cardinality-sweep|reconcile> [flags]"
 	if len(args) == 0 {
 		return fmt.Errorf(usage)
 	}
@@ -39,6 +40,8 @@ func run(ctx context.Context, args []string) error {
 	switch args[0] {
 	case "rate-sweep":
 		return runRateSweepCmd(ctx, args[1:])
+	case "reconcile":
+		return runReconcileCmd(ctx, args[1:])
 	case "cardinality-sweep":
 		return runCardinalitySweepCmd(ctx, args[1:])
 	default:

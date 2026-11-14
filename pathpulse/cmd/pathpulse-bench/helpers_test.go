@@ -309,6 +309,7 @@ func allCounters(overrides map[string]uint64) map[string]uint64 {
 		"bpf_ring_reserve_failed":            0,
 		"bpf_metadata_insert_ok":             0,
 		"bpf_metadata_insert_fail":           0,
+		"bpf_metadata_miss":                  0,
 		"bpf_outcome_dropped":                0,
 		"go_events_processed":                0,
 		"go_queue_overflow":                  0,

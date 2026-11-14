@@ -160,15 +160,52 @@ func startSelfTarget() (addr string, stop func() error, err error) {
 // cardinality-sweep mode, where each destination must be genuinely novel to
 // the aggregator). It stops once ctx is canceled or the list is exhausted.
 type cyclicDialer struct {
-	targets  []string
-	attempts atomic.Uint64
-	errors   atomic.Uint64
-	wg       sync.WaitGroup
+	targets    []string
+	attempts   atomic.Uint64
+	errors     atomic.Uint64
+	preconnect atomic.Uint64
+	// tally holds per-destination counts when the dialer was built with
+	// newTrackedDialer; the map itself is never written after construction.
+	tally map[string]*dialTally
+	wg    sync.WaitGroup
+}
+
+// dialTally is one destination's dial outcomes.
+type dialTally struct {
+	dialed, ok, errs, preconnect atomic.Uint64
 }
 
 func newCyclicDialer(targets []string) *cyclicDialer {
 	return &cyclicDialer{targets: targets}
 }
+
+// newTrackedDialer is newCyclicDialer plus per-destination outcome counts,
+// read back with Tally.
+func newTrackedDialer(targets []string) *cyclicDialer {
+	d := &cyclicDialer{targets: targets, tally: make(map[string]*dialTally)}
+	for _, t := range targets {
+		if d.tally[t] == nil {
+			d.tally[t] = &dialTally{}
+		}
+	}
+	return d
+}
+
+// Tally returns the per-destination dial counts of a tracked dialer, or nil
+// for an untracked one.
+func (d *cyclicDialer) Tally() map[string]destDial {
+	if d.tally == nil {
+		return nil
+	}
+	out := make(map[string]destDial, len(d.tally))
+	for k, t := range d.tally {
+		out[k] = destDial{Dialed: t.dialed.Load(), Succeeded: t.ok.Load(), Errored: t.errs.Load(), Preconnect: t.preconnect.Load()}
+	}
+	return out
+}
+
+// PreconnectErrors returns the count of dials that failed at socket(2).
+func (d *cyclicDialer) PreconnectErrors() uint64 { return d.preconnect.Load() }
 
 func (d *cyclicDialer) Run(ctx context.Context, ratePerSec int) {
 	if ratePerSec <= 0 || len(d.targets) == 0 {
@@ -186,6 +223,11 @@ func (d *cyclicDialer) Run(ctx context.Context, ratePerSec int) {
 			return
 		case <-ticker.C:
 			target := d.targets[i]
+			var tally *dialTally
+			if d.tally != nil {
+				tally = d.tally[target]
+				tally.dialed.Add(1)
+			}
 			d.attempts.Add(1)
 			d.wg.Add(1)
 			go func() {
@@ -193,7 +235,20 @@ func (d *cyclicDialer) Run(ctx context.Context, ratePerSec int) {
 				conn, err := net.DialTimeout("tcp4", target, 2*time.Second)
 				if err != nil {
 					d.errors.Add(1)
+					pre := isPreConnectError(err)
+					if pre {
+						d.preconnect.Add(1)
+					}
+					if tally != nil {
+						tally.errs.Add(1)
+						if pre {
+							tally.preconnect.Add(1)
+						}
+					}
 					return
+				}
+				if tally != nil {
+					tally.ok.Add(1)
 				}
 				_ = conn.Close()
 			}()
