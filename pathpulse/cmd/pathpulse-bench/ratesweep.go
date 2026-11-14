@@ -634,6 +634,9 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 	observed := sampler.Finish()
 	bpfBytes, bpfSource, bpfWarning := bpfKernelMemory(cfg.AgentPID)
+	if bpfWarning != "" {
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: %s\n", rate, runIndex, bpfWarning)
+	}
 
 	// Cooldown, stop the generator, wait for in-flight dials, then let the
 	// daemon's pipeline drain before closing the outer bracket.

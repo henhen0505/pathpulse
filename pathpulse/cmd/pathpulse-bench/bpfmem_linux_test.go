@@ -10,33 +10,112 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-// Shape of `bpftool -j map show` output, trimmed to the fields that matter
-// plus a few extras the decoder must ignore.
-const bpftoolPathpulseMaps = `[` +
-	`{"id":11,"type":"hash","name":"connections","flags":0,"bytes_key":8,"bytes_value":48,"max_entries":65536,"bytes_memlock":4194304,"frozen":0},` +
-	`{"id":12,"type":"ringbuf","name":"events","flags":0,"bytes_key":0,"bytes_value":0,"max_entries":16777216,"bytes_memlock":16781312},` +
-	`{"id":13,"type":"percpu_array","name":"stats","flags":0,"bytes_key":4,"bytes_value":8,"max_entries":8,"bytes_memlock":4096,"pids":[{"pid":4242,"comm":"pathpulse"}]},` +
-	`{"id":20,"type":"array","name":"other_tool_map","bytes_memlock":999999}` +
-	`]`
+func echoJSON(body string) string { return "printf '%s\n' '" + body + "'" }
 
-func echoJSON(body string) string { return "printf '%s\\n' '" + body + "'" }
+func ppMap(id int, name string, memlock uint64, pids ...int) string {
+	var owners []string
+	for _, p := range pids {
+		owners = append(owners, `{"pid":`+strconv.Itoa(p)+`,"comm":"pathpulse"}`)
+	}
+	s := `{"id":` + strconv.Itoa(id) + `,"type":"hash","name":"` + name + `","flags":0,"bytes_key":8,` +
+		`"bytes_memlock":` + strconv.FormatUint(memlock, 10)
+	if len(owners) > 0 {
+		s += `,"pids":[` + strings.Join(owners, ",") + `]`
+	}
+	return s + `}`
+}
+
+func mapList(maps ...string) string { return "[" + strings.Join(maps, ",") + "]" }
 
 func TestBpfKernelMemoryViaBpftool(t *testing.T) {
+	const agent = 4242
+	const other = 5151
 	tests := []struct {
-		name      string
-		tools     map[string]string
-		wantBytes uint64
-		wantOK    bool
+		name        string
+		tools       map[string]string
+		wantBytes   uint64
+		wantMatched int
+		wantOK      bool
 	}{
 		{
-			name:      "sums only pathpulse maps",
-			tools:     map[string]string{"bpftool": echoJSON(bpftoolPathpulseMaps)},
-			wantBytes: 4194304 + 16781312 + 4096,
-			wantOK:    true,
+			name: "matching pid is counted",
+			tools: map[string]string{"bpftool": echoJSON(mapList(
+				ppMap(11, "connections", 4194304, agent),
+				ppMap(12, "events", 16781312, agent),
+				ppMap(13, "stats", 4096, agent),
+				ppMap(20, "other_tool_map", 999999, agent),
+			))},
+			wantBytes:   4194304 + 16781312 + 4096,
+			wantMatched: 3,
+			wantOK:      true,
+		},
+		{
+			name: "same name with foreign pid is excluded",
+			tools: map[string]string{"bpftool": echoJSON(mapList(
+				ppMap(11, "connections", 4194304, agent),
+				ppMap(12, "events", 16781312, agent),
+				ppMap(13, "stats", 4096, agent),
+				ppMap(17, "events", 16384, 999),
+			))},
+			wantBytes:   4194304 + 16781312 + 4096,
+			wantMatched: 3,
+			wantOK:      true,
+		},
+		{
+			name: "two pathpulse instances count only the agent's maps",
+			tools: map[string]string{"bpftool": echoJSON(mapList(
+				ppMap(11, "connections", 100, agent),
+				ppMap(12, "events", 200, agent),
+				ppMap(13, "stats", 300, agent),
+				ppMap(21, "connections", 1000, other),
+				ppMap(22, "events", 2000, other),
+				ppMap(23, "stats", 3000, other),
+			))},
+			wantBytes:   600,
+			wantMatched: 3,
+			wantOK:      true,
+		},
+		{
+			name: "map shared by both pids is counted for the agent",
+			tools: map[string]string{"bpftool": echoJSON(mapList(
+				ppMap(11, "connections", 100, other, agent),
+				ppMap(12, "events", 200, agent),
+				ppMap(13, "stats", 300, agent),
+			))},
+			wantBytes:   600,
+			wantMatched: 3,
+			wantOK:      true,
+		},
+		{
+			name: "partial match reports the count",
+			tools: map[string]string{"bpftool": echoJSON(mapList(
+				ppMap(11, "connections", 100, agent),
+				ppMap(12, "events", 200, other),
+				ppMap(13, "stats", 300, agent),
+			))},
+			wantBytes:   400,
+			wantMatched: 2,
+			wantOK:      true,
+		},
+		{
+			name: "no pids field anywhere",
+			tools: map[string]string{"bpftool": echoJSON(mapList(
+				ppMap(11, "connections", 4194304),
+				ppMap(12, "events", 16781312),
+				ppMap(13, "stats", 4096),
+			))},
+		},
+		{
+			name: "zero matches",
+			tools: map[string]string{"bpftool": echoJSON(mapList(
+				ppMap(11, "connections", 100, other),
+				ppMap(12, "events", 200, other),
+				ppMap(13, "stats", 300, other),
+			))},
 		},
 		{
 			name:  "only other programs' maps",
-			tools: map[string]string{"bpftool": echoJSON(`[{"name":"other_tool_map","bytes_memlock":4096}]`)},
+			tools: map[string]string{"bpftool": echoJSON(mapList(ppMap(20, "other_tool_map", 4096, agent)))},
 		},
 		{
 			name:  "no maps loaded",
@@ -52,6 +131,15 @@ func TestBpfKernelMemoryViaBpftool(t *testing.T) {
 			tools: map[string]string{"bpftool": echoJSON(`{"error":"can't get next map: Operation not permitted"}`) + "; exit 255"},
 		},
 		{
+			// Valid-looking output with a non-zero exit, e.g. the distro wrapper.
+			name: "bpftool exits non-zero with a full listing",
+			tools: map[string]string{"bpftool": echoJSON(mapList(
+				ppMap(11, "connections", 100, agent),
+				ppMap(12, "events", 200, agent),
+				ppMap(13, "stats", 300, agent),
+			)) + "; exit 1"},
+		},
+		{
 			name:  "bpftool not installed",
 			tools: map[string]string{},
 		},
@@ -59,19 +147,68 @@ func TestBpfKernelMemoryViaBpftool(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fakePATH(t, tt.tools)
-			got, ok := bpfKernelMemoryViaBpftool()
-			if got != tt.wantBytes || ok != tt.wantOK {
-				t.Errorf("bpfKernelMemoryViaBpftool() = (%d, %v), want (%d, %v)", got, ok, tt.wantBytes, tt.wantOK)
+			got, matched, ok := bpfKernelMemoryViaBpftool(agent)
+			if got != tt.wantBytes || matched != tt.wantMatched || ok != tt.wantOK {
+				t.Errorf("bpfKernelMemoryViaBpftool() = (%d, %d, %v), want (%d, %d, %v)",
+					got, matched, ok, tt.wantBytes, tt.wantMatched, tt.wantOK)
 			}
 		})
 	}
 }
 
 func TestBpfKernelMemoryPrefersBpftool(t *testing.T) {
-	fakePATH(t, map[string]string{"bpftool": echoJSON(bpftoolPathpulseMaps)})
-	bytes, source, warning := bpfKernelMemory(os.Getpid())
-	if bytes != 4194304+16781312+4096 || source != "bpftool" || warning != "" {
-		t.Errorf("bpfKernelMemory = (%d, %q, %q), want (%d, \"bpftool\", \"\")", bytes, source, warning, 4194304+16781312+4096)
+	pid := os.Getpid()
+	fakePATH(t, map[string]string{"bpftool": echoJSON(mapList(
+		ppMap(11, "connections", 4194304, pid),
+		ppMap(12, "events", 16781312, pid),
+		ppMap(13, "stats", 4096, pid),
+		ppMap(17, "events", 16384, 999),
+	))})
+	bytes, source, warning := bpfKernelMemory(pid)
+	want := uint64(4194304 + 16781312 + 4096)
+	if bytes != want || source != "bpftool" || warning != "" {
+		t.Errorf("bpfKernelMemory = (%d, %q, %q), want (%d, \"bpftool\", \"\")", bytes, source, warning, want)
+	}
+}
+
+func TestBpfKernelMemoryWarnsOnFewerThanThreeMaps(t *testing.T) {
+	pid := os.Getpid()
+	fakePATH(t, map[string]string{"bpftool": echoJSON(mapList(
+		ppMap(11, "connections", 100, pid),
+		ppMap(13, "stats", 300, pid),
+	))})
+	bytes, source, warning := bpfKernelMemory(pid)
+	if bytes != 400 || source != "bpftool" {
+		t.Errorf("bpfKernelMemory = (%d, %q), want (400, \"bpftool\")", bytes, source)
+	}
+	if !strings.Contains(warning, "2 of 3") {
+		t.Errorf("warning %q does not report 2 of 3 maps", warning)
+	}
+}
+
+func TestBpfKernelMemoryNoPidsFallsThrough(t *testing.T) {
+	pid := missingPID
+	fakePATH(t, map[string]string{"bpftool": echoJSON(mapList(
+		ppMap(11, "connections", 100),
+		ppMap(12, "events", 200),
+		ppMap(13, "stats", 300),
+	))})
+	bytes, source, warning := bpfKernelMemory(pid)
+	if bytes != 0 || source != "unavailable" || warning == "" {
+		t.Errorf("bpfKernelMemory = (%d, %q, %q), want (0, \"unavailable\", non-empty warning)", bytes, source, warning)
+	}
+}
+
+func TestBpfKernelMemoryZeroMatchesFallsThrough(t *testing.T) {
+	pid := missingPID
+	fakePATH(t, map[string]string{"bpftool": echoJSON(mapList(
+		ppMap(11, "connections", 100, 999),
+		ppMap(12, "events", 200, 999),
+		ppMap(13, "stats", 300, 999),
+	))})
+	bytes, source, _ := bpfKernelMemory(pid)
+	if bytes != 0 || source != "unavailable" {
+		t.Errorf("bpfKernelMemory = (%d, %q), want (0, \"unavailable\")", bytes, source)
 	}
 }
 
