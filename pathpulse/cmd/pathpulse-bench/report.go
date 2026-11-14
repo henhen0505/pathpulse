@@ -27,6 +27,22 @@ type failedAt struct {
 
 func partialPath(out string) string { return out + ".partial" }
 
+// refuseExistingOutput fails if out or out.partial already exists, so a stale
+// complete report can never sit next to a new partial (or the reverse). A
+// stat error other than not-exist also fails: the check cannot be trusted.
+func refuseExistingOutput(out string) error {
+	for _, path := range []string{out, partialPath(out)} {
+		_, err := os.Stat(path)
+		if err == nil {
+			return fmt.Errorf("%s already exists; pass a new --out or remove it", path)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("check %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
 // writeJSONAtomic writes v to path through a temp file in the same
 // directory and a rename, so a reader never sees a half-written file.
 func writeJSONAtomic(path string, v any) (err error) {

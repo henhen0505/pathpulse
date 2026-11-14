@@ -104,9 +104,6 @@ func TestRateSweepCheckpointsAfterEachRun(t *testing.T) {
 func TestRateSweepSuccessRemovesPartial(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "r.json")
-	if err := os.WriteFile(partialPath(out), []byte(`{"complete": false}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	runPoint := func(context.Context, rateSweepConfig, int, int, string) (runResult, error) { return fakeRun(1), nil }
 	rep, err := runRateSweep(context.Background(), rateCfg(out, runPoint))
 	if err != nil {
@@ -284,9 +281,6 @@ func TestCardinalitySweepPartialAndSuccess(t *testing.T) {
 	t.Run("checkpoint then success", func(t *testing.T) {
 		dir := t.TempDir()
 		out := filepath.Join(dir, "c.json")
-		if err := os.WriteFile(partialPath(out), []byte("stale"), 0o644); err != nil {
-			t.Fatal(err)
-		}
 		n := 0
 		runPoint := func(ctx context.Context, c *http.Client, b string, p int, k int64, tg []string, r int, h time.Duration) (cardinalityPointResult, error) {
 			if n > 0 {

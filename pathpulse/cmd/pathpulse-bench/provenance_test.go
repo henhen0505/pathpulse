@@ -2,8 +2,8 @@ package main
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"reflect"
 	"runtime/debug"
@@ -72,11 +72,15 @@ func goodSources(files map[string]string) provenanceSources {
 
 func fullFiles() map[string]string {
 	return map[string]string{
-		kernelReleasePath:  "6.6.0-test\n",
-		cpuInfoPath:        "processor\t: 0\nmodel name\t: Test CPU @ 3GHz\n",
-		preemptPath:        "none voluntary (full)\n",
-		bpfStatsPath:       "1\n",
-		"/proc/42/cmdline": string(nul("pathpulse", "run", "--collector-url=u", "--collector-token", "tok")),
+		kernelReleasePath:    "6.6.0-test\n",
+		cpuInfoPath:          "processor\t: 0\nmodel name\t: Test CPU @ 3GHz\nflags\t\t: fpu vme hypervisor lm\n",
+		memInfoPath:          "MemTotal:       16384000 kB\nMemFree:        1 kB\n",
+		ipLocalPortRangePath: "32768\t60999\n",
+		tcpTWReusePath:       "2\n",
+		somaxconnPath:        "4096\n",
+		preemptPath:          "none voluntary (full)\n",
+		bpfStatsPath:         "1\n",
+		"/proc/42/cmdline":   string(nul("pathpulse", "run", "--collector-url=https://u.example", "--collector-token", "tok")),
 	}
 }
 
@@ -90,10 +94,11 @@ func TestCollectProvenanceFull(t *testing.T) {
 	if p.BenchBinary.VCS != (vcsInfo{Revision: "abc123", Modified: "false"}) || p.BenchBinary.GoVersion != "go1.27.1" {
 		t.Errorf("bench binary = %+v", p.BenchBinary)
 	}
-	if p.DaemonBinary.VCS != (vcsInfo{Revision: "def456", Modified: "true"}) || !p.DaemonBinary.Race || p.DaemonBinary.Unavailable != "" {
+	if p.DaemonBinary.VCS != (vcsInfo{Revision: "def456", Modified: "true"}) || p.DaemonBinary.Race != "true" || p.DaemonBinary.Unavailable != "" {
 		t.Errorf("daemon binary = %+v", p.DaemonBinary)
 	}
-	want := hostInfo{KernelRelease: "6.6.0-test", VCPUs: 8, CPUModel: "Test CPU @ 3GHz", PreemptMode: "full", BPFStatsEnabled: "1"}
+	want := hostInfo{KernelRelease: "6.6.0-test", VCPUs: 8, CPUModel: "Test CPU @ 3GHz", PreemptMode: "full", BPFStatsEnabled: "1",
+		MemTotal: "16384000 kB", Hypervisor: "true", IPLocalPortRange: "32768	60999", TCPTWReuse: "2", Somaxconn: "4096"}
 	if p.Host != want {
 		t.Errorf("host = %+v, want %+v", p.Host, want)
 	}
@@ -101,7 +106,7 @@ func TestCollectProvenanceFull(t *testing.T) {
 	if !dc.CollectorEnabled || dc.RingPollIntervalMS == nil || *dc.RingPollIntervalMS != 50 {
 		t.Errorf("daemon config = %+v", dc)
 	}
-	if !reflect.DeepEqual(dc.Flags, []string{"pathpulse", "run", "--collector-url=u", "--collector-token", "REDACTED"}) {
+	if !reflect.DeepEqual(dc.Flags, []string{"pathpulse", "run", "--collector-url=https://u.example", "--collector-token", "REDACTED"}) {
 		t.Errorf("flags = %q", dc.Flags)
 	}
 	if p.InstanceType != "c7i.xlarge" {
@@ -130,9 +135,9 @@ func TestCollectProvenanceFailSoft(t *testing.T) {
 			}
 		}},
 		{"daemon exe unreadable", func(_ map[string]string, s *provenanceSources, _ *map[string]uint64) {
-			s.daemonBuildInfo = func(string) (*debug.BuildInfo, error) { return nil, errors.New("permission denied") }
+			s.daemonBuildInfo = func(string) (*debug.BuildInfo, error) { return nil, fmt.Errorf("open: %w", fs.ErrPermission) }
 		}, func(t *testing.T, p provenance) {
-			if p.DaemonBinary.Unavailable != "unavailable: permission denied" || p.DaemonBinary.VCS.Revision != "unknown" {
+			if p.DaemonBinary.Unavailable != "unavailable: permission denied (run pathpulse-bench with sudo)" || p.DaemonBinary.VCS.Revision != "unknown" {
 				t.Errorf("daemon binary = %+v", p.DaemonBinary)
 			}
 		}},
@@ -208,6 +213,175 @@ func TestActivePreemptMode(t *testing.T) {
 	} {
 		if got := activePreemptMode(tc.in); got != tc.want {
 			t.Errorf("activePreemptMode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestParseDaemonFlagsCollectorURL(t *testing.T) {
+	tests := []struct {
+		name        string
+		cmdline     []byte
+		want        []string
+		wantEnabled bool
+	}{
+		{"separate form strips userinfo and query",
+			nul("pathpulse", "run", "--collector-url", "https://user:pw@c.example:8443/v1/ingest?key=abc#frag", "--window", "1h"),
+			[]string{"pathpulse", "run", "--collector-url", "https://c.example:8443/v1/ingest", "--window", "1h"}, true},
+		{"equals form strips userinfo and query",
+			nul("pathpulse", "run", "--collector-url=https://user:pw@c.example/p?token=abc"),
+			[]string{"pathpulse", "run", "--collector-url=https://c.example/p"}, true},
+		{"single dash", nul("pathpulse", "-collector-url", "http://tok@c.example"),
+			[]string{"pathpulse", "-collector-url", "http://c.example"}, true},
+		{"plain url unchanged", nul("pathpulse", "--collector-url=https://c.example:9/a/b"),
+			[]string{"pathpulse", "--collector-url=https://c.example:9/a/b"}, true},
+		{"unparseable value is replaced", nul("pathpulse", "--collector-url=secret-without-scheme"),
+			[]string{"pathpulse", "--collector-url=REDACTED"}, true},
+		{"empty equals value is disabled", nul("pathpulse", "run", "--collector-url="),
+			[]string{"pathpulse", "run", "--collector-url="}, false},
+		{"empty separate value is disabled", nul("pathpulse", "--collector-url", "", "--window", "1h"),
+			[]string{"pathpulse", "--collector-url", "", "--window", "1h"}, false},
+		{"empty separate value as last argument is disabled", nul("pathpulse", "--collector-url", ""),
+			[]string{"pathpulse", "--collector-url", ""}, false},
+		{"flag without value is disabled", nul("pathpulse", "--collector-url"),
+			[]string{"pathpulse", "--collector-url"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, enabled := parseDaemonFlags(tt.cmdline)
+			if !reflect.DeepEqual(got, tt.want) || enabled != tt.wantEnabled {
+				t.Errorf("parseDaemonFlags = %q, %v; want %q, %v", got, enabled, tt.want, tt.wantEnabled)
+			}
+			for _, a := range got {
+				for _, secret := range []string{"pw", "abc", "user:", "tok@", "secret-without"} {
+					if strings.Contains(a, secret) {
+						t.Errorf("secret %q leaked in %q", secret, a)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRaceField(t *testing.T) {
+	mk := func(settings ...debug.BuildSetting) *debug.BuildInfo {
+		return &debug.BuildInfo{GoVersion: "go1.27.1", Settings: settings}
+	}
+	tests := []struct {
+		name     string
+		daemon   func(string) (*debug.BuildInfo, error)
+		wantRace string
+	}{
+		{"race build", func(string) (*debug.BuildInfo, error) {
+			return mk(debug.BuildSetting{Key: "-race", Value: "true"}), nil
+		}, "true"},
+		{"plain build", func(string) (*debug.BuildInfo, error) { return mk(), nil }, "false"},
+		{"unreadable", func(string) (*debug.BuildInfo, error) { return nil, fs.ErrNotExist }, "unknown"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			src := goodSources(fullFiles())
+			src.daemonBuildInfo = tt.daemon
+			p := collectProvenance(src, 42, nil, "", nil)
+			if p.DaemonBinary.Race != tt.wantRace {
+				t.Errorf("race = %q, want %q", p.DaemonBinary.Race, tt.wantRace)
+			}
+			data, err := json.Marshal(p.DaemonBinary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), `"race":"`+tt.wantRace+`"`) {
+				t.Errorf("serialized binary lacks an explicit race field: %s", data)
+			}
+		})
+	}
+	src := goodSources(fullFiles())
+	src.benchBuildInfo = func() (*debug.BuildInfo, bool) { return nil, false }
+	if p := collectProvenance(src, 42, nil, "", nil); p.BenchBinary.Race != "unknown" {
+		t.Errorf("bench race without build info = %q, want unknown", p.BenchBinary.Race)
+	}
+}
+
+func TestHostFailSoftAndPermissionMessage(t *testing.T) {
+	const sudoHint = "unavailable: permission denied (run pathpulse-bench with sudo)"
+	denied := fmt.Errorf("open: %w", fs.ErrPermission)
+	tests := []struct {
+		name  string
+		path  string
+		field func(h hostInfo) string
+	}{
+		{"mem total", memInfoPath, func(h hostInfo) string { return h.MemTotal }},
+		{"hypervisor", cpuInfoPath, func(h hostInfo) string { return h.Hypervisor }},
+		{"port range", ipLocalPortRangePath, func(h hostInfo) string { return h.IPLocalPortRange }},
+		{"tw reuse", tcpTWReusePath, func(h hostInfo) string { return h.TCPTWReuse }},
+		{"somaxconn", somaxconnPath, func(h hostInfo) string { return h.Somaxconn }},
+		{"preempt", preemptPath, func(h hostInfo) string { return h.PreemptMode }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name+" missing", func(t *testing.T) {
+			files := fullFiles()
+			delete(files, tt.path)
+			h := collectProvenance(goodSources(files), 42, nil, "", nil).Host
+			wantUnavailable(t, tt.name, tt.field(h))
+			if strings.Contains(tt.field(h), "sudo") {
+				t.Errorf("not-exist error mentions sudo: %q", tt.field(h))
+			}
+		})
+		t.Run(tt.name+" denied", func(t *testing.T) {
+			src := goodSources(fullFiles())
+			inner := src.readFile
+			src.readFile = func(name string) ([]byte, error) {
+				if name == tt.path {
+					return nil, denied
+				}
+				return inner(name)
+			}
+			h := collectProvenance(src, 42, nil, "", nil).Host
+			if got := tt.field(h); got != sudoHint {
+				t.Errorf("%s = %q, want %q", tt.name, got, sudoHint)
+			}
+		})
+	}
+
+	t.Run("daemon exe denied", func(t *testing.T) {
+		src := goodSources(fullFiles())
+		src.daemonBuildInfo = func(string) (*debug.BuildInfo, error) { return nil, denied }
+		if got := collectProvenance(src, 42, nil, "", nil).DaemonBinary.Unavailable; got != sudoHint {
+			t.Errorf("unavailable = %q, want %q", got, sudoHint)
+		}
+	})
+}
+
+func TestParseHypervisorAndMemTotal(t *testing.T) {
+	hv := []struct {
+		name, in string
+		want, ok bool
+	}{
+		{"set", "flags\t: fpu hypervisor lm\n", true, true},
+		{"unset", "flags\t: fpu lm\n", false, true},
+		{"substring is not the flag", "flags\t: fpu nothypervisor\n", false, true},
+		{"first flags line decides", "flags : a\nflags : hypervisor\n", false, true},
+		{"no flags line", "model name : x\n", false, false},
+		{"empty", "", false, false},
+	}
+	for _, tt := range hv {
+		got, ok := parseHypervisor(tt.in)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("parseHypervisor %s = %v, %v; want %v, %v", tt.name, got, ok, tt.want, tt.ok)
+		}
+	}
+	mem := []struct {
+		name, in, want string
+		ok             bool
+	}{
+		{"normal", "MemTotal:       16384000 kB\nMemFree: 1 kB\n", "16384000 kB", true},
+		{"other fields only", "MemFree: 1 kB\n", "", false},
+		{"empty value", "MemTotal:\n", "", false},
+		{"prefix key ignored", "MemTotalX: 5 kB\n", "", false},
+	}
+	for _, tt := range mem {
+		got, ok := parseMemTotal(tt.in)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("parseMemTotal %s = %q, %v; want %q, %v", tt.name, got, ok, tt.want, tt.ok)
 		}
 	}
 }

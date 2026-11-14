@@ -20,7 +20,8 @@ package main
 // failed insert can leave a connection reported under another process's
 // identity, and metadata_miss counts retransmits on any untracked socket on
 // the host. Both are reported as diagnostics; a nonzero insert_fail delta
-// fails the trial. The explanation counters are host-wide, so an explained
+// fails the trial, and so does any nonzero queue or edge-cardinality overflow.
+// The explanation counters are host-wide, so an explained
 // shortfall is an upper bound on what they account for, never a lower one.
 //
 // Observed counts above the dialed counts mean something else produced
@@ -119,6 +120,12 @@ type reconcileInput struct {
 	Recursion        recursionResult
 	DrainStable      bool
 	GeneratorDrained bool
+
+	// RefusedAddr and RefusedFraction are the plan: the closed-port
+	// destination and the share of dials aimed at it. Both are only used to
+	// detect plan deviations; RefusedFraction 0 means none are checked.
+	RefusedAddr     string
+	RefusedFraction float64
 }
 
 // destResidual is one destination's comparison. Each residual is expected
@@ -162,6 +169,22 @@ type reconcileResult struct {
 	OutcomeUnexplained int64       `json:"outcome_unexplained"`
 
 	NegativeResidual bool `json:"negative_residual"`
+
+	// PlanDeviations names where the trial did less than the plan claims: the
+	// "closed" port accepted connections, or no dial was refused although
+	// refused_fraction > 0. A deviating trial can still pass.
+	PlanDeviations []string `json:"plan_deviations"`
+
+	// HostWideExplanationEvents sums the raw explanation counter deltas
+	// (connect-path ring failures, outcome_dropped, queue overflow, edge
+	// overflow), floored at 0. They are host-wide, so this is not a count of
+	// this tool's own losses.
+	HostWideExplanationEvents int64 `json:"host_wide_explanation_events"`
+
+	// Exact is true only for a passing trial with every residual 0, every
+	// explanation counter 0 and no plan deviation: reconciled with nothing
+	// explained away.
+	Exact bool `json:"exact"`
 
 	Diagnostics reconcileDeltas `json:"diagnostics"`
 	Recursion   recursionResult `json:"recursion"`
@@ -246,6 +269,7 @@ func reconcile(in reconcileInput) reconcileResult {
 	add(res.NegativeResidual, "negative_residual_contamination")
 	add(d.WindowsCompleted != 0, "window_rotated")
 	add(d.QueueOverflow > 0, "queue_overflow_nonzero")
+	add(d.EdgeCardinalityOverflow > 0, "edge_cardinality_overflow_nonzero")
 	add(d.MetadataInsertFail != 0, "metadata_insert_fail_nonzero")
 	add(d.DecodeErrors != 0, "decode_errors")
 	add(d.RingReadErrors != 0, "ring_read_errors")
@@ -255,6 +279,27 @@ func reconcile(in reconcileInput) reconcileResult {
 	add(!in.DrainStable, "drain_unstable")
 	add(!in.GeneratorDrained, "generator_not_drained")
 	res.Pass = len(res.Blockers) == 0
+
+	res.PlanDeviations = []string{}
+	if in.RefusedAddr != "" {
+		refused := in.Dials[in.RefusedAddr]
+		if refused.Succeeded > 0 {
+			res.PlanDeviations = append(res.PlanDeviations, "closed_port_accepted_connections")
+		}
+		if in.RefusedFraction > 0 && refused.Errored == 0 {
+			res.PlanDeviations = append(res.PlanDeviations, "no_refusals_despite_refused_fraction")
+		}
+	}
+
+	res.HostWideExplanationEvents = floorZero(d.ConnectPathRingFailures) + floorZero(d.OutcomeDropped) + floorZero(d.QueueOverflow) + floorZero(d.EdgeCardinalityOverflow)
+	residualsZero := true
+	for _, r := range res.Destinations {
+		if r.AttemptsResidual != 0 || r.EstablishedResidual != 0 || r.FailedResidual != 0 {
+			residualsZero = false
+		}
+	}
+	countersZero := d.ConnectPathRingFailures == 0 && d.OutcomeDropped == 0 && d.QueueOverflow == 0 && d.EdgeCardinalityOverflow == 0
+	res.Exact = res.Pass && residualsZero && countersZero && len(res.PlanDeviations) == 0
 	return res
 }
 
@@ -364,6 +409,9 @@ type reconcileTrial struct {
 	UptimeSecondsPost uint64            `json:"uptime_seconds_post"`
 	MetricsPre        map[string]uint64 `json:"metrics_pre"`
 	MetricsPost       map[string]uint64 `json:"metrics_post"`
+
+	// Steal is the /proc/stat steal-time delta over the whole trial.
+	Steal stealResult `json:"steal"`
 }
 
 type reconcileReport struct {
@@ -380,7 +428,17 @@ type reconcileReport struct {
 	ScopeLimitations []string         `json:"scope_limitations"`
 	Trials           []reconcileTrial `json:"trials"`
 	TrialsPassed     int              `json:"trials_passed"`
-	Pass             bool             `json:"pass"`
+
+	// ExactTrials counts trials with exact true. Exact is true only if the
+	// report passed and every trial is exact. PlanDeviationTrials counts trials
+	// with a plan deviation; HostWideExplanationEvents sums the trials' counts.
+	// Summary is the one-line reading of these.
+	ExactTrials               int    `json:"exact_trials"`
+	Exact                     bool   `json:"exact"`
+	PlanDeviationTrials       int    `json:"plan_deviation_trials"`
+	HostWideExplanationEvents int64  `json:"host_wide_explanation_events"`
+	Summary                   string `json:"summary"`
+	Pass                      bool   `json:"pass"`
 }
 
 var reconcileScopeLimitations = []string{
@@ -388,7 +446,9 @@ var reconcileScopeLimitations = []string{
 	"Destinations are loopback IPv4 only: successes dial a listener inside the bench process, refusals dial a closed loopback port.",
 	"The bpf_* counters, including metadata_miss and the connect-path ring failure figure, are host-wide. Other processes' events can inflate an explanation, so an explained shortfall is an upper bound on what the drop counters account for.",
 	"Edges are matched by command name (comm), not PID, and only this tool's own comm is compared.",
-	"At this low rate go_queue_overflow must be 0; it is listed as an allowed explanation but any nonzero value fails the trial.",
+	"At this low rate go_queue_overflow and go_edge_cardinality_overflow must be 0; both are listed as allowed explanations but any nonzero value fails the trial. A host-wide edge overflow (for example from background processes filling the edge cap over a 1h window) would otherwise excuse a shortfall this tool did not cause.",
+	"A trial is exact only if every residual is 0 and every explanation counter is 0; plan_deviations marks trials whose closed port accepted connections or that saw no refusals despite refused_fraction > 0, and those are never exact.",
+	"steal is the /proc/stat steal delta over the whole trial; it is reported, not used to pass or fail.",
 	"Dials that fail at socket(2) never reach the connect hook; any such error fails the trial instead of being subtracted silently.",
 }
 
@@ -408,6 +468,7 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 	if err != nil {
 		return reconcileTrial{}, fmt.Errorf("T0: %w", err)
 	}
+	stealStart := readStealSample()
 	startedAt := time.Now()
 
 	dialer := newTrackedDialer(plan)
@@ -443,6 +504,7 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 	if err != nil {
 		return reconcileTrial{}, fmt.Errorf("T1: %w", err)
 	}
+	stealEnd := readStealSample()
 	m1, err := fetchMetrics(client, base)
 	if err != nil {
 		return reconcileTrial{}, fmt.Errorf("M1: %w", err)
@@ -471,16 +533,18 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 		UptimeSecondsPost: m1["uptime_seconds"],
 		MetricsPre:        m0,
 		MetricsPost:       m1,
+		Steal:             stealBetween(stealStart, stealEnd),
 	}
 	trial.TopWindowRotated = t0.Window.StartNS != 0 && t1.Window.StartNS != t0.Window.StartNS
 
 	if d.WindowsCompleted != 0 || trial.TopWindowRotated {
 		trial.reconcileResult = reconcileResult{
-			Valid:        false,
-			InvalidCause: fmt.Sprintf("aggregator window rotated during the trial (windows_completed delta %d, top window changed %v); run the daemon with --window 1h", d.WindowsCompleted, trial.TopWindowRotated),
-			Destinations: []destResidual{},
-			Diagnostics:  d,
-			Blockers:     []string{"window_rotated"},
+			Valid:          false,
+			InvalidCause:   fmt.Sprintf("aggregator window rotated during the trial (windows_completed delta %d, top window changed %v); run the daemon with --window 1h", d.WindowsCompleted, trial.TopWindowRotated),
+			Destinations:   []destResidual{},
+			PlanDeviations: []string{},
+			Diagnostics:    d,
+			Blockers:       []string{"window_rotated"},
 		}
 		return trial, nil
 	}
@@ -503,6 +567,11 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 // runReconcile runs cfg.Trials trials, checkpointing after each. The overall
 // result passes only if every trial does.
 func runReconcile(ctx context.Context, cfg reconcileConfig) (reconcileReport, error) {
+	if cfg.Out != "" {
+		if err := refuseExistingOutput(cfg.Out); err != nil {
+			return reconcileReport{}, err
+		}
+	}
 	runTrial := cfg.runTrial
 	if runTrial == nil {
 		runTrial = runReconcileTrial
@@ -556,6 +625,7 @@ func runReconcile(ctx context.Context, cfg reconcileConfig) (reconcileReport, er
 
 	report.Complete = true
 	report.Pass = report.TrialsPassed == cfg.Trials && len(report.Trials) == cfg.Trials
+	summarizeReconcile(&report)
 	report.Provenance.EndedAt = time.Now().UTC().Format(time.RFC3339)
 	if cfg.Out != "" {
 		if err := writeFinal(cfg.Out, report); err != nil {
@@ -661,4 +731,28 @@ func runReconcileCmd(ctx context.Context, args []string) error {
 		return fmt.Errorf("reconcile: %d of %d trials passed", report.TrialsPassed, cfg.Trials)
 	}
 	return nil
+}
+
+// summarizeReconcile fills the report's exactness fields from its trials.
+func summarizeReconcile(r *reconcileReport) {
+	r.ExactTrials, r.PlanDeviationTrials, r.HostWideExplanationEvents = 0, 0, 0
+	for _, t := range r.Trials {
+		if t.Exact {
+			r.ExactTrials++
+		}
+		if len(t.PlanDeviations) > 0 {
+			r.PlanDeviationTrials++
+		}
+		r.HostWideExplanationEvents += t.HostWideExplanationEvents
+	}
+	r.Exact = r.Pass && len(r.Trials) > 0 && r.ExactTrials == len(r.Trials)
+	switch {
+	case !r.Pass:
+		r.Summary = fmt.Sprintf("not reconciled: %d of %d trials passed", r.TrialsPassed, r.TrialsRequested)
+	case r.Exact:
+		r.Summary = fmt.Sprintf("reconciled exactly: %d of %d trials, no explanation counter moved", r.ExactTrials, len(r.Trials))
+	default:
+		r.Summary = fmt.Sprintf("reconciled with %d explained host-wide drops; %d of %d trials exact, %d with a plan deviation",
+			r.HostWideExplanationEvents, r.ExactTrials, len(r.Trials), r.PlanDeviationTrials)
+	}
 }

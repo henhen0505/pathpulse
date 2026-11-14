@@ -280,6 +280,10 @@ type runResult struct {
 	BPFKernelMemBytes   uint64 `json:"bpf_kernel_mem_bytes"`
 	BPFKernelMemSource  string `json:"bpf_kernel_mem_source"`
 	BPFKernelMemWarning string `json:"bpf_kernel_mem_warning,omitempty"`
+
+	// Steal is the /proc/stat steal-time delta over the measured steady phase,
+	// for excluding runs on a noisy host.
+	Steal stealResult `json:"steal"`
 }
 
 type ratePointResult struct {
@@ -357,6 +361,11 @@ const soleInitiatorAssumption = "This tool assumes it is the sole TCP initiator 
 	"means other traffic is contaminating the measurement (loss_status contaminated)."
 
 func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, error) {
+	if cfg.Out != "" {
+		if err := refuseExistingOutput(cfg.Out); err != nil {
+			return rateSweepReport{}, err
+		}
+	}
 	destKey := cfg.Target
 	runPoint := cfg.runPoint
 	if runPoint == nil {
@@ -532,6 +541,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 
 	attemptsAtStart, errsAtStart := gen.Snapshot()
+	stealStart := readStealSample()
 	gStartAt := time.Now()
 	sampler := newTopSampler(client, cfg.MetricsAddr, cfg.Steady, map[string]bool{destKey: true}, cfg.Comm)
 	if err := sampler.Prime(attemptsAtStart); err != nil {
@@ -620,6 +630,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 
 	attemptsAtEnd, errsAtEnd := gen.Snapshot()
+	stealEnd := readStealSample()
 	gEndAt := time.Now()
 	if err := sampler.Poll(attemptsAtEnd); err != nil {
 		return runResult{}, fmt.Errorf("final top sample: %w", err)
@@ -761,6 +772,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		BPFKernelMemBytes:              bpfBytes,
 		BPFKernelMemSource:             bpfSource,
 		BPFKernelMemWarning:            bpfWarning,
+		Steal:                          stealBetween(stealStart, stealEnd),
 	}, nil
 }
 

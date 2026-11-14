@@ -170,6 +170,11 @@ type incompleteCardinalityPoint struct {
 }
 
 func runCardinalitySweep(ctx context.Context, cfg cardinalitySweepConfig) (cardinalitySweepReport, error) {
+	if cfg.Out != "" {
+		if err := refuseExistingOutput(cfg.Out); err != nil {
+			return cardinalitySweepReport{}, err
+		}
+	}
 	runPoint := cfg.runPoint
 	if runPoint == nil {
 		runPoint = runCardinalityPoint

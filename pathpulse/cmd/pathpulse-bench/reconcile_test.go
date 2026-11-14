@@ -60,11 +60,12 @@ func TestReconcile(t *testing.T) {
 			wantAttemptShort: 2, wantAttemptExplain: 2,
 		},
 		{
-			name: "attempt shortfall explained by edge cardinality overflow",
+			name: "attempt shortfall explained by edge cardinality overflow still fails the trial",
 			mutate: func(in *reconcileInput) {
 				in.Observed[rcSucc] = destObserved{Attempts: 88, Established: 90}
 				in.Deltas.EdgeCardinalityOverflow = 2
 			},
+			wantBlockers:     []string{"edge_cardinality_overflow_nonzero"},
 			wantAttemptShort: 2, wantAttemptExplain: 2,
 		},
 		{
@@ -85,11 +86,12 @@ func TestReconcile(t *testing.T) {
 			wantOutcomeShort: 2,
 		},
 		{
-			name: "failed shortfall explained by edge cardinality overflow",
+			name: "failed shortfall explained by edge cardinality overflow still fails the trial",
 			mutate: func(in *reconcileInput) {
 				in.Observed[rcRef] = destObserved{Attempts: 10, Failed: 7}
 				in.Deltas.EdgeCardinalityOverflow = 3
 			},
+			wantBlockers:     []string{"edge_cardinality_overflow_nonzero"},
 			wantOutcomeShort: 3, wantAttemptExplain: 3,
 		},
 		{
