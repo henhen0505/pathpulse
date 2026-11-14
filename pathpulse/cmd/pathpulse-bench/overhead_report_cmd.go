@@ -1,0 +1,394 @@
+package main
+
+// overhead-report: turns complete `overhead` reports into the published
+// overhead verdict.
+//
+// The CPU verdict is the upper 95% bound of the system-wide, paired
+// agent-on minus agent-off difference in busy CPU from the fixed-load on-off
+// report. The throughput headline is the per-block percent change in
+// successes per second from the closed-load on-off report. Each on-off
+// report is paired with an A/A report run through the identical analysis; an
+// A/A interval that excludes 0 makes the result unpublishable.
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"math"
+	"os"
+	"strings"
+	"time"
+)
+
+// minPublishBlocks is the fewest valid on-off blocks a publishable result
+// may rest on.
+const minPublishBlocks = 8
+
+// Verdict codes.
+const (
+	verdictWithin       = "within_budget"
+	verdictExceeds      = "exceeds_budget"
+	verdictNoDiff       = "no_difference_resolved"
+	verdictInconclusive = "inconclusive"
+	verdictResolved     = "difference_resolved"
+)
+
+// cpuVerdict words the CPU result against the budget. The CI (lo, hi) cases,
+// in order:
+//   - lo > budget: exceeds budget.
+//   - the CI includes 0: "no difference resolved, at most hi", with "within
+//     budget" appended when hi is also below the budget. A resolved zero
+//     never reads as "no overhead".
+//   - hi < budget (the CI excludes 0): within budget.
+//   - otherwise the CI straddles the budget: inconclusive.
+func cpuVerdict(s pairedStats, budget float64) (code, text string) {
+	ci := fmt.Sprintf("mean %+.3f%% of one CPU, 95%% CI %+.3f to %+.3f", s.Mean, s.CILow, s.CIHigh)
+	switch {
+	case s.CILow > budget:
+		return verdictExceeds, fmt.Sprintf("exceeds budget of %g%% of one CPU: %s", budget, ci)
+	case s.includesZero():
+		t := fmt.Sprintf("no difference resolved, at most %.3f%% of one CPU (upper 95%% bound; %s)", s.CIHigh, ci)
+		if s.CIHigh < budget {
+			t += fmt.Sprintf("; within budget of %g%%", budget)
+		} else {
+			t += fmt.Sprintf("; the upper bound is not below the budget of %g%%, so within budget is not shown", budget)
+		}
+		return verdictNoDiff, t
+	case s.CIHigh < budget:
+		return verdictWithin, fmt.Sprintf("within budget of %g%% of one CPU: %s", budget, ci)
+	default:
+		return verdictInconclusive, fmt.Sprintf("inconclusive: the CI straddles the budget of %g%% of one CPU: %s", budget, ci)
+	}
+}
+
+func throughputVerdict(s pairedStats) (code, text string) {
+	t := fmt.Sprintf("mean %+.3f%%, 95%% CI %+.3f%% to %+.3f%%", s.Mean, s.CILow, s.CIHigh)
+	if s.includesZero() {
+		return verdictNoDiff, fmt.Sprintf("no difference resolved; the CI includes 0 and allows as low as %+.3f%%: %s", s.CILow, t)
+	}
+	return verdictResolved, "difference resolved: " + t
+}
+
+// headlineResult is one headline with its A/A control and publishability.
+type headlineResult struct {
+	Name                string         `json:"name"`
+	Unit                string         `json:"unit"`
+	Load                string         `json:"load"`
+	VerdictCode         string         `json:"verdict_code"`
+	VerdictText         string         `json:"verdict"`
+	BudgetPct           *float64       `json:"budget_pct,omitempty"`
+	WithinBudget        *bool          `json:"upper_bound_below_budget,omitempty"`
+	AAIncludesZero      bool           `json:"aa_ci_includes_zero"`
+	NoiseFloorHalfWidth float64        `json:"aa_noise_floor_ci95_half_width"`
+	Publishable         bool           `json:"publishable"`
+	Unpublishable       []string       `json:"unpublishable_reasons"`
+	OnOff               reportAnalysis `json:"on_off"`
+	AA                  reportAnalysis `json:"aa"`
+}
+
+type statsMethods struct {
+	TQuantile string `json:"t_quantile"`
+	PValue    string `json:"p_value"`
+	Pairing   string `json:"pairing"`
+}
+
+type overheadVerdict struct {
+	SchemaVersion int             `json:"schema_version"`
+	GeneratedAt   string          `json:"generated_at"`
+	Publishable   bool            `json:"publishable"`
+	Unpublishable []string        `json:"unpublishable_reasons"`
+	AllowDirty    bool            `json:"allow_dirty"`
+	DirtyFindings []string        `json:"dirty_findings_waived"`
+	BudgetPct     float64         `json:"budget_pct"`
+	Methods       statsMethods    `json:"statistics"`
+	CPUDelta      headlineResult  `json:"cpu_delta_at_fixed_load"`
+	Throughput    *headlineResult `json:"throughput_delta_at_saturation,omitempty"`
+}
+
+// gateReasons lists why a headline is not publishable, given the on-off and
+// A/A analyses. The refusal checks have already passed.
+func gateReasons(onoff, aa reportAnalysis) []string {
+	var out []string
+	if onoff.Valid < minPublishBlocks {
+		out = append(out, fmt.Sprintf("only %d valid on-off blocks, need at least %d", onoff.Valid, minPublishBlocks))
+	}
+	if !aa.Headline.Stats.includesZero() {
+		out = append(out, fmt.Sprintf("A/A control CI %+.3f to %+.3f excludes 0: the harness shows a difference between identical arms", aa.Headline.Stats.CILow, aa.Headline.Stats.CIHigh))
+	}
+	out = append(out, onoff.LossFailures...)
+	return out
+}
+
+func analyzePair(onoffIn, aaIn overheadInput, headline string) (reportAnalysis, reportAnalysis, error) {
+	on, err := analyzeOverheadReport(onoffIn, headline)
+	if err != nil {
+		return on, reportAnalysis{}, err
+	}
+	aa, err := analyzeOverheadReport(aaIn, headline)
+	return on, aa, err
+}
+
+// checkPair verifies the roles and load kind of an on-off/A-A pair.
+func checkPair(onoff, aa overheadInput, kind string) error {
+	if onoff.Rep.OverheadMode != overheadOnOff {
+		return fmt.Errorf("%s: overhead_mode is %q, want %q", onoff.Path, onoff.Rep.OverheadMode, overheadOnOff)
+	}
+	if aa.Rep.OverheadMode != overheadAA {
+		return fmt.Errorf("%s: overhead_mode is %q, want %q", aa.Path, aa.Rep.OverheadMode, overheadAA)
+	}
+	for _, in := range []overheadInput{onoff, aa} {
+		if !strings.HasPrefix(in.Rep.Load, kind+":") {
+			return fmt.Errorf("%s: load %q is not a %s load", in.Path, in.Rep.Load, kind)
+		}
+	}
+	return nil
+}
+
+// buildOverheadVerdict refuses, analyzes and judges. closedOnOff and closedAA
+// are both nil or both set.
+func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, budget float64, allowDirty bool) (overheadVerdict, error) {
+	if math.IsNaN(budget) || math.IsInf(budget, 0) || budget <= 0 {
+		return overheadVerdict{}, fmt.Errorf("--budget-pct %v must be positive", budget)
+	}
+	if (closedOnOff == nil) != (closedAA == nil) {
+		return overheadVerdict{}, errors.New("--closed-onoff and --closed-aa must be given together")
+	}
+	if err := checkPair(fixedOnOff, fixedAA, loadFixed); err != nil {
+		return overheadVerdict{}, err
+	}
+	pairs := [][2]overheadInput{{fixedOnOff, fixedAA}}
+	if closedOnOff != nil {
+		if err := checkPair(*closedOnOff, *closedAA, loadClosed); err != nil {
+			return overheadVerdict{}, err
+		}
+		pairs = append(pairs, [2]overheadInput{*closedOnOff, *closedAA})
+	}
+
+	var refusals, dirty []string
+	for _, p := range pairs {
+		for _, in := range p {
+			h, d := inputRefusals(in)
+			for _, r := range h {
+				refusals = append(refusals, in.Path+": "+r)
+			}
+			for _, r := range d {
+				dirty = append(dirty, in.Path+": "+r)
+			}
+		}
+		for _, r := range pairMismatches(p[0], p[1]) {
+			refusals = append(refusals, fmt.Sprintf("%s vs %s: %s", p[0].Path, p[1].Path, r))
+		}
+	}
+	if !allowDirty {
+		refusals = append(refusals, dirty...)
+	}
+	if len(refusals) > 0 {
+		return overheadVerdict{}, fmt.Errorf("refusing to analyze:\n  %s", strings.Join(refusals, "\n  "))
+	}
+
+	v := overheadVerdict{
+		SchemaVersion: 1,
+		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
+		AllowDirty:    allowDirty,
+		DirtyFindings: []string{},
+		BudgetPct:     budget,
+		Methods: statsMethods{
+			TQuantile: tMethod,
+			PValue:    fmt.Sprintf("exact two-sided sign-flip randomization test on |sum of differences|, all 2^n sign patterns, n <= %d (more valid blocks is an error)", maxSignFlipN),
+			Pairing:   "the two arms of each valid block; excluded and invalid blocks are counted and listed, never used",
+		},
+		Unpublishable: []string{},
+	}
+	if allowDirty {
+		v.DirtyFindings = dirty
+		v.Unpublishable = append(v.Unpublishable, "--allow-dirty was given: local testing only, never publishable")
+	}
+
+	on, aa, err := analyzePair(fixedOnOff, fixedAA, seriesBusyDelta)
+	if err != nil {
+		return overheadVerdict{}, err
+	}
+	cpu := headlineResult{
+		Name: "CPU delta at 1000/s (fixed load)", Unit: "% of one CPU, agent-on minus agent-off, system-wide",
+		Load: on.Load, BudgetPct: &budget, OnOff: on, AA: aa,
+	}
+	cpu.VerdictCode, cpu.VerdictText = cpuVerdict(on.Headline.Stats, budget)
+	below := on.Headline.Stats.CIHigh < budget
+	cpu.WithinBudget = &below
+	fillHeadline(&cpu)
+	v.CPUDelta = cpu
+
+	if closedOnOff != nil {
+		on, aa, err := analyzePair(*closedOnOff, *closedAA, seriesSuccessChange)
+		if err != nil {
+			return overheadVerdict{}, err
+		}
+		tp := headlineResult{
+			Name: "Throughput delta at saturation (closed load)", Unit: "% change in successes per second, agent-on vs agent-off",
+			Load: on.Load, OnOff: on, AA: aa,
+		}
+		tp.VerdictCode, tp.VerdictText = throughputVerdict(on.Headline.Stats)
+		fillHeadline(&tp)
+		v.Throughput = &tp
+	}
+
+	v.Publishable = len(v.Unpublishable) == 0 && len(v.CPUDelta.Unpublishable) == 0 &&
+		(v.Throughput == nil || len(v.Throughput.Unpublishable) == 0)
+	return v, nil
+}
+
+func fillHeadline(h *headlineResult) {
+	h.AAIncludesZero = h.AA.Headline.Stats.includesZero()
+	h.NoiseFloorHalfWidth = h.AA.Headline.Stats.HalfWidth
+	h.Unpublishable = gateReasons(h.OnOff, h.AA)
+	h.Publishable = len(h.Unpublishable) == 0
+}
+
+func (v overheadVerdict) summary() string {
+	var b strings.Builder
+	p := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
+
+	p("OVERHEAD VERDICT\n\n")
+	p("%s\n  %s\n", v.CPUDelta.Name, v.CPUDelta.VerdictText)
+	p("  n=%d valid blocks, p=%.4g (sign-flip)\n", v.CPUDelta.OnOff.Headline.Stats.N, *v.CPUDelta.OnOff.Headline.Stats.PValue)
+	if v.Throughput != nil {
+		s := v.Throughput.OnOff.Headline.Stats
+		p("\n%s\n  %s\n  n=%d valid blocks, p=%.4g (sign-flip)\n", v.Throughput.Name, v.Throughput.VerdictText, s.N, *s.PValue)
+	} else {
+		p("\n%s: not analyzed (no closed-load reports given)\n", "Throughput delta at saturation (closed load)")
+	}
+
+	p("\nPUBLISHABLE: %v\n", v.Publishable)
+	if !v.Publishable {
+		p("*** NOT PUBLISHABLE ***\n")
+		for _, r := range v.Unpublishable {
+			p("  - %s\n", r)
+		}
+		for _, h := range v.headlines() {
+			for _, r := range h.Unpublishable {
+				p("  - [%s] %s\n", h.Load, r)
+			}
+		}
+	}
+	for _, r := range v.DirtyFindings {
+		p("  waived by --allow-dirty: %s\n", r)
+	}
+
+	for _, h := range v.headlines() {
+		p("\n== %s (%s) ==\n", h.Name, h.Load)
+		a := h.AA.Headline.Stats
+		p("A/A control: mean %+.4f, 95%% CI %+.4f to %+.4f, includes 0: %v\n", a.Mean, a.CILow, a.CIHigh, h.AAIncludesZero)
+		if !h.AAIncludesZero {
+			p("*** A/A CI EXCLUDES 0: THE HARNESS FINDS A DIFFERENCE BETWEEN IDENTICAL ARMS; NOT PUBLISHABLE ***\n")
+		}
+		p("A/A noise floor (CI half-width): %.4f %s\n", h.NoiseFloorHalfWidth, h.OnOff.Headline.Unit)
+		writeAnalysis(&b, "on-off", h.OnOff)
+		writeAnalysis(&b, "A/A", h.AA)
+	}
+	p("\nStatistics: t quantile: %s\n", tMethod)
+	return b.String()
+}
+
+func (v overheadVerdict) headlines() []headlineResult {
+	out := []headlineResult{v.CPUDelta}
+	if v.Throughput != nil {
+		out = append(out, *v.Throughput)
+	}
+	return out
+}
+
+func writeAnalysis(b *strings.Builder, role string, a reportAnalysis) {
+	p := func(format string, args ...any) { fmt.Fprintf(b, format, args...) }
+	p("\n[%s] %s  blocks: %d requested, %d valid, %d excluded for steal, %d invalid (steal limit %v%%)\n",
+		role, a.Path, a.Requested, a.Valid, a.ExcludedSteal, a.Invalid, a.StealLimitPct)
+	for _, e := range a.Excluded {
+		p("  excluded block %d (%s): %s\n", e.Block, e.Status, e.Reason)
+	}
+	s := a.Headline.Stats
+	p("  %s [%s]: mean %+.4f, sd %.4f, n %d, 95%% CI %+.4f to %+.4f (t %.4f, df %d), sign-flip p %.4g\n",
+		a.Headline.Name, a.Headline.Unit, s.Mean, s.SD, s.N, s.CILow, s.CIHigh, s.TCrit, s.DF, *s.PValue)
+	for _, c := range a.Components {
+		cs := c.Stats
+		p("  component %s [%s]: mean %+.4f, sd %.4f, 95%% CI %+.4f to %+.4f\n", c.Name, c.Unit, cs.Mean, cs.SD, cs.CILow, cs.CIHigh)
+	}
+	if m := a.Memory; m != nil {
+		p("  memory (max over %d fresh daemons): VmHWM %.2f MiB (target 75 MiB: %s), VmRSS %.2f MiB, BPF maps %.2f MiB (source: %s)\n",
+			m.Blocks, mib(m.MaxVmHWMBytes), passFail(m.HWMWithinTarget), mib(m.MaxVmRSSBytes), mib(m.MaxBPFMemBytes), strings.Join(m.BPFMemSources, ", "))
+	}
+	for _, w := range a.Warnings {
+		p("  WARNING %s\n", w)
+	}
+	for _, f := range a.LossFailures {
+		p("  LOSS GATE FAILED %s\n", f)
+	}
+	p("  raw pairs (test = %s, ref = %s):\n", a.TestLabel, a.RefLabel)
+	for _, r := range a.Pairs {
+		p("    block %d order %v: busy %.4f vs %.4f (delta %+.4f), successes/s %.1f vs %.1f (%+.3f%%), agent %.4f, remainder %+.4f vs %+.4f, cpu us/conn %.2f vs %.2f\n",
+			r.Block, r.Order, r.TestBusyPct, r.RefBusyPct, r.BusyPctDelta, r.TestSuccPerSec, r.RefSuccPerSec, r.SuccPctChange,
+			r.TestAgentPct, r.TestRemainder, r.RefRemainder, r.TestCPUUsPerOK, r.RefCPUUsPerOK)
+	}
+}
+
+func mib(b uint64) float64 { return float64(b) / (1 << 20) }
+
+func passFail(ok bool) string {
+	if ok {
+		return "within"
+	}
+	return "EXCEEDED"
+}
+
+func runOverheadReportCmd(args []string) error {
+	flags := flag.NewFlagSet("overhead-report", flag.ContinueOnError)
+	onoff := flags.String("onoff", "", "fixed-load on-off overhead report (required)")
+	aa := flags.String("aa", "", "fixed-load A/A overhead report (required)")
+	closedOnOff := flags.String("closed-onoff", "", "closed-load on-off overhead report")
+	closedAA := flags.String("closed-aa", "", "closed-load A/A overhead report")
+	budget := flags.Float64("budget-pct", 3, "CPU budget, percent of one CPU")
+	allowDirty := flags.Bool("allow-dirty", false, "accept unstamped or modified builds for local testing; the output is then never publishable")
+	out := flags.String("out", "", "output verdict JSON path (required)")
+	const usage = "usage: pathpulse-bench overhead-report --onoff fixed.json --aa fixed-aa.json [--closed-onoff closed.json --closed-aa closed-aa.json] [--budget-pct 3] [--allow-dirty] --out verdict.json"
+	if err := flags.Parse(args); err != nil {
+		return fmt.Errorf("%s: %w", usage, err)
+	}
+	if flags.NArg() != 0 || *onoff == "" || *aa == "" || *out == "" {
+		return errors.New(usage)
+	}
+	if (*closedOnOff == "") != (*closedAA == "") {
+		return fmt.Errorf("--closed-onoff and --closed-aa must be given together: %s", usage)
+	}
+	if err := refuseExistingOutput(*out); err != nil {
+		return err
+	}
+	load := func(path string) (overheadInput, error) { return loadOverheadInput(path) }
+	fo, err := load(*onoff)
+	if err != nil {
+		return err
+	}
+	fa, err := load(*aa)
+	if err != nil {
+		return err
+	}
+	var co, ca *overheadInput
+	if *closedOnOff != "" {
+		x, err := load(*closedOnOff)
+		if err != nil {
+			return err
+		}
+		y, err := load(*closedAA)
+		if err != nil {
+			return err
+		}
+		co, ca = &x, &y
+	}
+	v, err := buildOverheadVerdict(fo, fa, co, ca, *budget, *allowDirty)
+	if err != nil {
+		return err
+	}
+	if err := writeJSONAtomic(*out, v); err != nil {
+		return err
+	}
+	fmt.Print(v.summary())
+	fmt.Fprintf(os.Stderr, "pathpulse-bench: wrote %s (publishable: %v)\n", *out, v.Publishable)
+	return nil
+}
