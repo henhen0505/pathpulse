@@ -50,6 +50,9 @@ const (
 	blockValid         = "valid"
 	blockExcludedSteal = "excluded_steal"
 	blockInvalid       = "invalid"
+	// blockExcludedEnvironment is a block whose every reason is the
+	// environment's: it is counted and listed, never paired.
+	blockExcludedEnvironment = "excluded_environment"
 )
 
 type overheadConfig struct {
@@ -215,13 +218,13 @@ type onArmResult struct {
 // armResult is one arm. The numeric measurement fields are nil when the arm
 // is invalid before they could be measured.
 type armResult struct {
-	Label           string       `json:"label"`
-	Position        int          `json:"position_in_block"`
-	AgentPresent    bool         `json:"agent_present"`
-	AgentProvenance string       `json:"agent_provenance"`
-	InvalidReasons  []string     `json:"invalid_reasons"`
-	Settle          settleResult `json:"settle"`
-	TWEnd           *uint64      `json:"tw_end"`
+	Label           string          `json:"label"`
+	Position        int             `json:"position_in_block"`
+	AgentPresent    bool            `json:"agent_present"`
+	AgentProvenance string          `json:"agent_provenance"`
+	InvalidReasons  []invalidReason `json:"invalid_reasons"`
+	Settle          settleResult    `json:"settle"`
+	TWEnd           *uint64         `json:"tw_end"`
 
 	WindowSeconds       float64  `json:"window_seconds"`
 	System              *sysCPU  `json:"system_cpu"`
@@ -243,8 +246,8 @@ type armResult struct {
 	Agent               *onArmResult `json:"agent,omitempty"`
 }
 
-func (a *armResult) invalidate(format string, args ...any) {
-	a.InvalidReasons = append(a.InvalidReasons, fmt.Sprintf(format, args...))
+func (a *armResult) invalidate(code, format string, args ...any) {
+	a.InvalidReasons = append(a.InvalidReasons, newInvalidReason(code, a, format, args...))
 }
 
 func binaryInfoFor(read func(string) (*debug.BuildInfo, error), path string) binaryInfo {
@@ -269,7 +272,7 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		Label:          label,
 		Position:       position,
 		AgentPresent:   withAgent,
-		InvalidReasons: []string{},
+		InvalidReasons: []invalidReason{},
 	}
 	if withAgent {
 		arm.AgentProvenance = "agent present; daemon build info under agent.daemon_binary"
@@ -282,21 +285,21 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	}
 	// ctxFail turns a failure into the fatal context error when the run was
 	// canceled, and records it against the block otherwise.
-	ctxFail := func(format string, args ...any) (armResult, error) {
+	ctxFail := func(code, format string, args ...any) (armResult, error) {
 		if err := ctx.Err(); err != nil {
 			return arm, err
 		}
-		arm.invalidate(format, args...)
+		arm.invalidate(code, format, args...)
 		return arm, nil
 	}
 
 	settle, err := settleTW(ctx, env.readFile, cfg.SettleTW, cfg.SettleMax, env.sleep)
 	if err != nil {
-		return ctxFail("settle: %v", err)
+		return ctxFail(codeSettleRead, "%v", err)
 	}
 	arm.Settle = settle
 	if settle.TimedOut {
-		return ctxFail("settle_limit: tw %d still above %d after %v", settle.TWStart, cfg.SettleTW, cfg.SettleMax)
+		return ctxFail(codeSettleLimit, "tw %d still above %d after %v", settle.TWStart, cfg.SettleTW, cfg.SettleMax)
 	}
 
 	var (
@@ -308,12 +311,12 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	if withAgent {
 		dir, err := env.tempDir()
 		if err != nil {
-			return ctxFail("temp dir: %v", err)
+			return ctxFail(codeTempDir, "%v", err)
 		}
 		defer func() { _ = os.RemoveAll(dir) }()
 		addr, err := env.freeAddr()
 		if err != nil {
-			return ctxFail("%v", err)
+			return ctxFail(codeFreeAddr, "%v", err)
 		}
 		spec = daemonSpec{
 			Bin:          cfg.AgentBin,
@@ -326,25 +329,25 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		}
 		base = "http://" + addr
 		if handle, err = env.start(spec); err != nil {
-			return ctxFail("daemon_start: %v", err)
+			return ctxFail(codeDaemonStart, "%v", err)
 		}
 		defer handle.Kill()
 		if err := waitReady(ctx, env.client, base, handle.Exited(), readyLimit, env.sleep); err != nil {
-			return ctxFail("daemon_start: %v", err)
+			return ctxFail(codeDaemonStart, "%v", err)
 		}
 		if m0, err = env.identityOK(env.client, base, handle.PID(), env.clkTck); err != nil {
-			return ctxFail("daemon_identity: %v", err)
+			return ctxFail(codeDaemonIdentity, "%v", err)
 		}
 	}
 
 	target, stopTarget, err := startSelfTargetIPs(max(cfg.Load.NumIPs, 1))
 	if err != nil {
-		return ctxFail("self-target listener: %v", err)
+		return ctxFail(codeListener, "self-target listener: %v", err)
 	}
 	defer func() { _ = stopTarget() }()
 	load, err := env.newLoad(cfg.Load, target)
 	if err != nil {
-		return ctxFail("load: %v", err)
+		return ctxFail(codeLoadCreate, "%v", err)
 	}
 	stopLoad := load.Start(ctx)
 	defer stopLoad()
@@ -362,41 +365,44 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	}
 	// read takes one window edge in a fixed order: /proc/stat, this
 	// process, the agent, then the generator counts.
-	read := func() (edge, error) {
+	read := func() (edge, string, error) {
 		e := edge{at: time.Now()}
 		var err error
 		if e.sys, err = env.sysStat(); err != nil {
-			return e, fmt.Errorf("/proc/stat: %w", err)
+			return e, codeWindowReadSystem, fmt.Errorf("/proc/stat: %w", err)
 		}
 		if e.self, err = env.selfStat(); err != nil {
-			return e, err
+			return e, codeWindowReadSelf, err
 		}
 		if withAgent {
 			if e.agent, err = env.pidStat(handle.PID()); err != nil {
-				return e, err
+				return e, codeWindowReadAgent, err
 			}
 		}
 		e.counts = load.Snapshot()
-		return e, nil
+		return e, "", nil
 	}
-	e0, err := read()
+	e0, code, err := read()
 	if err != nil {
-		return ctxFail("window start: %v", err)
+		return ctxFail(code, "window start: %v", err)
 	}
 	if err := env.sleep(ctx, cfg.Steady); err != nil {
 		return arm, err
 	}
-	e1, err := read()
+	e1, code, err := read()
 	if err != nil {
-		return ctxFail("window end: %v", err)
+		return ctxFail(code, "window end: %v", err)
 	}
 
 	stopLoad()
 	arm.LoadDrained = load.Wait(dialWaitLimit)
+	if !arm.LoadDrained {
+		arm.invalidate(codeLoadNotDrained, "the load generator had not drained after %v", dialWaitLimit)
+	}
 	final := load.Snapshot()
 	arm.TotalAttempts, arm.TotalPreconnectErrors = final.Attempts, final.Preconnect
 	if tw, err := readSockstatTW(env.readFile); err != nil {
-		arm.invalidate("tw_end: %v", err)
+		arm.invalidate(codeTWEndRead, "%v", err)
 	} else {
 		arm.TWEnd = &tw
 	}
@@ -412,7 +418,7 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 			if ctx.Err() != nil {
 				return arm, ctx.Err()
 			}
-			arm.invalidate("agent_appeared: %v", err)
+			arm.invalidate(codeAgentAppeared, "%v", err)
 		} else {
 			arm.AgentAbsentVerified = true
 		}
@@ -425,7 +431,7 @@ func (a *armResult) measure(env *overheadEnv, cfg overheadConfig, t0, t1 time.Ti
 	elapsed := t1.Sub(t0)
 	sys, err := computeSysCPU(sys0, sys1, elapsed, env.clkTck)
 	if err != nil {
-		a.invalidate("system_cpu: %v", err)
+		a.invalidate(codeSystemCPU, "%v", err)
 		return
 	}
 	a.System = &sys
@@ -437,18 +443,18 @@ func (a *armResult) measure(env *overheadEnv, cfg overheadConfig, t0, t1 time.Ti
 	}
 	proc, err := computeProcCPU(sys, self0, self1, ap0, ap1, env.clkTck)
 	if err != nil {
-		a.invalidate("process_cpu: %v", err)
+		a.invalidate(codeProcessCPU, "%v", err)
 	} else {
 		a.Process = &proc
 	}
 
 	if c1.Attempts < c0.Attempts || c1.Errors < c0.Errors || c1.Preconnect < c0.Preconnect {
-		a.invalidate("generator counts went down across the window")
+		a.invalidate(codeGeneratorCountsDecreased, "generator counts went down across the window")
 		return
 	}
 	attempts, errs, pre := c1.Attempts-c0.Attempts, c1.Errors-c0.Errors, c1.Preconnect-c0.Preconnect
 	if errs > attempts || pre > errs {
-		a.invalidate("generator window counts inconsistent: attempts %d, errors %d, pre-connect %d", attempts, errs, pre)
+		a.invalidate(codeGeneratorCountsInconsistent, "attempts %d, errors %d, pre-connect %d", attempts, errs, pre)
 		return
 	}
 	a.WindowAttempts, a.WindowSuccesses = attempts, attempts-errs
@@ -457,7 +463,7 @@ func (a *armResult) measure(env *overheadEnv, cfg overheadConfig, t0, t1 time.Ti
 	a.SuccessesPerSec = float64(a.WindowSuccesses) / a.WindowSeconds
 	us, err := cpuMicrosPerSuccess(sys.BusyJiffies, env.clkTck, int64(a.WindowSuccesses))
 	if err != nil {
-		a.invalidate("cpu_us_per_success: %v", err)
+		a.invalidate(codeCPUUsPerSuccess, "%v", err)
 		return
 	}
 	a.CPUMicrosPerSuccess = &us
@@ -482,20 +488,20 @@ func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemo
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		a.invalidate("drain: %v", err)
+		a.invalidate(codeDrainError, "%v", err)
 	} else {
 		on.DrainStable = stable
 		if !stable {
-			a.invalidate("drain_unstable: the daemon's counters were still moving at the drain limit")
+			a.invalidate(codeDrainUnstable, "the daemon's counters were still moving at the drain limit")
 		}
 		if m1, err = fetchMetrics(env.client, base); err != nil {
-			a.invalidate("post metrics: %v", err)
+			a.invalidate(codePostMetrics, "%v", err)
 		}
 	}
 	on.MetricsPost = m1
 
 	if mem, err := env.status(handle.PID()); err != nil {
-		a.invalidate("vm_rss: %v", err)
+		a.invalidate(codeVMStatusRead, "%v", err)
 	} else {
 		on.VmRSSBytes, on.VmHWMBytes = mem.VmRSSBytes, mem.VmHWMBytes
 	}
@@ -503,7 +509,7 @@ func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemo
 
 	if err := handle.Stop(daemonStopLimit); err != nil {
 		on.ExitError = err.Error()
-		a.invalidate("daemon_unclean_exit: %v", err)
+		a.invalidate(codeDaemonUncleanExit, "%v", err)
 	} else {
 		on.ExitClean = true
 	}
@@ -514,16 +520,16 @@ func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemo
 	on.Recursion = computeRecursion(m0, m1)
 	t, err := computeTreatment(m0, m1, a.TotalAttempts, a.TotalPreconnectErrors)
 	if err != nil {
-		a.invalidate("treatment_check: %v", err)
+		a.invalidate(codeTreatmentCheckError, "%v", err)
 		return nil
 	}
 	on.Treatment = &t
 	if !t.Pass {
-		a.invalidate("treatment_check_failed: %s", t.Reason)
+		a.invalidate(codeTreatmentCheckFailed, "%s", t.Reason)
 	}
 	loss, err := computeLoss(m0, m1, m0, m1, a.TotalAttempts, a.TotalPreconnectErrors)
 	if err != nil {
-		a.invalidate("loss: %v", err)
+		a.invalidate(codeLossCompute, "%v", err)
 		return nil
 	}
 	on.Loss = &armLoss{
@@ -543,11 +549,14 @@ func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemo
 // overheadBlock is one randomized-order pair of arms. Arms are in the order
 // they ran; pair them by label.
 type overheadBlock struct {
-	Index  int         `json:"index"`
-	Order  []string    `json:"order"`
-	Status string      `json:"status"`
-	Reason string      `json:"reason,omitempty"`
-	Arms   []armResult `json:"arms"`
+	Index  int      `json:"index"`
+	Order  []string `json:"order"`
+	Status string   `json:"status"`
+	Reason string   `json:"reason,omitempty"`
+	// InvalidReasons is the union of the arms' reasons and the block-level
+	// closed-loop gate reasons.
+	InvalidReasons []invalidReason `json:"invalid_reasons"`
+	Arms           []armResult     `json:"arms"`
 }
 
 // armLabels returns the two arm labels for a mode, in canonical order.
@@ -574,12 +583,37 @@ func blockOrders(mode string, blocks int, seed int64) [][2]string {
 	return out
 }
 
-// classifyBlock decides a block's status from its arms. Invalid arms take
-// precedence; then steal over the limit in either arm excludes both.
-func classifyBlock(arms []armResult, limitPct float64) (status, reason string) {
+// armReasons is the union of the arms' reasons, in arm order.
+func armReasons(arms []armResult) []invalidReason {
+	out := []invalidReason{}
 	for _, a := range arms {
-		if len(a.InvalidReasons) > 0 {
-			return blockInvalid, fmt.Sprintf("arm %s: %s", a.Label, strings.Join(a.InvalidReasons, "; "))
+		out = append(out, a.InvalidReasons...)
+	}
+	return out
+}
+
+// joinReasons renders reasons for a block's human-readable reason.
+func joinReasons(reasons []invalidReason) string {
+	parts := make([]string, len(reasons))
+	for i, r := range reasons {
+		parts[i] = r.String()
+	}
+	return strings.Join(parts, "; ")
+}
+
+// classifyBlock decides a block's status from its arms' reasons.
+func classifyBlock(arms []armResult, limitPct float64) (status, reason string) {
+	return classifyReasons(armReasons(arms), arms, limitPct)
+}
+
+// classifyReasons decides a block's status from its reasons. Any agent or
+// harness reason makes the block invalid. Otherwise steal over the limit in
+// either arm excludes both; otherwise a block whose reasons are all the
+// environment's is excluded_environment.
+func classifyReasons(reasons []invalidReason, arms []armResult, limitPct float64) (status, reason string) {
+	for _, r := range reasons {
+		if r.Cause != causeEnvironment {
+			return blockInvalid, joinReasons(reasons)
 		}
 	}
 	var over []string
@@ -591,6 +625,9 @@ func classifyBlock(arms []armResult, limitPct float64) (status, reason string) {
 	if len(over) > 0 {
 		return blockExcludedSteal, fmt.Sprintf("%s exceeds --steal-limit-pct %v; both arms excluded", strings.Join(over, ", "), limitPct)
 	}
+	if len(reasons) > 0 {
+		return blockExcludedEnvironment, joinReasons(reasons)
+	}
 	return blockValid, ""
 }
 
@@ -600,14 +637,15 @@ func classifyBlock(arms []armResult, limitPct float64) (status, reason string) {
 // --max-connect-error-frac of the attempts. A load that left the CPU idle, or
 // that ran out of ports, does not show what the agent costs at saturation.
 // It returns the reasons, empty when the block counts.
-func closedLoopValidity(arms []armResult, cfg overheadConfig) []string {
-	var out []string
-	for _, a := range arms {
+func closedLoopValidity(arms []armResult, cfg overheadConfig) []invalidReason {
+	var out []invalidReason
+	for i := range arms {
+		a := &arms[i]
 		if !a.AgentPresent && a.System != nil && a.System.IdlePctOfTotal >= cfg.MaxIdlePct {
-			out = append(out, fmt.Sprintf("not saturated: %s-arm idle %.1f%% is not below --max-idle-pct %v", a.Label, a.System.IdlePctOfTotal, cfg.MaxIdlePct))
+			out = append(out, newInvalidReason(codeNotSaturated, a, "%s-arm idle %.1f%% is not below --max-idle-pct %v", a.Label, a.System.IdlePctOfTotal, cfg.MaxIdlePct))
 		}
 		if f := a.errorFraction(); f > cfg.MaxConnectErrFrac {
-			out = append(out, fmt.Sprintf("connect errors %.1f%% in arm %s exceed --max-connect-error-frac %v (port exhaustion?)", 100*f, a.Label, cfg.MaxConnectErrFrac))
+			out = append(out, newInvalidReason(codeDialErrors, a, "connect errors %.1f%% in arm %s exceed --max-connect-error-frac %v (port exhaustion?)", 100*f, a.Label, cfg.MaxConnectErrFrac))
 		}
 	}
 	return out
@@ -623,7 +661,7 @@ func (a *armResult) errorFraction() float64 {
 }
 
 func runBlock(ctx context.Context, env *overheadEnv, cfg overheadConfig, idx int, order [2]string) (overheadBlock, error) {
-	b := overheadBlock{Index: idx, Order: order[:], Arms: []armResult{}}
+	b := overheadBlock{Index: idx, Order: order[:], Arms: []armResult{}, InvalidReasons: []invalidReason{}}
 	for pos, label := range order {
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: overhead block %d/%d arm %s\n", idx+1, cfg.Blocks, label)
 		arm, err := runArm(ctx, env, cfg, idx, pos, label)
@@ -635,20 +673,20 @@ func runBlock(ctx context.Context, env *overheadEnv, cfg overheadConfig, idx int
 			break
 		}
 	}
-	b.Status, b.Reason = classifyBlock(b.Arms, cfg.StealLimitPct)
-	if b.Status == blockInvalid && len(b.Arms) < len(order) {
-		b.Reason += fmt.Sprintf("; arm %s not run", order[len(b.Arms)])
+	b.InvalidReasons = armReasons(b.Arms)
+	if cfg.Load.Kind == loadClosed {
+		b.InvalidReasons = append(b.InvalidReasons, closedLoopValidity(b.Arms, cfg)...)
 	}
-	if b.Status != blockInvalid && cfg.Load.Kind == loadClosed {
-		if reasons := closedLoopValidity(b.Arms, cfg); len(reasons) > 0 {
-			b.Status, b.Reason = blockInvalid, strings.Join(reasons, "; ")
-		}
+	b.Status, b.Reason = classifyReasons(b.InvalidReasons, b.Arms, cfg.StealLimitPct)
+	if (b.Status == blockInvalid || b.Status == blockExcludedEnvironment) && len(b.Arms) < len(order) {
+		b.Reason += fmt.Sprintf("; arm %s not run", order[len(b.Arms)])
 	}
 	return b, nil
 }
 
 type overheadReport struct {
 	reportHeader
+	SchemaVersion  int             `json:"schema_version"`
 	Mode           string          `json:"mode"`
 	OverheadMode   string          `json:"overhead_mode"`
 	Load           string          `json:"load"`
@@ -660,6 +698,7 @@ type overheadReport struct {
 	Requested      int             `json:"blocks_requested"`
 	BlocksValid    int             `json:"blocks_valid"`
 	BlocksExcluded int             `json:"blocks_excluded_steal"`
+	BlocksExclEnv  int             `json:"blocks_excluded_environment"`
 	BlocksInvalid  int             `json:"blocks_invalid"`
 	Blocks         []overheadBlock `json:"blocks"`
 	// IncompleteBlock holds the arms completed in the block a fatal error
@@ -672,13 +711,15 @@ type overheadReport struct {
 }
 
 func (r *overheadReport) tally() {
-	r.BlocksValid, r.BlocksExcluded, r.BlocksInvalid = 0, 0, 0
+	r.BlocksValid, r.BlocksExcluded, r.BlocksExclEnv, r.BlocksInvalid = 0, 0, 0, 0
 	for _, b := range r.Blocks {
 		switch b.Status {
 		case blockValid:
 			r.BlocksValid++
 		case blockExcludedSteal:
 			r.BlocksExcluded++
+		case blockExcludedEnvironment:
+			r.BlocksExclEnv++
 		default:
 			r.BlocksInvalid++
 		}
@@ -695,6 +736,7 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 	orders := blockOrders(cfg.Mode, cfg.Blocks, cfg.Seed)
 	report := overheadReport{
 		reportHeader:  reportHeader{Provenance: cfg.Provenance},
+		SchemaVersion: overheadSchemaVersion,
 		Mode:          "overhead",
 		OverheadMode:  cfg.Mode,
 		Load:          cfg.Load.String(),

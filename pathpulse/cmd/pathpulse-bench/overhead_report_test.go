@@ -18,7 +18,7 @@ func cleanBinary() binaryInfo {
 func ohrArm(label string, pos int, agent bool, busy, succ, remainder float64) armResult {
 	us := 100.0
 	a := armResult{
-		Label: label, Position: pos, AgentPresent: agent, InvalidReasons: []string{},
+		Label: label, Position: pos, AgentPresent: agent, InvalidReasons: []invalidReason{},
 		System:              &sysCPU{BusyPct: busy, StealPctOfTotal: 0.1},
 		Process:             &procCPU{WorkloadPct: 5, RemainderPct: remainder, AgentPresent: agent},
 		CPUMicrosPerSuccess: &us,
@@ -408,7 +408,7 @@ func TestPairingSkipsExcludedAndInvalid(t *testing.T) {
 	rep := ohrReport(overheadOnOff, "fixed:1000", append(append([]float64{}, ohrOnDeltas...), 9, 9), nil)
 	rep.Blocks[2].Status, rep.Blocks[2].Reason = blockExcludedSteal, "arm on steal 9.000% of total CPU exceeds --steal-limit-pct 5"
 	rep.Blocks[5].Status, rep.Blocks[5].Reason = blockExcludedSteal, "steal again"
-	rep.Blocks[7].Status, rep.Blocks[7].Reason = blockInvalid, "arm on: settle_limit: tw 900 still above 100"
+	rep.Blocks[7].Status, rep.Blocks[7].Reason = blockExcludedEnvironment, "arm on: settle_limit: tw 900 still above 100"
 	rep.Blocks[7].Arms = rep.Blocks[7].Arms[:1]
 	rep.Blocks[7].Arms[0].System, rep.Blocks[7].Arms[0].Process = nil, nil
 	rep.Blocks[10].Status, rep.Blocks[10].Reason = blockInvalid, "daemon_start"
@@ -419,8 +419,8 @@ func TestPairingSkipsExcludedAndInvalid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a.Valid != 7 || a.ExcludedSteal != 2 || a.Invalid != 3 || len(a.Pairs) != 7 || len(a.Excluded) != 5 {
-		t.Fatalf("counts valid %d excl %d inv %d pairs %d listed %d", a.Valid, a.ExcludedSteal, a.Invalid, len(a.Pairs), len(a.Excluded))
+	if a.Valid != 7 || a.ExcludedSteal != 2 || a.ExcludedEnv != 1 || a.Invalid != 2 || len(a.Pairs) != 7 || len(a.Excluded) != 5 {
+		t.Fatalf("counts valid %d steal %d env %d inv %d pairs %d listed %d", a.Valid, a.ExcludedSteal, a.ExcludedEnv, a.Invalid, len(a.Pairs), len(a.Excluded))
 	}
 	for _, p := range a.Pairs {
 		switch p.Block {

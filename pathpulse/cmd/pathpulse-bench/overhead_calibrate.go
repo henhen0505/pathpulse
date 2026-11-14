@@ -36,6 +36,7 @@ type calibrateWorker struct {
 	Workers         int      `json:"workers"`
 	RunsValid       int      `json:"runs_valid"`
 	RunsExcluded    int      `json:"runs_excluded_steal"`
+	RunsExclEnv     int      `json:"runs_excluded_environment"`
 	RunsInvalid     int      `json:"runs_invalid"`
 	SuccessesPerSec *float64 `json:"successes_per_sec"`
 	IdlePct         *float64 `json:"idle_pct_of_total"`
@@ -45,6 +46,7 @@ type calibrateWorker struct {
 
 type calibrateReport struct {
 	reportHeader
+	SchemaVersion     int               `json:"schema_version"`
 	Mode              string            `json:"mode"`
 	OverheadMode      string            `json:"overhead_mode"`
 	Load              string            `json:"load"`
@@ -88,6 +90,8 @@ func summarizeWorkers(workers []int, runs []calibrateRun) []calibrateWorker {
 				errs += r.Arm.ConnectErrors + r.Arm.PreconnectErrors
 			case blockExcludedSteal:
 				s.RunsExcluded++
+			case blockExcludedEnvironment:
+				s.RunsExclEnv++
 			default:
 				s.RunsInvalid++
 			}
@@ -156,6 +160,7 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 	}
 	report := calibrateReport{
 		reportHeader:    reportHeader{Provenance: cfg.Provenance},
+		SchemaVersion:   overheadSchemaVersion,
 		Mode:            "overhead",
 		OverheadMode:    overheadCalibrate,
 		Load:            "closed:" + joinInts(cfg.Workers),

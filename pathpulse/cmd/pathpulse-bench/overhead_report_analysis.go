@@ -214,6 +214,7 @@ type reportAnalysis struct {
 	Requested     int              `json:"blocks_requested"`
 	Valid         int              `json:"blocks_valid"`
 	ExcludedSteal int              `json:"blocks_excluded_steal"`
+	ExcludedEnv   int              `json:"blocks_excluded_environment"`
 	Invalid       int              `json:"blocks_invalid"`
 	Excluded      []blockExclusion `json:"excluded_blocks"`
 	Pairs         []pairRow        `json:"pairs"`
@@ -387,6 +388,9 @@ func analyzeOverheadReport(in overheadInput, headline string) (reportAnalysis, e
 			used = append(used, b)
 		case blockExcludedSteal:
 			a.ExcludedSteal++
+			a.Excluded = append(a.Excluded, blockExclusion{b.Index, b.Status, b.Reason})
+		case blockExcludedEnvironment:
+			a.ExcludedEnv++
 			a.Excluded = append(a.Excluded, blockExclusion{b.Index, b.Status, b.Reason})
 		default:
 			a.Invalid++

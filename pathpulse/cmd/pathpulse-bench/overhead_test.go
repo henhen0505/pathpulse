@@ -358,9 +358,7 @@ func TestDetachedAgentFailsTreatment(t *testing.T) {
 	if arm.Agent == nil || arm.Agent.Treatment == nil || arm.Agent.Treatment.Pass || arm.Agent.Treatment.ObservedInserts != 0 {
 		t.Fatalf("treatment = %+v", arm.Agent)
 	}
-	if !strings.Contains(strings.Join(arm.InvalidReasons, "|"), "treatment_check_failed") {
-		t.Errorf("reasons = %v", arm.InvalidReasons)
-	}
+	requireReason(t, arm.InvalidReasons, codeTreatmentCheckFailed, causeAgent)
 	block, _ := classifyBlock([]armResult{arm}, 5)
 	if block != blockInvalid {
 		t.Errorf("block status = %s", block)
@@ -374,9 +372,9 @@ func TestDaemonFailuresInvalidateBlock(t *testing.T) {
 		set  func(h *fakeHost)
 		want string
 	}{
-		{"start fails", func(h *fakeHost) { h.startErr = errors.New("exec: no such file") }, "daemon_start"},
-		{"never ready", func(h *fakeHost) { h.notReady = true }, "not ready within"},
-		{"unclean exit", func(h *fakeHost) { h.stopErr = errors.New("exit status 2") }, "daemon_unclean_exit"},
+		{"start fails", func(h *fakeHost) { h.startErr = errors.New("exec: no such file") }, codeDaemonStart},
+		{"never ready", func(h *fakeHost) { h.notReady = true }, codeDaemonStart},
+		{"unclean exit", func(h *fakeHost) { h.stopErr = errors.New("exit status 2") }, codeDaemonUncleanExit},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -386,8 +384,8 @@ func TestDaemonFailuresInvalidateBlock(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if b.Status != blockInvalid || !strings.Contains(b.Reason, tt.want) {
-				t.Fatalf("block = %s %q, want invalid containing %q", b.Status, b.Reason, tt.want)
+			if b.Status != blockInvalid || !hasCoded(b.InvalidReasons, tt.want, causeAgent) {
+				t.Fatalf("block = %s %q reasons %+v, want invalid with agent reason %q", b.Status, b.Reason, b.InvalidReasons, tt.want)
 			}
 			if len(b.Arms) != 1 || !strings.Contains(b.Reason, "arm off not run") {
 				t.Errorf("arms %d, reason %q: the second arm must be recorded as not run", len(b.Arms), b.Reason)
@@ -399,7 +397,7 @@ func TestDaemonFailuresInvalidateBlock(t *testing.T) {
 	}
 }
 
-func TestSettleLimitInvalidatesBlock(t *testing.T) {
+func TestSettleLimitExcludesBlockAsEnvironment(t *testing.T) {
 	fastWaits(t)
 	h := newFakeHost(t)
 	h.tw = []uint64{500}
@@ -407,7 +405,7 @@ func TestSettleLimitInvalidatesBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.Status != blockInvalid || !strings.Contains(b.Reason, "settle_limit") || len(b.Arms) != 1 {
+	if b.Status != blockExcludedEnvironment || !hasCoded(b.InvalidReasons, codeSettleLimit, causeEnvironment) || len(b.Arms) != 1 {
 		t.Fatalf("block = %+v", b)
 	}
 	if !b.Arms[0].Settle.TimedOut || b.Arms[0].Settle.TWStart != 500 || b.Arms[0].Settle.TWBefore != 500 {
@@ -445,6 +443,9 @@ func TestStealExclusion(t *testing.T) {
 	}
 	if b.Status != blockExcludedSteal || !strings.Contains(b.Reason, "arm b") || strings.Contains(b.Reason, "arm a ") || !strings.Contains(b.Reason, "both arms excluded") {
 		t.Fatalf("block = %s %q", b.Status, b.Reason)
+	}
+	if len(b.InvalidReasons) != 0 {
+		t.Errorf("a steal exclusion carries no reasons: %+v", b.InvalidReasons)
 	}
 	if len(b.Arms) != 2 {
 		t.Errorf("arms = %d, both must still be recorded", len(b.Arms))
@@ -494,7 +495,7 @@ func TestOffArmFailsIfAgentAppears(t *testing.T) {
 		return nil, nil
 	}
 	arm, err := runArm(context.Background(), env, testOverheadConfig(t, overheadOnOff), 0, 0, "off")
-	if err != nil || arm.AgentAbsentVerified || !strings.Contains(strings.Join(arm.InvalidReasons, "|"), "agent_appeared") {
+	if err != nil || arm.AgentAbsentVerified || !hasCoded(arm.InvalidReasons, codeAgentAppeared, causeAgent) {
 		t.Fatalf("arm = %v verified %v err %v", arm.InvalidReasons, arm.AgentAbsentVerified, err)
 	}
 }
@@ -532,8 +533,8 @@ func TestRunOverheadPartialsCountsAndFinal(t *testing.T) {
 	if !report.Complete || len(report.Blocks) != 3 || report.Requested != 3 {
 		t.Fatalf("report = complete %v blocks %d", report.Complete, len(report.Blocks))
 	}
-	if report.BlocksInvalid == 0 || report.BlocksValid+report.BlocksExcluded+report.BlocksInvalid != 3 {
-		t.Errorf("tally valid %d excluded %d invalid %d", report.BlocksValid, report.BlocksExcluded, report.BlocksInvalid)
+	if report.BlocksExclEnv == 0 || report.BlocksValid+report.BlocksExcluded+report.BlocksExclEnv+report.BlocksInvalid != 3 {
+		t.Errorf("tally valid %d steal %d environment %d invalid %d", report.BlocksValid, report.BlocksExcluded, report.BlocksExclEnv, report.BlocksInvalid)
 	}
 	if !fileExists(cfg.Out) || fileExists(partialPath(cfg.Out)) {
 		t.Error("final written wrongly: want out present and partial removed")

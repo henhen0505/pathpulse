@@ -258,14 +258,14 @@ func TestSaturationIdleInvalidatesBlock(t *testing.T) {
 		t.Errorf("idle 2%% both arms = %s %q, want valid", b.Status, b.Reason)
 	}
 	b := run(20, 120, cfg)
-	if b.Status != blockInvalid || !strings.Contains(b.Reason, "not saturated: b-arm idle 12.0% is not below --max-idle-pct 5") {
+	if b.Status != blockExcludedEnvironment || !hasCoded(b.InvalidReasons, codeNotSaturated, causeEnvironment) || b.InvalidReasons[0].Arm != "b" {
 		t.Errorf("idle 12%% in arm b = %s %q", b.Status, b.Reason)
 	}
 	if len(b.Arms) != 2 {
 		t.Errorf("arms = %d, both must be recorded", len(b.Arms))
 	}
-	if b := run(50, 20, cfg); b.Status != blockInvalid {
-		t.Errorf("idle exactly at the limit = %s, want invalid (must be below)", b.Status)
+	if b := run(50, 20, cfg); b.Status != blockExcludedEnvironment {
+		t.Errorf("idle exactly at the limit = %s, want excluded_environment (must be below)", b.Status)
 	}
 	if arm := b.Arms[1]; arm.System == nil || arm.System.IdlePctOfTotal < 11.9 || arm.System.IdlePctOfTotal > 12.1 {
 		t.Errorf("recorded idle = %+v", arm.System)
@@ -303,14 +303,14 @@ func TestSaturationConnectErrorsInvalidateBlock(t *testing.T) {
 	}
 	// 1 error in each 10 attempts is 10%.
 	b := run(1, 0, 0)
-	if b.Status != blockInvalid || !strings.Contains(b.Reason, "connect errors 10.0%") || !strings.Contains(b.Reason, "port exhaustion?") {
+	if b.Status != blockExcludedEnvironment || !hasCoded(b.InvalidReasons, codeDialErrors, causeEnvironment) || !strings.Contains(b.Reason, "connect errors 10.0%") {
 		t.Errorf("10%% errors at frac 0 = %s %q", b.Status, b.Reason)
 	}
 	if b := run(1, 0, 0.2); b.Status != blockValid {
 		t.Errorf("10%% errors at frac 0.2 = %s %q, want valid", b.Status, b.Reason)
 	}
-	if b := run(1, 0, 0.05); b.Status != blockInvalid {
-		t.Errorf("10%% errors at frac 0.05 = %s, want invalid", b.Status)
+	if b := run(1, 0, 0.05); b.Status != blockExcludedEnvironment {
+		t.Errorf("10%% errors at frac 0.05 = %s, want excluded_environment", b.Status)
 	}
 	if b := run(0, 0, 0); b.Status != blockValid {
 		t.Errorf("no errors = %s %q, want valid", b.Status, b.Reason)

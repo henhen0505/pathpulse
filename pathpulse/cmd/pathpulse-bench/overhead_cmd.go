@@ -192,8 +192,8 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(os.Stderr, "pathpulse-bench: wrote %s (%d valid, %d excluded for steal, %d invalid of %d blocks)\n",
-		cfg.Out, report.BlocksValid, report.BlocksExcluded, report.BlocksInvalid, report.Requested)
+	fmt.Fprintf(os.Stderr, "pathpulse-bench: wrote %s (%d valid, %d excluded for steal, %d excluded for environment, %d invalid of %d blocks)\n",
+		cfg.Out, report.BlocksValid, report.BlocksExcluded, report.BlocksExclEnv, report.BlocksInvalid, report.Requested)
 	if report.BlocksValid == 0 {
 		return fmt.Errorf("overhead: no valid blocks")
 	}

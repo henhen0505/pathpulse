@@ -299,8 +299,8 @@ func (v overheadVerdict) headlines() []headlineResult {
 
 func writeAnalysis(b *strings.Builder, role string, a reportAnalysis) {
 	p := func(format string, args ...any) { fmt.Fprintf(b, format, args...) }
-	p("\n[%s] %s  blocks: %d requested, %d valid, %d excluded for steal, %d invalid (steal limit %v%%)\n",
-		role, a.Path, a.Requested, a.Valid, a.ExcludedSteal, a.Invalid, a.StealLimitPct)
+	p("\n[%s] %s  blocks: %d requested, %d valid, %d excluded for steal, %d excluded for environment, %d invalid (steal limit %v%%)\n",
+		role, a.Path, a.Requested, a.Valid, a.ExcludedSteal, a.ExcludedEnv, a.Invalid, a.StealLimitPct)
 	for _, e := range a.Excluded {
 		p("  excluded block %d (%s): %s\n", e.Block, e.Status, e.Reason)
 	}
