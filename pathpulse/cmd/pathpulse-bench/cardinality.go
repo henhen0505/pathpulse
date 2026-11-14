@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"net/http"
@@ -32,8 +31,9 @@ func runCardinalitySweepCmd(ctx context.Context, args []string) error {
 	numIPs := flags.Int("num-ips", 4, "number of loopback destination IPs (127.0.0.1..127.0.0.N) to spread ports across")
 	hold := flags.Duration("hold", 0, "how long to sustain each cardinality level; 0 means auto-size to the level's dial count plus one window's margin")
 	quick := flags.Bool("quick", false, "fast correctness-check path: 2 smaller cardinality levels instead of the full 4, unless overridden by explicit flags above")
+	instanceType := flags.String("instance-type", "", "instance type of this host, recorded verbatim in the report provenance")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-cardinality-sweep-<timestamp>.json)")
-	const usage = "usage: pathpulse-bench cardinality-sweep --agent-pid PID [--http url] [--cardinalities csv] [--rate N] [--base-port N] [--num-ips N] [--hold d] [--quick] [--out path]"
+	const usage = "usage: pathpulse-bench cardinality-sweep --agent-pid PID [--http url] [--cardinalities csv] [--rate N] [--base-port N] [--num-ips N] [--hold d] [--quick] [--instance-type s] [--out path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -56,7 +56,8 @@ func runCardinalitySweepCmd(ctx context.Context, args []string) error {
 	client := &http.Client{Timeout: 5 * time.Second}
 
 	clkTck := detectClkTck()
-	if err := verifyAgent(client, metricsBase, *agentPID, clkTck); err != nil {
+	daemonMetrics, err := verifyAgent(client, metricsBase, *agentPID, clkTck)
+	if err != nil {
 		return err
 	}
 
@@ -102,15 +103,8 @@ func runCardinalitySweepCmd(ctx context.Context, args []string) error {
 			effectiveRate, windowSeconds, float64(effectiveRate)*windowSeconds, aggregate.DefaultMaxEdges)
 	}
 
-	report := cardinalitySweepReport{
-		Mode:            "cardinality-sweep",
-		Quick:           *quick,
-		AgentPID:        *agentPID,
-		ClkTck:          clkTck,
-		WindowSeconds:   windowSeconds,
-		ConnRatePerSec:  effectiveRate,
-		GeneratedAt:     time.Now().Format(time.RFC3339),
-		DefaultMaxEdges: aggregate.DefaultMaxEdges,
+	if *out == "" {
+		*out = fmt.Sprintf("pathpulse-bench-cardinality-sweep-%s.json", time.Now().Format("20060102-150405"))
 	}
 
 	// Build one master list of unique "ip:port" pairs, large enough for the
@@ -118,47 +112,133 @@ func runCardinalitySweepCmd(ctx context.Context, args []string) error {
 	// levels are nested subsets of each other rather than disjoint sets.
 	master := buildDestinationList(*numIPs, *basePort, maxCardinality)
 
-	for _, cardinality := range cardinalities {
-		if cardinality > len(master) {
-			return fmt.Errorf("cardinality %d exceeds available destination space %d (increase --num-ips or lower the level)", cardinality, len(master))
+	benchConfig := map[string]any{
+		"cardinalities":          cardinalities,
+		"rate_requested":         *rate,
+		"rate_effective":         effectiveRate,
+		"base_port":              *basePort,
+		"num_ips":                *numIPs,
+		"hold_requested_seconds": (*hold).Seconds(),
+		"quick":                  *quick,
+		"http":                   metricsBase,
+	}
+	cfg := cardinalitySweepConfig{
+		Client:        client,
+		MetricsBase:   metricsBase,
+		AgentPID:      *agentPID,
+		ClkTck:        clkTck,
+		Cardinalities: cardinalities,
+		Master:        master,
+		Rate:          effectiveRate,
+		Hold:          *hold,
+		WindowSeconds: windowSeconds,
+		Quick:         *quick,
+		Out:           *out,
+		Provenance:    collectProvenance(liveProvenance, *agentPID, daemonMetrics, *instanceType, benchConfig),
+	}
+	if _, err := runCardinalitySweep(ctx, cfg); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "pathpulse-bench: wrote %s\n", cfg.Out)
+	return nil
+}
+
+// cardinalitySweepConfig is everything the level loop needs, resolved.
+type cardinalitySweepConfig struct {
+	Client        *http.Client
+	MetricsBase   string
+	AgentPID      int
+	ClkTck        int64
+	Cardinalities []int
+	Master        []string
+	Rate          int
+	Hold          time.Duration // 0 means auto-size per level
+	WindowSeconds float64
+	Quick         bool
+	Out           string
+	Provenance    provenance
+
+	// runPoint runs one level; nil means runCardinalityPoint.
+	runPoint func(ctx context.Context, client *http.Client, metricsBase string, agentPID int, clkTck int64,
+		targets []string, rate int, hold time.Duration) (cardinalityPointResult, error)
+}
+
+// incompleteCardinalityPoint marks the level that was running when the sweep
+// stopped. A level is a single run, so there is nothing to keep.
+type incompleteCardinalityPoint struct {
+	Cardinality int `json:"cardinality"`
+}
+
+func runCardinalitySweep(ctx context.Context, cfg cardinalitySweepConfig) (cardinalitySweepReport, error) {
+	runPoint := cfg.runPoint
+	if runPoint == nil {
+		runPoint = runCardinalityPoint
+	}
+	report := cardinalitySweepReport{
+		reportHeader:    reportHeader{Provenance: cfg.Provenance},
+		Mode:            "cardinality-sweep",
+		Quick:           cfg.Quick,
+		AgentPID:        cfg.AgentPID,
+		ClkTck:          cfg.ClkTck,
+		WindowSeconds:   cfg.WindowSeconds,
+		ConnRatePerSec:  cfg.Rate,
+		GeneratedAt:     time.Now().Format(time.RFC3339),
+		DefaultMaxEdges: aggregate.DefaultMaxEdges,
+	}
+
+	fail := func(cardinality int, cause error) (cardinalitySweepReport, error) {
+		report.FailedAt = &failedAt{Mode: report.Mode, Cardinality: &cardinality}
+		report.Error = cause.Error()
+		report.IncompletePoint = &incompleteCardinalityPoint{Cardinality: cardinality}
+		report.FlatteningCheck = buildFlatteningCheck(report.Points, false)
+		if cfg.Out == "" {
+			return report, cause
+		}
+		return report, failPartial(cfg.Out, report, cause)
+	}
+
+	for _, cardinality := range cfg.Cardinalities {
+		if cardinality > len(cfg.Master) {
+			return fail(cardinality, fmt.Errorf("cardinality %d exceeds available destination space %d (increase --num-ips or lower the level)", cardinality, len(cfg.Master)))
+		}
+		if ctx.Err() != nil {
+			return fail(cardinality, ctx.Err())
 		}
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: cardinality=%d\n", cardinality)
 
-		holdDuration := *hold
+		holdDuration := cfg.Hold
 		if holdDuration <= 0 {
-			minSeconds := float64(cardinality)/float64(effectiveRate) + 2*windowSeconds
+			minSeconds := float64(cardinality)/float64(cfg.Rate) + 2*cfg.WindowSeconds
 			holdDuration = time.Duration(minSeconds * float64(time.Second))
 		}
 
-		point, err := runCardinalityPoint(ctx, client, metricsBase, *agentPID, report.ClkTck, master[:cardinality], effectiveRate, holdDuration)
+		point, err := runPoint(ctx, cfg.Client, cfg.MetricsBase, cfg.AgentPID, cfg.ClkTck, cfg.Master[:cardinality], cfg.Rate, holdDuration)
 		if err != nil {
-			return fmt.Errorf("cardinality=%d: %w", cardinality, err)
+			return fail(cardinality, fmt.Errorf("cardinality=%d: %w", cardinality, err))
 		}
 		point.Cardinality = cardinality
-		if msg := lowAchievedRateWarning(point, windowSeconds); msg != "" {
+		if msg := lowAchievedRateWarning(point, cfg.WindowSeconds); msg != "" {
 			fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: %s\n", msg)
 		}
 		report.Points = append(report.Points, point)
+
+		report.FlatteningCheck = buildFlatteningCheck(report.Points, false)
+		if cfg.Out != "" {
+			if err := writePartial(cfg.Out, report); err != nil {
+				return report, fmt.Errorf("checkpoint after cardinality=%d: %w", cardinality, err)
+			}
+		}
 	}
 
-	report.FlatteningCheck = buildFlatteningCheck(report.Points, len(report.Points) == len(cardinalities))
-
-	if report.Out == "" {
-		report.Out = fmt.Sprintf("pathpulse-bench-cardinality-sweep-%s.json", time.Now().Format("20060102-150405"))
+	report.Complete = true
+	report.Provenance.EndedAt = time.Now().UTC().Format(time.RFC3339)
+	report.FlatteningCheck = buildFlatteningCheck(report.Points, true)
+	if cfg.Out != "" {
+		if err := writeFinal(cfg.Out, report); err != nil {
+			return report, err
+		}
 	}
-	if *out != "" {
-		report.Out = *out
-	}
-
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal report: %w", err)
-	}
-	if err := os.WriteFile(report.Out, data, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", report.Out, err)
-	}
-	fmt.Fprintf(os.Stderr, "pathpulse-bench: wrote %s\n", report.Out)
-	return nil
+	return report, nil
 }
 
 type cardinalityPointResult struct {
@@ -190,6 +270,9 @@ type flatteningCheck struct {
 }
 
 type cardinalitySweepReport struct {
+	reportHeader
+	IncompletePoint *incompleteCardinalityPoint `json:"incomplete_point,omitempty"`
+
 	Mode            string                   `json:"mode"`
 	Quick           bool                     `json:"quick"`
 	AgentPID        int                      `json:"agent_pid"`
@@ -200,7 +283,6 @@ type cardinalitySweepReport struct {
 	GeneratedAt     string                   `json:"generated_at"`
 	Points          []cardinalityPointResult `json:"points"`
 	FlatteningCheck flatteningCheck          `json:"flattening_check"`
-	Out             string                   `json:"-"`
 }
 
 func runCardinalityPoint(ctx context.Context, client *http.Client, metricsBase string, agentPID int, clkTck int64,

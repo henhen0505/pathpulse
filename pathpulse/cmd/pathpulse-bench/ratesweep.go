@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"net/http"
@@ -41,6 +40,13 @@ type rateSweepConfig struct {
 	// status is not_evaluated.
 	LossTolerance    int64
 	HasLossTolerance bool
+
+	// InstanceType is the operator-supplied instance type, recorded verbatim.
+	InstanceType string
+	// Provenance is stamped into the report header.
+	Provenance provenance
+	// runPoint runs one repeat; nil means runRatePoint.
+	runPoint func(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, destKey string) (runResult, error)
 }
 
 func runRateSweepCmd(ctx context.Context, args []string) error {
@@ -55,8 +61,9 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	cooldown := flags.Duration("cooldown", 5*time.Second, "cooldown phase duration (unmeasured)")
 	quick := flags.Bool("quick", false, "fast correctness-check path: 2 rate points x 1 run x 5s steady, unless overridden by explicit flags above")
 	lossTol := flags.Int64("loss-tolerance", 0, "pre-set loss threshold in attempts (no default; without it loss_status is not_evaluated)")
+	instanceType := flags.String("instance-type", "", "instance type of this host, recorded verbatim in the report provenance")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-rate-sweep-<timestamp>.json)")
-	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--out path]"
+	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--instance-type s] [--out path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -78,6 +85,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		Cooldown:         *cooldown,
 		Quick:            *quick,
 		Out:              *out,
+		InstanceType:     *instanceType,
 		ClkTck:           detectClkTck(),
 		LossTolerance:    *lossTol,
 		HasLossTolerance: flagWasSet(flags, "loss-tolerance"),
@@ -112,7 +120,8 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	}
 
 	client := &http.Client{Timeout: 5 * time.Second}
-	if err := verifyAgent(client, cfg.MetricsAddr, cfg.AgentPID, cfg.ClkTck); err != nil {
+	daemonMetrics, err := verifyAgent(client, cfg.MetricsAddr, cfg.AgentPID, cfg.ClkTck)
+	if err != nil {
 		return err
 	}
 	comm, err := selfComm()
@@ -144,20 +153,31 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		cfg.Out = fmt.Sprintf("pathpulse-bench-rate-sweep-%s.json", time.Now().Format("20060102-150405"))
 	}
 
-	report, err := runRateSweep(ctx, cfg)
-	if err != nil {
-		return err
-	}
+	cfg.Provenance = collectProvenance(liveProvenance, cfg.AgentPID, daemonMetrics, cfg.InstanceType, rateBenchConfig(cfg))
 
-	data, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal report: %w", err)
-	}
-	if err := os.WriteFile(cfg.Out, data, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", cfg.Out, err)
+	if _, err := runRateSweep(ctx, cfg); err != nil {
+		return err
 	}
 	fmt.Fprintf(os.Stderr, "pathpulse-bench: wrote %s\n", cfg.Out)
 	return nil
+}
+
+// rateBenchConfig is the resolved flag values a rate sweep ran with.
+func rateBenchConfig(cfg rateSweepConfig) map[string]any {
+	c := map[string]any{
+		"rates":            cfg.Rates,
+		"repeats":          cfg.Repeats,
+		"warmup_seconds":   cfg.Warmup.Seconds(),
+		"steady_seconds":   cfg.Steady.Seconds(),
+		"cooldown_seconds": cfg.Cooldown.Seconds(),
+		"quick":            cfg.Quick,
+		"target":           cfg.Target,
+		"http":             cfg.MetricsAddr,
+	}
+	if cfg.HasLossTolerance {
+		c["loss_tolerance"] = cfg.LossTolerance
+	}
+	return c
 }
 
 type runResult struct {
@@ -306,7 +326,18 @@ func aggregatePoint(point *ratePointResult) {
 	point.AchievedSuccessfulPerSecRunMedian = medianFloat64(successful)
 }
 
+// incompleteRatePoint holds the finished repeats of the rate point that was
+// running when the sweep stopped. It has no point-level aggregates: a median
+// of an unfinished point is never reported.
+type incompleteRatePoint struct {
+	TargetRatePerSec int         `json:"target_rate_per_sec"`
+	Runs             []runResult `json:"runs"`
+}
+
 type rateSweepReport struct {
+	reportHeader
+	IncompletePoint *incompleteRatePoint `json:"incomplete_point,omitempty"`
+
 	Mode           string            `json:"mode"`
 	Quick          bool              `json:"quick"`
 	AgentPID       int               `json:"agent_pid"`
@@ -327,7 +358,12 @@ const soleInitiatorAssumption = "This tool assumes it is the sole TCP initiator 
 
 func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, error) {
 	destKey := cfg.Target
+	runPoint := cfg.runPoint
+	if runPoint == nil {
+		runPoint = runRatePoint
+	}
 	report := rateSweepReport{
+		reportHeader:   reportHeader{Provenance: cfg.Provenance},
 		Mode:           "rate-sweep",
 		Quick:          cfg.Quick,
 		AgentPID:       cfg.AgentPID,
@@ -347,18 +383,30 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rates %v are not ascending; vmhwm_bytes is a lifetime peak, so a lower rate after a higher one reports the earlier peak\n", cfg.Rates)
 	}
 
+	// fail records where the sweep stopped and the finished repeats of the
+	// unfinished point, writes the partial and returns cause.
+	fail := func(rate, repeat int, runs []runResult, cause error) (rateSweepReport, error) {
+		report.FailedAt = &failedAt{Mode: report.Mode, Rate: &rate, RepeatIndex: repeat}
+		report.Error = cause.Error()
+		report.IncompletePoint = &incompleteRatePoint{TargetRatePerSec: rate, Runs: append([]runResult{}, runs...)}
+		if cfg.Out == "" {
+			return report, cause
+		}
+		return report, failPartial(cfg.Out, report, cause)
+	}
+
 	for _, rate := range cfg.Rates {
 		point := ratePointResult{TargetRatePerSec: rate}
 		var cpuMeans, cpuP50s, cpuP95s []float64
 
 		for i := 0; i < cfg.Repeats; i++ {
 			if ctx.Err() != nil {
-				return report, ctx.Err()
+				return fail(rate, i, point.Runs, ctx.Err())
 			}
 			fmt.Fprintf(os.Stderr, "pathpulse-bench: rate=%d run=%d/%d\n", rate, i+1, cfg.Repeats)
-			result, err := runRatePoint(ctx, cfg, rate, i, destKey)
+			result, err := runPoint(ctx, cfg, rate, i, destKey)
 			if err != nil {
-				return report, fmt.Errorf("rate=%d run=%d: %w", rate, i, err)
+				return fail(rate, i, point.Runs, fmt.Errorf("rate=%d run=%d: %w", rate, i, err))
 			}
 			if result.LossStatus == lossContaminated {
 				fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: loss_status is contaminated (foreign_attempts_clean %d, missing_attempts_clean %d) -- %s\n",
@@ -370,15 +418,33 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 			cpuP95s = append(cpuP95s, result.AgentProcessCPUPctP95)
 			point.MaxRSSPeakBytes = max(point.MaxRSSPeakBytes, result.RSSUserspacePeakBytes)
 			point.VmHWMBytes = max(point.VmHWMBytes, result.VmHWMBytes)
-		}
 
-		point.AgentProcessCPUPctMeanRunMedian = medianFloat64(cpuMeans)
-		point.AgentProcessCPUPctP50RunMedian = medianFloat64(cpuP50s)
-		point.AgentProcessCPUPctP95RunMedian = medianFloat64(cpuP95s)
-		aggregatePoint(&point)
-		report.Points = append(report.Points, point)
+			if i == cfg.Repeats-1 {
+				point.AgentProcessCPUPctMeanRunMedian = medianFloat64(cpuMeans)
+				point.AgentProcessCPUPctP50RunMedian = medianFloat64(cpuP50s)
+				point.AgentProcessCPUPctP95RunMedian = medianFloat64(cpuP95s)
+				aggregatePoint(&point)
+				report.Points = append(report.Points, point)
+				report.IncompletePoint = nil
+			} else {
+				report.IncompletePoint = &incompleteRatePoint{TargetRatePerSec: rate, Runs: append([]runResult{}, point.Runs...)}
+			}
+			if cfg.Out != "" {
+				if err := writePartial(cfg.Out, report); err != nil {
+					return report, fmt.Errorf("checkpoint after rate=%d run=%d: %w", rate, i, err)
+				}
+			}
+		}
 	}
 
+	report.Complete = true
+	report.IncompletePoint = nil
+	report.Provenance.EndedAt = time.Now().UTC().Format(time.RFC3339)
+	if cfg.Out != "" {
+		if err := writeFinal(cfg.Out, report); err != nil {
+			return report, err
+		}
+	}
 	return report, nil
 }
 

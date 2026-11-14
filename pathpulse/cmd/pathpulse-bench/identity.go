@@ -76,17 +76,21 @@ func checkAgentIdentity(src procSource, pid int, clkTck int64, daemonUptimeSecon
 	return nil
 }
 
-// verifyAgent runs checkAgentIdentity against the live daemon's /metrics.
-func verifyAgent(client *http.Client, metricsBase string, pid int, clkTck int64) error {
+// verifyAgent runs checkAgentIdentity against the live daemon's /metrics and
+// returns that /metrics snapshot.
+func verifyAgent(client *http.Client, metricsBase string, pid int, clkTck int64) (map[string]uint64, error) {
 	m, err := fetchMetrics(client, metricsBase)
 	if err != nil {
-		return fmt.Errorf("verifying agent identity: %w", err)
+		return nil, fmt.Errorf("verifying agent identity: %w", err)
 	}
 	uptime, ok := m["uptime_seconds"]
 	if !ok {
-		return fmt.Errorf("verifying agent identity: /metrics has no uptime_seconds")
+		return nil, fmt.Errorf("verifying agent identity: /metrics has no uptime_seconds")
 	}
-	return checkAgentIdentity(agentProc, pid, clkTck, uptime)
+	if err := checkAgentIdentity(agentProc, pid, clkTck, uptime); err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 // requireUptimeAdvanced fails when the daemon's uptime_seconds did not

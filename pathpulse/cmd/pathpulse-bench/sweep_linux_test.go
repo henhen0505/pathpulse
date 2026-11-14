@@ -781,6 +781,9 @@ func TestCardinalitySweepCmdReport(t *testing.T) {
 	if report.Mode != "cardinality-sweep" || report.ClkTck != defaultClkTck || report.DefaultMaxEdges != 10000 {
 		t.Errorf("report header = mode %q clk %d maxEdges %d", report.Mode, report.ClkTck, report.DefaultMaxEdges)
 	}
+	if !report.Complete || report.Provenance.StartedAt == "" || report.Provenance.EndedAt == "" || report.Provenance.BenchConfig == nil {
+		t.Errorf("report header = complete %v, provenance %+v; want complete with timestamps and bench config", report.Complete, report.Provenance)
+	}
 	if report.WindowSeconds != 0.25 {
 		t.Errorf("WindowSeconds = %v, want 0.25 (from the daemon's window bounds)", report.WindowSeconds)
 	}

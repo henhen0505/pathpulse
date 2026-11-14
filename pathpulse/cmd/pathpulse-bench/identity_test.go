@@ -73,25 +73,25 @@ func TestVerifyAgent(t *testing.T) {
 	stubIdentity(t)
 	t.Run("matches", func(t *testing.T) {
 		d := newFakeDaemon(t, script(t, "metrics", okReply(allCounters(nil))), nil)
-		if err := verifyAgent(d.srv.Client(), d.URL(), 1, 100); err != nil {
+		if _, err := verifyAgent(d.srv.Client(), d.URL(), 1, 100); err != nil {
 			t.Fatalf("verifyAgent: %v", err)
 		}
 	})
 	t.Run("uptime mismatch", func(t *testing.T) {
 		d := newFakeDaemon(t, script(t, "metrics", okReply(allCounters(map[string]uint64{"uptime_seconds": 9000}))), nil)
-		if err := verifyAgent(d.srv.Client(), d.URL(), 1, 100); err == nil || !strings.Contains(err.Error(), "not the same daemon") {
+		if _, err := verifyAgent(d.srv.Client(), d.URL(), 1, 100); err == nil || !strings.Contains(err.Error(), "not the same daemon") {
 			t.Fatalf("verifyAgent error = %v, want not the same daemon", err)
 		}
 	})
 	t.Run("no uptime key", func(t *testing.T) {
 		d := newFakeDaemon(t, script(t, "metrics", okReply(map[string]uint64{"go_queue_overflow": 0})), nil)
-		if err := verifyAgent(d.srv.Client(), d.URL(), 1, 100); err == nil || !strings.Contains(err.Error(), "no uptime_seconds") {
+		if _, err := verifyAgent(d.srv.Client(), d.URL(), 1, 100); err == nil || !strings.Contains(err.Error(), "no uptime_seconds") {
 			t.Fatalf("verifyAgent error = %v, want no uptime_seconds", err)
 		}
 	})
 	t.Run("daemon down", func(t *testing.T) {
 		d := newFakeDaemon(t, nil, nil)
-		if err := verifyAgent(d.srv.Client(), d.URL(), 1, 100); err == nil || !strings.Contains(err.Error(), "verifying agent identity") {
+		if _, err := verifyAgent(d.srv.Client(), d.URL(), 1, 100); err == nil || !strings.Contains(err.Error(), "verifying agent identity") {
 			t.Fatalf("verifyAgent error = %v, want a verifying error", err)
 		}
 	})
