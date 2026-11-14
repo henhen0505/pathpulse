@@ -24,6 +24,7 @@ type fakeLoad struct {
 	errs     atomic.Uint64
 	pre      atomic.Uint64
 	errEach  uint64
+	step     uint64 // attempts per tick; 0 means 10
 	preEach  uint64
 	wg       sync.WaitGroup
 }
@@ -40,7 +41,7 @@ func (l *fakeLoad) Start(ctx context.Context) func() {
 			case <-runCtx.Done():
 				return
 			case <-t.C:
-				l.attempts.Add(10)
+				l.attempts.Add(l.tick())
 				l.errs.Add(l.errEach)
 				l.pre.Add(l.preEach)
 			}
@@ -252,12 +253,12 @@ func (h *fakeHost) env() *overheadEnv {
 				{Key: "vcs.revision", Value: "abc123"}, {Key: "vcs.modified", Value: "false"},
 			}}, nil
 		},
-		newLoad: func(_ loadSpec, _ string) loadGen {
+		newLoad: func(_ loadSpec, _ string) (loadGen, error) {
 			l := &fakeLoad{h: h, errEach: h.loadErr, preEach: h.preErr}
 			h.mu.Lock()
 			h.load = l
 			h.mu.Unlock()
-			return l
+			return l, nil
 		},
 		sleep:   sleepCtx,
 		tempDir: func() (string, error) { return h.t.TempDir(), nil },
@@ -322,4 +323,11 @@ func fakeHostBuildInfo(string) (*debug.BuildInfo, error) {
 	return &debug.BuildInfo{GoVersion: "go-test", Settings: []debug.BuildSetting{
 		{Key: "vcs.revision", Value: "abc123"}, {Key: "vcs.modified", Value: "false"},
 	}}, nil
+}
+
+func (l *fakeLoad) tick() uint64 {
+	if l.step == 0 {
+		return 10
+	}
+	return l.step
 }

@@ -80,6 +80,7 @@ func fullFiles() map[string]string {
 		somaxconnPath:        "4096\n",
 		preemptPath:          "none voluntary (full)\n",
 		bpfStatsPath:         "1\n",
+		lockdownPath:         "[none] integrity confidentiality\n",
 		"/proc/42/cmdline":   string(nul("pathpulse", "run", "--collector-url=https://u.example", "--collector-token", "tok")),
 	}
 }
@@ -97,7 +98,7 @@ func TestCollectProvenanceFull(t *testing.T) {
 	if p.DaemonBinary.VCS != (vcsInfo{Revision: "def456", Modified: "true"}) || p.DaemonBinary.Race != "true" || p.DaemonBinary.Unavailable != "" {
 		t.Errorf("daemon binary = %+v", p.DaemonBinary)
 	}
-	want := hostInfo{KernelRelease: "6.6.0-test", VCPUs: 8, CPUModel: "Test CPU @ 3GHz", PreemptMode: "full", BPFStatsEnabled: "1",
+	want := hostInfo{KernelRelease: "6.6.0-test", VCPUs: 8, CPUModel: "Test CPU @ 3GHz", PreemptMode: "full", PreemptSource: "debugfs", Lockdown: "none", LockdownRaw: "[none] integrity confidentiality", BPFStatsEnabled: "1",
 		MemTotal: "16384000 kB", Hypervisor: "true", IPLocalPortRange: "32768	60999", TCPTWReuse: "2", Somaxconn: "4096"}
 	if p.Host != want {
 		t.Errorf("host = %+v, want %+v", p.Host, want)
@@ -383,5 +384,119 @@ func TestParseHypervisorAndMemTotal(t *testing.T) {
 		if got != tt.want || ok != tt.ok {
 			t.Errorf("parseMemTotal %s = %q, %v; want %q, %v", tt.name, got, ok, tt.want, tt.ok)
 		}
+	}
+}
+
+func TestPreemptFromBootConfig(t *testing.T) {
+	cfg := func(set ...string) string {
+		var b strings.Builder
+		b.WriteString("# CONFIG_PREEMPT_RT is not set\nCONFIG_PREEMPT_COUNT=y\nCONFIG_PREEMPT_NONE_BEHAVIOUR=y\n")
+		for _, s := range set {
+			b.WriteString("CONFIG_" + s + "=y\n")
+		}
+		return b.String()
+	}
+	tests := []struct {
+		name string
+		cfg  string
+		want string
+		err  string
+	}{
+		{"none", cfg("PREEMPT_NONE"), "none (boot-config, not dynamic)", ""},
+		{"voluntary", cfg("PREEMPT_VOLUNTARY"), "voluntary (boot-config, not dynamic)", ""},
+		{"full", cfg("PREEMPT"), "full (boot-config, not dynamic)", ""},
+		{"lazy", cfg("PREEMPT_LAZY"), "lazy (boot-config, not dynamic)", ""},
+		{"rt", cfg("PREEMPT_RT"), "rt (boot-config, not dynamic)", ""},
+		{"lazy dynamic", cfg("PREEMPT_LAZY", "PREEMPT_DYNAMIC"), "lazy (boot-config, dynamic: runtime mode unknown)", ""},
+		{"voluntary dynamic", cfg("PREEMPT_VOLUNTARY", "PREEMPT_DYNAMIC"), "voluntary (boot-config, dynamic: runtime mode unknown)", ""},
+		{"none set", cfg("PREEMPT_DYNAMIC"), "", "no preemption model"},
+		{"two set", cfg("PREEMPT_NONE", "PREEMPT_LAZY"), "", "more than one"},
+		{"not set lines ignored", "# CONFIG_PREEMPT is not set\nCONFIG_PREEMPT_VOLUNTARY=y\nCONFIG_PREEMPT_NONE=m\n", "voluntary (boot-config, not dynamic)", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := preemptFromBootConfig(tt.cfg)
+			if tt.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.err) {
+					t.Fatalf("err = %v, want containing %q", err, tt.err)
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Errorf("got %q, %v; want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestPreemptModeSources(t *testing.T) {
+	boot := "CONFIG_PREEMPT_LAZY=y\n"
+	tests := []struct {
+		name       string
+		mutate     func(f map[string]string)
+		wantMode   string
+		wantSource string
+	}{
+		{"debugfs wins", func(f map[string]string) { f["/boot/config-6.6.0-test"] = boot }, "full", "debugfs"},
+		{"fallback when debugfs missing", func(f map[string]string) {
+			delete(f, preemptPath)
+			f["/boot/config-6.6.0-test"] = boot
+		}, "lazy (boot-config, not dynamic)", "boot-config"},
+		{"fallback when debugfs empty", func(f map[string]string) {
+			f[preemptPath] = "\n"
+			f["/boot/config-6.6.0-test"] = boot
+		}, "lazy (boot-config, not dynamic)", "boot-config"},
+		{"neither source", func(f map[string]string) { delete(f, preemptPath) }, "", "unavailable"},
+		{"config without a model", func(f map[string]string) {
+			delete(f, preemptPath)
+			f["/boot/config-6.6.0-test"] = "CONFIG_X=y\n"
+		}, "", "unavailable"},
+		{"no kernel release", func(f map[string]string) {
+			delete(f, preemptPath)
+			delete(f, kernelReleasePath)
+			f["/boot/config-"] = boot
+		}, "", "unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			files := fullFiles()
+			tt.mutate(files)
+			h := collectProvenance(goodSources(files), 42, nil, "", nil).Host
+			if h.PreemptSource != tt.wantSource {
+				t.Errorf("source = %q, want %q", h.PreemptSource, tt.wantSource)
+			}
+			if tt.wantMode == "" {
+				wantUnavailable(t, "preempt_mode", h.PreemptMode)
+			} else if h.PreemptMode != tt.wantMode {
+				t.Errorf("mode = %q, want %q", h.PreemptMode, tt.wantMode)
+			}
+		})
+	}
+}
+
+func TestLockdown(t *testing.T) {
+	for _, tt := range []struct{ in, active, raw string }{
+		{"[none] integrity confidentiality\n", "none", "[none] integrity confidentiality"},
+		{"none [integrity] confidentiality\n", "integrity", "none [integrity] confidentiality"},
+		{"none integrity [confidentiality]", "confidentiality", "none integrity [confidentiality]"},
+	} {
+		src := goodSources(map[string]string{lockdownPath: tt.in})
+		if a, r := lockdownState(src); a != tt.active || r != tt.raw {
+			t.Errorf("lockdownState(%q) = %q, %q", tt.in, a, r)
+		}
+	}
+	for name, files := range map[string]map[string]string{
+		"missing":  {},
+		"no brack": {lockdownPath: "none integrity\n"},
+	} {
+		a, _ := lockdownState(goodSources(files))
+		if !strings.HasPrefix(a, "unavailable: ") {
+			t.Errorf("%s: active = %q, want unavailable", name, a)
+		}
+	}
+	denied := goodSources(nil)
+	denied.readFile = func(string) ([]byte, error) { return nil, fmt.Errorf("open: %w", fs.ErrPermission) }
+	if a, _ := lockdownState(denied); !strings.Contains(a, "permission denied") {
+		t.Errorf("denied = %q", a)
 	}
 }

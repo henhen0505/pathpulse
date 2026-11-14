@@ -19,12 +19,13 @@ func TestParseLoadSpec(t *testing.T) {
 		t.Fatalf("fixed:1000 = %+v, %v", got, err)
 	}
 	for in, want := range map[string]string{
-		"closed:8":  "not implemented yet",
-		"fixed:0":   "at least 1",
-		"fixed:abc": "at least 1",
-		"fixed":     "want fixed:RATE",
-		"burst:5":   "unknown kind",
-		"":          "want fixed:RATE",
+		"closed:0":   "workers must be",
+		"closed:1,2": "calibrate",
+		"fixed:0":    "at least 1",
+		"fixed:abc":  "at least 1",
+		"fixed":      "want fixed:RATE or closed:W",
+		"burst:5":    "unknown kind",
+		"":           "want fixed:RATE or closed:W",
 	} {
 		if _, err := parseLoadSpec(in); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("parseLoadSpec(%q) err = %v, want containing %q", in, err, want)

@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -139,20 +141,68 @@ func (g *rateGenerator) PreconnectErrors() uint64 {
 // destination out of the box without requiring the operator to stand up a
 // separate listener. It returns the listener's own "ip:port" address.
 func startSelfTarget() (addr string, stop func() error, err error) {
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return "", nil, err
+	return startSelfTargetIPs(1)
+}
+
+// startSelfTargetIPs is startSelfTarget with one listener on each of
+// 127.0.0.1..127.0.0.n, all on the same port (chosen by the first). Loopback
+// only, so nothing is reachable from the network. The returned address is the
+// 127.0.0.1 one.
+func startSelfTargetIPs(n int) (addr string, stop func() error, err error) {
+	if n < 1 || n > maxIPs {
+		return "", nil, fmt.Errorf("--num-ips %d is outside 1..%d", n, maxIPs)
 	}
-	go func() {
-		for {
-			conn, acceptErr := ln.Accept()
-			if acceptErr != nil {
-				return
-			}
-			_ = conn.Close()
+	var lastErr error
+	for try := 0; try < 5; try++ {
+		lns, err := listenLoopbackIPs(n)
+		if err != nil {
+			lastErr = err
+			continue
 		}
-	}()
-	return ln.Addr().String(), ln.Close, nil
+		for _, ln := range lns {
+			go func() {
+				for {
+					conn, acceptErr := ln.Accept()
+					if acceptErr != nil {
+						return
+					}
+					_ = conn.Close()
+				}
+			}()
+		}
+		return lns[0].Addr().String(), func() error {
+			var first error
+			for _, ln := range lns {
+				if err := ln.Close(); err != nil && first == nil {
+					first = err
+				}
+			}
+			return first
+		}, nil
+	}
+	return "", nil, fmt.Errorf("self-target listeners on %d loopback addresses: %w", n, lastErr)
+}
+
+// listenLoopbackIPs listens on 127.0.0.1:0, then on 127.0.0.2..n at the same
+// port, closing everything if any bind fails.
+func listenLoopbackIPs(n int) ([]net.Listener, error) {
+	first, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	lns := []net.Listener{first}
+	port := first.Addr().(*net.TCPAddr).Port
+	for i := 2; i <= n; i++ {
+		ln, err := net.Listen("tcp4", net.JoinHostPort(fmt.Sprintf("127.0.0.%d", i), strconv.Itoa(port)))
+		if err != nil {
+			for _, l := range lns {
+				_ = l.Close()
+			}
+			return nil, err
+		}
+		lns = append(lns, ln)
+	}
+	return lns, nil
 }
 
 // cyclicDialer dials through a fixed, ordered list of "ip:port" targets at

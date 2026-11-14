@@ -1,0 +1,223 @@
+package main
+
+// Calibrate mode: find the closed-loop worker count W that saturates the
+// host, before published runs freeze it. Only off arms run, one per W in the
+// order given, each with the normal settle, warmup and steady window; --blocks
+// repeats the whole list. A run is judged only by the arm's own checks and the
+// steal limit: idle and connect errors are what is being measured, and
+// recommended_w is where they and the throughput say W is enough.
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"slices"
+	"strings"
+	"time"
+)
+
+// recommendThroughputTol is how close to the best throughput a W must be to
+// be recommended.
+const recommendThroughputTol = 0.05
+
+// calibrateRun is one off arm at one W.
+type calibrateRun struct {
+	Block   int       `json:"block"`
+	Workers int       `json:"workers"`
+	Status  string    `json:"status"`
+	Reason  string    `json:"reason,omitempty"`
+	Arm     armResult `json:"arm"`
+}
+
+// calibrateWorker is one W over its repeats. The means and the error fraction
+// cover valid runs only; steal covers every run that measured it.
+type calibrateWorker struct {
+	Workers         int      `json:"workers"`
+	RunsValid       int      `json:"runs_valid"`
+	RunsExcluded    int      `json:"runs_excluded_steal"`
+	RunsInvalid     int      `json:"runs_invalid"`
+	SuccessesPerSec *float64 `json:"successes_per_sec"`
+	IdlePct         *float64 `json:"idle_pct_of_total"`
+	ConnectErrFrac  *float64 `json:"connect_error_frac"`
+	StealPct        *float64 `json:"steal_pct_of_total_max"`
+}
+
+type calibrateReport struct {
+	reportHeader
+	Mode              string            `json:"mode"`
+	OverheadMode      string            `json:"overhead_mode"`
+	Load              string            `json:"load"`
+	WorkerList        []int             `json:"worker_list"`
+	NumIPs            int               `json:"num_ips"`
+	ClkTck            int64             `json:"clk_tck"`
+	GeneratedAt       string            `json:"generated_at"`
+	StealLimitPct     float64           `json:"steal_limit_pct"`
+	MaxIdlePct        float64           `json:"max_idle_pct"`
+	BlocksRequested   int               `json:"blocks_requested"`
+	Runs              []calibrateRun    `json:"runs"`
+	PerWorker         []calibrateWorker `json:"per_worker"`
+	RecommendedW      *int              `json:"recommended_w"`
+	RecommendedReason string            `json:"recommended_w_reason"`
+	IncompleteRun     *calibrateRun     `json:"incomplete_run,omitempty"`
+}
+
+// summarizeWorkers aggregates runs per W, in ascending W.
+func summarizeWorkers(workers []int, runs []calibrateRun) []calibrateWorker {
+	ws := slices.Clone(workers)
+	slices.Sort(ws)
+	out := make([]calibrateWorker, 0, len(ws))
+	for _, w := range ws {
+		s := calibrateWorker{Workers: w}
+		var succ, idle, steal float64
+		var attempts, errs uint64
+		haveSteal := false
+		for _, r := range runs {
+			if r.Workers != w {
+				continue
+			}
+			if r.Arm.System != nil {
+				steal, haveSteal = math.Max(steal, r.Arm.System.StealPctOfTotal), true
+			}
+			switch r.Status {
+			case blockValid:
+				s.RunsValid++
+				succ += r.Arm.SuccessesPerSec
+				idle += r.Arm.System.IdlePctOfTotal
+				attempts += r.Arm.WindowAttempts
+				errs += r.Arm.ConnectErrors + r.Arm.PreconnectErrors
+			case blockExcludedSteal:
+				s.RunsExcluded++
+			default:
+				s.RunsInvalid++
+			}
+		}
+		if haveSteal {
+			s.StealPct = &steal
+		}
+		if s.RunsValid > 0 {
+			n := float64(s.RunsValid)
+			ms, mi := succ/n, idle/n
+			s.SuccessesPerSec, s.IdlePct = &ms, &mi
+			// A valid run has measured attempts, so the divisor is not zero.
+			f := float64(errs) / float64(attempts)
+			s.ConnectErrFrac = &f
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// recommendWorkers picks the smallest W whose throughput is within 5% of the
+// best across the list, with idle below maxIdle and no dial errors. perWorker
+// is in ascending W. It returns nil and the reason when none qualifies.
+func recommendWorkers(perWorker []calibrateWorker, maxIdle float64) (*int, string) {
+	best, bestW := 0.0, 0
+	for _, s := range perWorker {
+		if s.SuccessesPerSec != nil && *s.SuccessesPerSec > best {
+			best, bestW = *s.SuccessesPerSec, s.Workers
+		}
+	}
+	if bestW == 0 {
+		return nil, "no worker count had a valid run with successes"
+	}
+	var why []string
+	for _, s := range perWorker {
+		switch {
+		case s.SuccessesPerSec == nil:
+			why = append(why, fmt.Sprintf("W=%d: no valid run", s.Workers))
+		case *s.SuccessesPerSec < (1-recommendThroughputTol)*best:
+			why = append(why, fmt.Sprintf("W=%d: %.0f/s is more than 5%% below the best %.0f/s", s.Workers, *s.SuccessesPerSec, best))
+		case *s.IdlePct >= maxIdle:
+			why = append(why, fmt.Sprintf("W=%d: idle %.1f%% is not below --max-idle-pct %v", s.Workers, *s.IdlePct, maxIdle))
+		case *s.ConnectErrFrac > 0:
+			why = append(why, fmt.Sprintf("W=%d: dial errors %.2f%%", s.Workers, 100**s.ConnectErrFrac))
+		default:
+			w := s.Workers
+			return &w, fmt.Sprintf("smallest W within 5%% of the best %.0f/s (W=%d) with idle %.1f%% below %v and no dial errors", best, bestW, *s.IdlePct, maxIdle)
+		}
+	}
+	return nil, fmt.Sprintf("no W qualifies (best %.0f/s at W=%d); %s", best, bestW, strings.Join(why, "; "))
+}
+
+func (r *calibrateReport) refresh() {
+	r.PerWorker = summarizeWorkers(r.WorkerList, r.Runs)
+	r.RecommendedW, r.RecommendedReason = recommendWorkers(r.PerWorker, r.MaxIdlePct)
+}
+
+// runCalibrate runs cfg.Blocks passes over cfg.Workers, checkpointing after
+// each run. A fatal error, cancellation included, writes a failed partial with
+// the interrupted run under incomplete_run.
+func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (calibrateReport, error) {
+	if cfg.Out != "" {
+		if err := refuseExistingOutput(cfg.Out); err != nil {
+			return calibrateReport{}, err
+		}
+	}
+	report := calibrateReport{
+		reportHeader:    reportHeader{Provenance: cfg.Provenance},
+		Mode:            "overhead",
+		OverheadMode:    overheadCalibrate,
+		Load:            "closed:" + joinInts(cfg.Workers),
+		WorkerList:      cfg.Workers,
+		NumIPs:          max(cfg.Load.NumIPs, 1),
+		ClkTck:          cfg.ClkTck,
+		GeneratedAt:     time.Now().Format(time.RFC3339),
+		StealLimitPct:   cfg.StealLimitPct,
+		MaxIdlePct:      cfg.MaxIdlePct,
+		BlocksRequested: cfg.Blocks,
+		Runs:            []calibrateRun{},
+	}
+	fail := func(block, w int, interrupted bool, cause error) (calibrateReport, error) {
+		report.FailedAt = &failedAt{Mode: report.Mode, RepeatIndex: block}
+		report.Error = cause.Error()
+		if interrupted {
+			report.IncompleteRun = &calibrateRun{Block: block, Workers: w}
+		}
+		report.refresh()
+		if cfg.Out == "" {
+			return report, cause
+		}
+		return report, failPartial(cfg.Out, report, cause)
+	}
+	for block := 0; block < cfg.Blocks; block++ {
+		for _, w := range cfg.Workers {
+			if ctx.Err() != nil {
+				return fail(block, w, false, ctx.Err())
+			}
+			runCfg := cfg
+			runCfg.Load = loadSpec{Kind: loadClosed, Workers: w, NumIPs: cfg.Load.NumIPs}
+			fmt.Fprintf(os.Stderr, "pathpulse-bench: calibrate pass %d/%d W=%d\n", block+1, cfg.Blocks, w)
+			arm, err := runArm(ctx, env, runCfg, block, 0, "off")
+			if err != nil {
+				return fail(block, w, true, fmt.Errorf("pass %d W=%d: %w", block, w, err))
+			}
+			run := calibrateRun{Block: block, Workers: w, Arm: arm}
+			run.Status, run.Reason = classifyBlock([]armResult{arm}, cfg.StealLimitPct)
+			report.Runs = append(report.Runs, run)
+			report.refresh()
+			if cfg.Out != "" {
+				if err := writePartial(cfg.Out, report); err != nil {
+					return report, fmt.Errorf("checkpoint after pass %d W=%d: %w", block, w, err)
+				}
+			}
+		}
+	}
+	report.Complete = true
+	report.refresh()
+	report.Provenance.EndedAt = time.Now().UTC().Format(time.RFC3339)
+	if cfg.Out != "" {
+		if err := writeFinal(cfg.Out, report); err != nil {
+			return report, err
+		}
+	}
+	return report, nil
+}
+
+func joinInts(v []int) string {
+	parts := make([]string, len(v))
+	for i, n := range v {
+		parts[i] = fmt.Sprint(n)
+	}
+	return strings.Join(parts, ",")
+}

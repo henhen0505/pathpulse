@@ -59,6 +59,9 @@ type hostInfo struct {
 	VCPUs            int    `json:"vcpus"`
 	CPUModel         string `json:"cpu_model"`
 	PreemptMode      string `json:"preempt_mode"`
+	PreemptSource    string `json:"preempt_mode_source"`
+	Lockdown         string `json:"lockdown"`
+	LockdownRaw      string `json:"lockdown_raw"`
 	BPFStatsEnabled  string `json:"bpf_stats_enabled"`
 	MemTotal         string `json:"mem_total"`
 	Hypervisor       string `json:"hypervisor"`
@@ -108,6 +111,7 @@ const (
 	kernelReleasePath = "/proc/sys/kernel/osrelease"
 	cpuInfoPath       = "/proc/cpuinfo"
 	preemptPath       = "/sys/kernel/debug/sched/preempt"
+	lockdownPath      = "/sys/kernel/security/lockdown"
 	bpfStatsPath      = "/proc/sys/kernel/bpf_stats_enabled"
 	memInfoPath       = "/proc/meminfo"
 
@@ -178,7 +182,8 @@ func binaryFromBuildInfo(bi *debug.BuildInfo) binaryInfo {
 func collectHost(src provenanceSources) hostInfo {
 	h := hostInfo{VCPUs: src.numCPU()}
 	h.KernelRelease = readTrimmed(src, kernelReleasePath)
-	h.PreemptMode = activePreemptMode(readTrimmed(src, preemptPath))
+	h.PreemptMode, h.PreemptSource = preemptMode(src, h.KernelRelease)
+	h.Lockdown, h.LockdownRaw = lockdownState(src)
 	h.BPFStatsEnabled = readTrimmed(src, bpfStatsPath)
 	h.IPLocalPortRange = readTrimmed(src, ipLocalPortRangePath)
 	h.TCPTWReuse = readTrimmed(src, tcpTWReusePath)

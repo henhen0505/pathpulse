@@ -41,6 +41,8 @@ import (
 const (
 	overheadOnOff = "on-off"
 	overheadAA    = "aa"
+
+	overheadCalibrate = "calibrate"
 )
 
 // Block statuses.
@@ -61,12 +63,18 @@ type overheadConfig struct {
 	SettleTW      uint64
 	SettleMax     time.Duration
 	StealLimitPct float64
-	Window        string
-	RingPoll      string
-	CollectorURL  string
-	Out           string
-	ClkTck        int64
-	Provenance    provenance
+	// MaxIdlePct and MaxConnectErrFrac are the closed-loop saturation limits;
+	// MaxIdlePct is unused with a fixed load.
+	MaxIdlePct        float64
+	MaxConnectErrFrac float64
+	// Workers is the list a calibrate run steps through, in order.
+	Workers      []int
+	Window       string
+	RingPoll     string
+	CollectorURL string
+	Out          string
+	ClkTck       int64
+	Provenance   provenance
 }
 
 // overheadEnv is everything an arm reads from or starts on the host,
@@ -85,7 +93,7 @@ type overheadEnv struct {
 	status     func(pid int) (statusMem, error)
 	bpfMem     func(pid int) (uint64, string, string)
 	buildInfo  func(exePath string) (*debug.BuildInfo, error)
-	newLoad    func(spec loadSpec, target string) loadGen
+	newLoad    func(spec loadSpec, target string) (loadGen, error)
 	sleep      func(context.Context, time.Duration) error
 	tempDir    func() (string, error)
 	freeAddr   func() (string, error)
@@ -119,7 +127,7 @@ func liveOverheadEnv(clkTck int64) *overheadEnv {
 		status:     readStatusMem,
 		bpfMem:     bpfKernelMemory,
 		buildInfo:  liveProvenance.daemonBuildInfo,
-		newLoad:    func(spec loadSpec, target string) loadGen { return spec.New(target) },
+		newLoad:    func(spec loadSpec, target string) (loadGen, error) { return spec.New(target) },
 		sleep:      sleepCtx,
 		tempDir:    func() (string, error) { return os.MkdirTemp("", "pathpulse-bench-") },
 		freeAddr:   freeLoopbackAddr,
@@ -329,12 +337,15 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		}
 	}
 
-	target, stopTarget, err := startSelfTarget()
+	target, stopTarget, err := startSelfTargetIPs(max(cfg.Load.NumIPs, 1))
 	if err != nil {
 		return ctxFail("self-target listener: %v", err)
 	}
 	defer func() { _ = stopTarget() }()
-	load := env.newLoad(cfg.Load, target)
+	load, err := env.newLoad(cfg.Load, target)
+	if err != nil {
+		return ctxFail("load: %v", err)
+	}
 	stopLoad := load.Start(ctx)
 	defer stopLoad()
 
@@ -583,6 +594,34 @@ func classifyBlock(arms []armResult, limitPct float64) (status, reason string) {
 	return blockValid, ""
 }
 
+// closedLoopValidity checks a closed-loop block's saturation: every arm
+// without the agent must have system idle below --max-idle-pct, and in every
+// arm the dial errors (connect and pre-connect) must be at most
+// --max-connect-error-frac of the attempts. A load that left the CPU idle, or
+// that ran out of ports, does not show what the agent costs at saturation.
+// It returns the reasons, empty when the block counts.
+func closedLoopValidity(arms []armResult, cfg overheadConfig) []string {
+	var out []string
+	for _, a := range arms {
+		if !a.AgentPresent && a.System != nil && a.System.IdlePctOfTotal >= cfg.MaxIdlePct {
+			out = append(out, fmt.Sprintf("not saturated: %s-arm idle %.1f%% is not below --max-idle-pct %v", a.Label, a.System.IdlePctOfTotal, cfg.MaxIdlePct))
+		}
+		if f := a.errorFraction(); f > cfg.MaxConnectErrFrac {
+			out = append(out, fmt.Sprintf("connect errors %.1f%% in arm %s exceed --max-connect-error-frac %v (port exhaustion?)", 100*f, a.Label, cfg.MaxConnectErrFrac))
+		}
+	}
+	return out
+}
+
+// errorFraction is the window's dial errors over its attempts; 0 with no
+// attempts, which an arm that measured nothing has already been invalidated for.
+func (a *armResult) errorFraction() float64 {
+	if a.WindowAttempts == 0 {
+		return 0
+	}
+	return float64(a.ConnectErrors+a.PreconnectErrors) / float64(a.WindowAttempts)
+}
+
 func runBlock(ctx context.Context, env *overheadEnv, cfg overheadConfig, idx int, order [2]string) (overheadBlock, error) {
 	b := overheadBlock{Index: idx, Order: order[:], Arms: []armResult{}}
 	for pos, label := range order {
@@ -599,6 +638,11 @@ func runBlock(ctx context.Context, env *overheadEnv, cfg overheadConfig, idx int
 	b.Status, b.Reason = classifyBlock(b.Arms, cfg.StealLimitPct)
 	if b.Status == blockInvalid && len(b.Arms) < len(order) {
 		b.Reason += fmt.Sprintf("; arm %s not run", order[len(b.Arms)])
+	}
+	if b.Status != blockInvalid && cfg.Load.Kind == loadClosed {
+		if reasons := closedLoopValidity(b.Arms, cfg); len(reasons) > 0 {
+			b.Status, b.Reason = blockInvalid, strings.Join(reasons, "; ")
+		}
 	}
 	return b, nil
 }
@@ -618,6 +662,13 @@ type overheadReport struct {
 	BlocksExcluded int             `json:"blocks_excluded_steal"`
 	BlocksInvalid  int             `json:"blocks_invalid"`
 	Blocks         []overheadBlock `json:"blocks"`
+	// IncompleteBlock holds the arms completed in the block a fatal error
+	// (including cancellation) interrupted. It is not counted in any tally.
+	IncompleteBlock *incompleteBlock `json:"incomplete_block,omitempty"`
+	// Closed-loop settings, present with a closed load.
+	NumIPs            int      `json:"num_ips,omitempty"`
+	MaxIdlePct        *float64 `json:"max_idle_pct,omitempty"`
+	MaxConnectErrFrac *float64 `json:"max_connect_error_frac,omitempty"`
 }
 
 func (r *overheadReport) tally() {
@@ -655,6 +706,10 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		Requested:     cfg.Blocks,
 		Blocks:        []overheadBlock{},
 	}
+	if cfg.Load.Kind == loadClosed {
+		report.NumIPs = max(cfg.Load.NumIPs, 1)
+		report.MaxIdlePct, report.MaxConnectErrFrac = &cfg.MaxIdlePct, &cfg.MaxConnectErrFrac
+	}
 	fail := func(index int, cause error) (overheadReport, error) {
 		report.FailedAt = &failedAt{Mode: report.Mode, RepeatIndex: index}
 		report.Error = cause.Error()
@@ -670,10 +725,7 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		}
 		block, err := runBlock(ctx, env, cfg, i, order)
 		if err != nil {
-			if len(block.Arms) > 0 {
-				block.Status, block.Reason = blockInvalid, "run stopped: "+err.Error()
-				report.Blocks = append(report.Blocks, block)
-			}
+			report.IncompleteBlock = &incompleteBlock{Index: i, Order: order[:], Arms: append([]armResult{}, block.Arms...)}
 			return fail(i, fmt.Errorf("block %d: %w", i, err))
 		}
 		report.Blocks = append(report.Blocks, block)
@@ -693,4 +745,12 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		}
 	}
 	return report, nil
+}
+
+// incompleteBlock is the block a fatal error interrupted: the arms that
+// completed before it, none of the interrupted arm.
+type incompleteBlock struct {
+	Index int         `json:"index"`
+	Order []string    `json:"order"`
+	Arms  []armResult `json:"arms"`
 }

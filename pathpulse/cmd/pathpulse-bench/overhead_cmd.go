@@ -16,7 +16,7 @@ import (
 // exec; each on arm records the running process's own.
 func overheadProvenance(src provenanceSources, cfg overheadConfig, benchConfig any, instanceType string) provenance {
 	p := collectProvenance(src, 0, nil, instanceType, benchConfig)
-	if cfg.Mode == overheadAA {
+	if cfg.Mode == overheadAA || cfg.Mode == overheadCalibrate {
 		p.DaemonBinary = binaryInfo{
 			VCS:         vcsInfo{Revision: "unknown", Modified: "unknown"},
 			GoVersion:   "unknown",
@@ -39,8 +39,8 @@ func overheadProvenance(src provenanceSources, cfg overheadConfig, benchConfig a
 func runOverheadCmd(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("overhead", flag.ContinueOnError)
 	agentBin := flags.String("agent-bin", "", "path to the pathpulse binary, which must be named pathpulse (required for --mode on-off)")
-	mode := flags.String("mode", overheadOnOff, "on-off, or aa (off vs off, the noise-floor control)")
-	load := flags.String("load", "fixed:1000", "load: fixed:RATE (closed:W is not implemented yet)")
+	mode := flags.String("mode", overheadOnOff, "on-off, aa (off vs off, the noise-floor control), or calibrate (off arms only, to choose the closed-loop W)")
+	load := flags.String("load", "fixed:1000", "load: fixed:RATE, closed:W, or with --mode calibrate closed:W1,W2,...")
 	blocks := flags.Int("blocks", 10, "number of blocks (one on arm and one off arm each)")
 	seed := flags.Int64("seed", 1, "seed for the arm order of each block")
 	warmup := flags.Duration("warmup", 10*time.Second, "warmup before the measured window")
@@ -52,20 +52,54 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 	ringPoll := flags.String("ring-poll-interval", "", "daemon --ring-poll-interval (empty: the daemon default)")
 	collectorURL := flags.String("collector-url", "", "daemon --collector-url (empty: collector off)")
 	instanceType := flags.String("instance-type", "", "instance type of this host, recorded verbatim in the report provenance")
+	numIPs := flags.Int("num-ips", 1, "closed load: spread dials over 127.0.0.1..127.0.0.N (1..255) so ephemeral ports are not exhausted before the CPU saturates")
+	maxIdle := flags.Float64("max-idle-pct", 0, "closed load: a block counts only if the off arm's system idle percent is below this (required with closed:)")
+	maxConnErr := flags.Float64("max-connect-error-frac", 0, "closed load: dial errors allowed as a fraction of attempts, 0..1")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-overhead-<timestamp>.json)")
-	const usage = "usage: pathpulse-bench overhead --agent-bin path --mode on-off|aa --load fixed:R --steal-limit-pct X [--blocks N] [--seed N] [--warmup d] [--steady d] [--settle-tw N] [--settle-max d] [--window d] [--ring-poll-interval d] [--collector-url u] [--instance-type s] [--out path]"
+	const usage = "usage: pathpulse-bench overhead --agent-bin path --mode on-off|aa|calibrate --load fixed:R|closed:W|closed:W1,W2,... --steal-limit-pct X [--max-idle-pct X] [--num-ips N] [--max-connect-error-frac F] [--blocks N] [--seed N] [--warmup d] [--steady d] [--settle-tw N] [--settle-max d] [--window d] [--ring-poll-interval d] [--collector-url u] [--instance-type s] [--out path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
 	if flags.NArg() != 0 {
 		return fmt.Errorf("%s", usage)
 	}
-	if *mode != overheadOnOff && *mode != overheadAA {
-		return fmt.Errorf("--mode %q: want on-off or aa", *mode)
+	if *mode != overheadOnOff && *mode != overheadAA && *mode != overheadCalibrate {
+		return fmt.Errorf("--mode %q: want on-off, aa or calibrate", *mode)
 	}
-	spec, err := parseLoadSpec(*load)
-	if err != nil {
+	var spec loadSpec
+	var workerList []int
+	var err error
+	if *mode == overheadCalibrate {
+		if workerList, err = parseWorkerList(*load); err != nil {
+			return err
+		}
+		spec = loadSpec{Kind: loadClosed, Workers: workerList[0]}
+		if !flagWasSet(flags, "blocks") {
+			*blocks = 1
+		}
+	} else if spec, err = parseLoadSpec(*load); err != nil {
 		return err
+	}
+	if spec.Kind == loadClosed {
+		if !flagWasSet(flags, "max-idle-pct") {
+			return fmt.Errorf("%s: --max-idle-pct is required with a closed load and must be set before the run", usage)
+		}
+		if math.IsNaN(*maxIdle) || *maxIdle <= 0 || *maxIdle > 100 {
+			return fmt.Errorf("--max-idle-pct: %v is outside (0, 100]", *maxIdle)
+		}
+		if math.IsNaN(*maxConnErr) || *maxConnErr < 0 || *maxConnErr > 1 {
+			return fmt.Errorf("--max-connect-error-frac: %v is outside 0..1", *maxConnErr)
+		}
+		if *numIPs < 1 || *numIPs > maxIPs {
+			return fmt.Errorf("--num-ips: %d is outside 1..%d", *numIPs, maxIPs)
+		}
+		spec.NumIPs = *numIPs
+	} else {
+		for _, name := range []string{"num-ips", "max-idle-pct", "max-connect-error-frac"} {
+			if flagWasSet(flags, name) {
+				return fmt.Errorf("--%s applies only to a closed load, not %s", name, spec)
+			}
+		}
 	}
 	if *blocks < 1 {
 		return fmt.Errorf("--blocks: %d must be at least 1", *blocks)
@@ -102,41 +136,57 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 
 	clkTck := detectClkTck()
 	cfg := overheadConfig{
-		AgentBin:      bin,
-		Mode:          *mode,
-		Load:          spec,
-		Blocks:        *blocks,
-		Seed:          *seed,
-		Warmup:        *warmup,
-		Steady:        *steady,
-		SettleTW:      *settleTW,
-		SettleMax:     *settleMax,
-		StealLimitPct: *stealLimit,
-		Window:        *window,
-		RingPoll:      *ringPoll,
-		CollectorURL:  *collectorURL,
-		Out:           *out,
-		ClkTck:        clkTck,
+		AgentBin:          bin,
+		Mode:              *mode,
+		Load:              spec,
+		Blocks:            *blocks,
+		Seed:              *seed,
+		Warmup:            *warmup,
+		Steady:            *steady,
+		SettleTW:          *settleTW,
+		SettleMax:         *settleMax,
+		StealLimitPct:     *stealLimit,
+		MaxIdlePct:        *maxIdle,
+		MaxConnectErrFrac: *maxConnErr,
+		Workers:           workerList,
+		Window:            *window,
+		RingPoll:          *ringPoll,
+		CollectorURL:      *collectorURL,
+		Out:               *out,
+		ClkTck:            clkTck,
 	}
 	benchConfig := map[string]any{
-		"agent_bin":          bin,
-		"mode":               *mode,
-		"load":               spec.String(),
-		"blocks":             *blocks,
-		"seed":               *seed,
-		"block_order":        blockOrders(*mode, *blocks, *seed),
-		"warmup":             warmup.String(),
-		"steady":             steady.String(),
-		"settle_tw":          *settleTW,
-		"settle_max":         settleMax.String(),
-		"steal_limit_pct":    *stealLimit,
-		"window":             orDefault(*window),
-		"ring_poll_interval": orDefault(*ringPoll),
-		"collector_url":      orDefault(*collectorURL),
-		"collector_enabled":  *collectorURL != "",
-		"top_polling":        false,
+		"agent_bin":              bin,
+		"mode":                   *mode,
+		"load":                   spec.String(),
+		"blocks":                 *blocks,
+		"seed":                   *seed,
+		"block_order":            orderFor(*mode, *blocks, *seed),
+		"warmup":                 warmup.String(),
+		"steady":                 steady.String(),
+		"settle_tw":              *settleTW,
+		"settle_max":             settleMax.String(),
+		"steal_limit_pct":        *stealLimit,
+		"window":                 orDefault(*window),
+		"ring_poll_interval":     orDefault(*ringPoll),
+		"collector_url":          orDefault(*collectorURL),
+		"collector_enabled":      *collectorURL != "",
+		"top_polling":            false,
+		"num_ips":                spec.NumIPs,
+		"max_idle_pct":           *maxIdle,
+		"max_connect_error_frac": *maxConnErr,
+		"worker_list":            workerList,
 	}
 	cfg.Provenance = overheadProvenance(liveProvenance, cfg, benchConfig, *instanceType)
+
+	if *mode == overheadCalibrate {
+		rep, err := runCalibrate(ctx, liveOverheadEnv(clkTck), cfg)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: wrote %s (recommended_w: %s)\n", cfg.Out, recommendedText(rep.RecommendedW, rep.RecommendedReason))
+		return nil
+	}
 
 	report, err := runOverhead(ctx, liveOverheadEnv(clkTck), cfg)
 	if err != nil {
@@ -155,4 +205,19 @@ func orDefault(s string) string {
 		return "default"
 	}
 	return s
+}
+
+// orderFor is the arm order of each block; calibrate has no arm pairs.
+func orderFor(mode string, blocks int, seed int64) any {
+	if mode == overheadCalibrate {
+		return nil
+	}
+	return blockOrders(mode, blocks, seed)
+}
+
+func recommendedText(w *int, reason string) string {
+	if w == nil {
+		return "none (" + reason + ")"
+	}
+	return fmt.Sprintf("%d (%s)", *w, reason)
 }

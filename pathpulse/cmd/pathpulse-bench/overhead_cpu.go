@@ -15,17 +15,20 @@ func busyJiffies(t cpuTimes) uint64 {
 // counters of the aggregate /proc/stat line. The *Pct fields are percent of
 // one CPU summed across CPUs (two fully busy CPUs read 200); StealPctOfTotal
 // is steal over all CPU time in the window, the figure --steal-limit-pct is
-// compared with.
+// compared with; IdlePctOfTotal is idle (not iowait) over all CPU time, the
+// figure --max-idle-pct is compared with.
 type sysCPU struct {
 	ElapsedSeconds  float64 `json:"elapsed_seconds"`
 	BusyJiffies     uint64  `json:"busy_jiffies"`
 	StealJiffies    uint64  `json:"steal_jiffies"`
+	IdleJiffies     uint64  `json:"idle_jiffies"`
 	IowaitJiffies   uint64  `json:"iowait_jiffies"`
 	TotalJiffies    uint64  `json:"total_jiffies"`
 	BusyPct         float64 `json:"busy_pct_of_one_cpu"`
 	StealPct        float64 `json:"steal_pct_of_one_cpu"`
 	IowaitPct       float64 `json:"iowait_pct_of_one_cpu"`
 	StealPctOfTotal float64 `json:"steal_pct_of_total"`
+	IdlePctOfTotal  float64 `json:"idle_pct_of_total"`
 }
 
 func jiffiesDelta(name string, pre, post uint64) (uint64, error) {
@@ -53,6 +56,7 @@ func computeSysCPU(pre, post cpuTimes, elapsed time.Duration, clkTck int64) (sys
 	}{
 		{"busy", busyJiffies(pre), busyJiffies(post), &s.BusyJiffies},
 		{"steal", pre.Steal, post.Steal, &s.StealJiffies},
+		{"idle", pre.Idle, post.Idle, &s.IdleJiffies},
 		{"iowait", pre.Iowait, post.Iowait, &s.IowaitJiffies},
 		{"total", pre.Total, post.Total, &s.TotalJiffies},
 	}
@@ -70,6 +74,7 @@ func computeSysCPU(pre, post cpuTimes, elapsed time.Duration, clkTck int64) (sys
 	s.StealPct = 100 * float64(s.StealJiffies) / perCPU
 	s.IowaitPct = 100 * float64(s.IowaitJiffies) / perCPU
 	s.StealPctOfTotal = 100 * float64(s.StealJiffies) / float64(s.TotalJiffies)
+	s.IdlePctOfTotal = 100 * float64(s.IdleJiffies) / float64(s.TotalJiffies)
 	return s, nil
 }
 
