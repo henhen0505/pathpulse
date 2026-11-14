@@ -1,16 +1,17 @@
 // Command pathpulse-bench is PathPulse's load-generator/benchmark harness.
-// It is test/benchmark tooling, not a shipped release artifact: it dials
-// TCP connections at controlled rates against an already-running
-// `pathpulse run` daemon (started separately, per this project's existing
-// pattern for privileged runs) and reads that daemon's own /proc entries
-// and HTTP endpoints as an unprivileged observer. It never needs root
-// itself.
+// It is test/benchmark tooling, not a shipped release artifact. It dials
+// TCP connections at controlled rates and reads the daemon's /proc entries
+// and HTTP endpoints. rate-sweep, cardinality-sweep and reconcile run
+// against an already-running `pathpulse run` daemon; run them with sudo so
+// the daemon's build info and BPF map memory can be read. overhead starts
+// and stops its own daemon and always needs root.
 //
-// Three modes:
+// Four modes:
 //
 //	pathpulse-bench rate-sweep       [flags]
 //	pathpulse-bench cardinality-sweep [flags]
 //	pathpulse-bench reconcile         [flags]
+//	pathpulse-bench overhead          [flags]   (starts its own daemon; needs root)
 package main
 
 import (
@@ -32,7 +33,7 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	const usage = "usage: pathpulse-bench <rate-sweep|cardinality-sweep|reconcile> [flags]"
+	const usage = "usage: pathpulse-bench <rate-sweep|cardinality-sweep|reconcile|overhead> [flags]"
 	if len(args) == 0 {
 		return fmt.Errorf(usage)
 	}
@@ -40,6 +41,8 @@ func run(ctx context.Context, args []string) error {
 	switch args[0] {
 	case "rate-sweep":
 		return runRateSweepCmd(ctx, args[1:])
+	case "overhead":
+		return runOverheadCmd(ctx, args[1:])
 	case "reconcile":
 		return runReconcileCmd(ctx, args[1:])
 	case "cardinality-sweep":

@@ -14,9 +14,9 @@ func TestParseCPUStat(t *testing.T) {
 		want    cpuTimes
 		wantErr string
 	}{
-		{"ten counters", "cpu  100 20 30 400 5 6 7 8 90 10\ncpu0 1 1 1 1 1 1 1 1 1 1\n", cpuTimes{Total: 576, Steal: 8}, ""},
-		{"eight counters", "cpu 1 2 3 4 5 6 7 8\n", cpuTimes{Total: 36, Steal: 8}, ""},
-		{"aggregate not first", "intr 1\ncpu  1 1 1 1 1 1 1 1 0 0\n", cpuTimes{Total: 8, Steal: 1}, ""},
+		{"ten counters", "cpu  100 20 30 400 5 6 7 8 90 10\ncpu0 1 1 1 1 1 1 1 1 1 1\n", cpuTimes{User: 100, Nice: 20, System: 30, Idle: 400, Iowait: 5, Irq: 6, Softirq: 7, Total: 576, Steal: 8}, ""},
+		{"eight counters", "cpu 1 2 3 4 5 6 7 8\n", cpuTimes{User: 1, Nice: 2, System: 3, Idle: 4, Iowait: 5, Irq: 6, Softirq: 7, Total: 36, Steal: 8}, ""},
+		{"aggregate not first", "intr 1\ncpu  1 1 1 1 1 1 1 1 0 0\n", cpuTimes{User: 1, Nice: 1, System: 1, Idle: 1, Iowait: 1, Irq: 1, Softirq: 1, Total: 8, Steal: 1}, ""},
 		{"per-cpu lines are not the aggregate", "cpu0 1 1 1 1 1 1 1 1\n", cpuTimes{}, "no aggregate cpu line"},
 		{"no steal column", "cpu 1 2 3 4 5 6 7\n", cpuTimes{}, "7 counters"},
 		{"non-numeric", "cpu 1 2 x 4 5 6 7 8\n", cpuTimes{}, "parse cpu counter 2"},
@@ -79,7 +79,7 @@ func TestReadStealSample(t *testing.T) {
 	t.Cleanup(func() { readSystemStat = orig })
 
 	readSystemStat = func() ([]byte, error) { return []byte("cpu 1 1 1 1 1 1 1 4 0 0\n"), nil }
-	if s := readStealSample(); s.err != nil || s.times != (cpuTimes{Total: 11, Steal: 4}) {
+	if s := readStealSample(); s.err != nil || s.times != (cpuTimes{User: 1, Nice: 1, System: 1, Idle: 1, Iowait: 1, Irq: 1, Softirq: 1, Total: 11, Steal: 4}) {
 		t.Errorf("sample = %+v", s)
 	}
 	readSystemStat = func() ([]byte, error) { return nil, fmt.Errorf("open: %w", fs.ErrPermission) }

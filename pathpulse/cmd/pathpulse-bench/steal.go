@@ -17,8 +17,9 @@ var readSystemStat = func() ([]byte, error) { return os.ReadFile(systemStatPath)
 // user+nice+system+idle+iowait+irq+softirq+steal; guest and guest_nice are
 // already counted inside user and nice, so they are left out.
 type cpuTimes struct {
-	Total uint64
-	Steal uint64
+	User, Nice, System, Idle, Iowait, Irq, Softirq uint64
+	Total                                          uint64
+	Steal                                          uint64
 }
 
 // parseCPUStat parses the aggregate "cpu" line of /proc/stat. A line with
@@ -34,6 +35,7 @@ func parseCPUStat(stat string) (cpuTimes, error) {
 			return cpuTimes{}, fmt.Errorf("aggregate cpu line has %d counters, want at least 8 (through steal)", len(fields)-1)
 		}
 		var t cpuTimes
+		cols := [8]*uint64{&t.User, &t.Nice, &t.System, &t.Idle, &t.Iowait, &t.Irq, &t.Softirq, &t.Steal}
 		for i, f := range fields[1:9] {
 			v, err := strconv.ParseUint(f, 10, 64)
 			if err != nil {
@@ -43,9 +45,7 @@ func parseCPUStat(stat string) (cpuTimes, error) {
 				return cpuTimes{}, fmt.Errorf("cpu counters overflow uint64")
 			}
 			t.Total += v
-			if i == 7 {
-				t.Steal = v
-			}
+			*cols[i] = v
 		}
 		return t, nil
 	}
