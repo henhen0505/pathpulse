@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -196,6 +197,8 @@ func TestRunRateSweepCanceledContext(t *testing.T) {
 		Cooldown:    time.Hour,
 		Quick:       true,
 		ClkTck:      100,
+		LedgerPath:  filepath.Join(t.TempDir(), "ledger.jsonl"),
+		Provenance:  provenance{Host: hostInfo{MachineID: "test-machine"}},
 	}
 	report, err := runRateSweep(ctx, cfg)
 	if !errors.Is(err, context.Canceled) {

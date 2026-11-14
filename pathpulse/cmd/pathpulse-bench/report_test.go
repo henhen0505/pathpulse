@@ -58,9 +58,13 @@ func rateCfg(out string, runPoint func(context.Context, rateSweepConfig, int, in
 		Rates:    []int{100, 200},
 		Repeats:  2,
 		Out:      out,
-		runPoint: runPoint,
+		// Next to the report's directory, inside the test's temp root, so tests
+		// that list the report dir do not see it.
+		LedgerPath: filepath.Join(filepath.Dir(out)+".ledger", "ledger.jsonl"),
+		runPoint:   runPoint,
 		Provenance: provenance{
 			StartedAt: "2026-01-01T00:00:00Z",
+			Host:      hostInfo{MachineID: "test-machine"},
 		},
 	}
 }
@@ -143,7 +147,9 @@ func TestRateSweepErrorMidSweep(t *testing.T) {
 		}
 		return fakeRun(1), nil
 	}
-	_, err := runRateSweep(context.Background(), rateCfg(out, runPoint))
+	cfg := rateCfg(out, runPoint)
+	cfg.LedgerPath = filepath.Join(t.TempDir(), "ledger.jsonl")
+	_, err := runRateSweep(context.Background(), cfg)
 	if !errors.Is(err, errBoom) {
 		t.Fatalf("error = %v, want errBoom", err)
 	}
@@ -189,7 +195,10 @@ func TestRateSweepFailureWriteErrorIsJoined(t *testing.T) {
 	runPoint := func(context.Context, rateSweepConfig, int, int, string) (runResult, error) {
 		return runResult{}, errBoom
 	}
-	_, err := runRateSweep(context.Background(), rateCfg(out, runPoint))
+	cfg := rateCfg(out, runPoint)
+	// The ledger must not be the thing that creates the missing report dir.
+	cfg.LedgerPath = filepath.Join(t.TempDir(), "ledger.jsonl")
+	_, err := runRateSweep(context.Background(), cfg)
 	if !errors.Is(err, errBoom) {
 		t.Fatalf("error = %v, want it to wrap the run error", err)
 	}

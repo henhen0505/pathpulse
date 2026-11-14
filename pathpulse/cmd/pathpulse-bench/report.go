@@ -11,6 +11,7 @@ import (
 // reportHeader is embedded in every report. Complete is true only on a
 // finished sweep; a report without it, or with it false, is a partial.
 type reportHeader struct {
+	LedgerRef
 	Complete   bool       `json:"complete"`
 	FailedAt   *failedAt  `json:"failed_at,omitempty"`
 	Error      string     `json:"error,omitempty"`

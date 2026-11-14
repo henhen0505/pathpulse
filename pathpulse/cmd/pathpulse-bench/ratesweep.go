@@ -33,8 +33,10 @@ type rateSweepConfig struct {
 	Cooldown    time.Duration
 	Quick       bool
 	Out         string
-	ClkTck      int64
-	Comm        string // this tool's own comm, matched against the daemon's edges
+	// LedgerPath is the run ledger; it is required and cannot be disabled.
+	LedgerPath string
+	ClkTck     int64
+	Comm       string // this tool's own comm, matched against the daemon's edges
 
 	// LossTolerance is the pre-set threshold, in attempts; without it the loss
 	// status is not_evaluated.
@@ -63,7 +65,8 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	lossTol := flags.Int64("loss-tolerance", 0, "pre-set loss threshold in attempts (no default; without it loss_status is not_evaluated)")
 	instanceType := flags.String("instance-type", "", "instance type of this host, recorded verbatim in the report provenance")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-rate-sweep-<timestamp>.json)")
-	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--instance-type s] [--out path]"
+	ledgerPath := flags.String("ledger", defaultLedgerPath, "append-only run ledger; always on. Any other path makes the run unpublishable")
+	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--instance-type s] [--out path] [--ledger path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -85,6 +88,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		Cooldown:         *cooldown,
 		Quick:            *quick,
 		Out:              *out,
+		LedgerPath:       *ledgerPath,
 		InstanceType:     *instanceType,
 		ClkTck:           detectClkTck(),
 		LossTolerance:    *lossTol,
@@ -371,8 +375,21 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 	if runPoint == nil {
 		runPoint = runRatePoint
 	}
+	start := ledgerStart{
+		Subcommand: "rate-sweep", Mode: "rate-sweep", Rates: cfg.Rates, Out: cfg.Out,
+		BootID: cfg.Provenance.Host.BootID, MachineID: cfg.Provenance.Host.MachineID,
+		BenchRevision: cfg.Provenance.BenchBinary.VCS.Revision,
+	}
+	if cfg.HasLossTolerance {
+		tol := cfg.LossTolerance
+		start.LossTolerance = &tol
+	}
+	run, err := beginLedgerRun(cfg.LedgerPath, start)
+	if err != nil {
+		return rateSweepReport{}, err
+	}
 	report := rateSweepReport{
-		reportHeader:   reportHeader{Provenance: cfg.Provenance},
+		reportHeader:   reportHeader{Provenance: cfg.Provenance, LedgerRef: run.ref()},
 		Mode:           "rate-sweep",
 		Quick:          cfg.Quick,
 		AgentPID:       cfg.AgentPID,
@@ -398,10 +415,7 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 		report.FailedAt = &failedAt{Mode: report.Mode, Rate: &rate, RepeatIndex: repeat}
 		report.Error = cause.Error()
 		report.IncompletePoint = &incompleteRatePoint{TargetRatePerSec: rate, Runs: append([]runResult{}, runs...)}
-		if cfg.Out == "" {
-			return report, cause
-		}
-		return report, failPartial(cfg.Out, report, cause)
+		return report, run.fail(cfg.Out, report, cause, nil, intPtr(len(report.Points)))
 	}
 
 	for _, rate := range cfg.Rates {
@@ -440,7 +454,7 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 			}
 			if cfg.Out != "" {
 				if err := writePartial(cfg.Out, report); err != nil {
-					return report, fmt.Errorf("checkpoint after rate=%d run=%d: %w", rate, i, err)
+					return report, run.abort(fmt.Errorf("checkpoint after rate=%d run=%d: %w", rate, i, err), nil, intPtr(len(report.Points)))
 				}
 			}
 		}
@@ -449,10 +463,8 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 	report.Complete = true
 	report.IncompletePoint = nil
 	finishProvenance(&report.Provenance, liveProvenance)
-	if cfg.Out != "" {
-		if err := writeFinal(cfg.Out, report); err != nil {
-			return report, err
-		}
+	if err := run.complete(cfg.Out, report, nil, intPtr(len(report.Points))); err != nil {
+		return report, err
 	}
 	return report, nil
 }

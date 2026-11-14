@@ -56,7 +56,8 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 	maxIdle := flags.Float64("max-idle-pct", 0, "closed load: a block counts only if the off arm's system idle percent is below this (required with closed:)")
 	maxConnErr := flags.Float64("max-connect-error-frac", 0, "closed load: dial errors allowed as a fraction of attempts, 0..1")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-overhead-<timestamp>.json)")
-	const usage = "usage: pathpulse-bench overhead --agent-bin path --mode on-off|aa|calibrate --load fixed:R|closed:W|closed:W1,W2,... --steal-limit-pct X [--max-idle-pct X] [--num-ips N] [--max-connect-error-frac F] [--blocks N] [--seed N] [--warmup d] [--steady d] [--settle-tw N] [--settle-max d] [--window d] [--ring-poll-interval d] [--collector-url u] [--instance-type s] [--out path]"
+	ledgerPath := flags.String("ledger", defaultLedgerPath, "append-only run ledger; always on. Any other path makes the run unpublishable")
+	const usage = "usage: pathpulse-bench overhead --agent-bin path --mode on-off|aa|calibrate --load fixed:R|closed:W|closed:W1,W2,... --steal-limit-pct X [--max-idle-pct X] [--num-ips N] [--max-connect-error-frac F] [--blocks N] [--seed N] [--warmup d] [--steady d] [--settle-tw N] [--settle-max d] [--window d] [--ring-poll-interval d] [--collector-url u] [--instance-type s] [--out path] [--ledger path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -168,6 +169,7 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 		RingPoll:          *ringPoll,
 		CollectorURL:      *collectorURL,
 		Out:               *out,
+		LedgerPath:        *ledgerPath,
 		ClkTck:            clkTck,
 	}
 	benchConfig := map[string]any{

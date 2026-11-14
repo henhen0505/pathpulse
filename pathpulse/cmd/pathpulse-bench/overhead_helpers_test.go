@@ -389,7 +389,9 @@ func testOverheadConfig(t *testing.T, mode string) overheadConfig {
 		SettleMax:     50 * time.Millisecond,
 		StealLimitPct: 5,
 		Out:           t.TempDir() + "/overhead.json",
+		LedgerPath:    t.TempDir() + "/ledger.jsonl",
 		ClkTck:        100,
+		Provenance:    provenance{Host: hostInfo{MachineID: "test-machine"}},
 	}
 }
 

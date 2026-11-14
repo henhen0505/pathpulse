@@ -77,8 +77,25 @@ type overheadConfig struct {
 	RingPoll     string
 	CollectorURL string
 	Out          string
-	ClkTck       int64
-	Provenance   provenance
+	// LedgerPath is the run ledger; it is required and cannot be disabled.
+	LedgerPath string
+	ClkTck     int64
+	Provenance provenance
+}
+
+// ledgerStart describes this run for its ledger start line.
+func (c overheadConfig) ledgerStart() ledgerStart {
+	load := c.Load.String()
+	if c.Mode == overheadCalibrate {
+		load = "closed:" + joinInts(c.Workers)
+	}
+	h := c.Provenance.Host
+	return ledgerStart{
+		Subcommand: "overhead", Mode: c.Mode, Load: load,
+		Seed: &c.Seed, SeedSource: c.SeedSource, Blocks: &c.Blocks,
+		Out: c.Out, BootID: h.BootID, MachineID: h.MachineID,
+		BenchRevision: c.Provenance.BenchBinary.VCS.Revision,
+	}
 }
 
 // overheadEnv is everything an arm reads from or starts on the host,
@@ -775,8 +792,12 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 	if err != nil {
 		return overheadReport{}, err
 	}
+	run, err := beginLedgerRun(cfg.LedgerPath, cfg.ledgerStart())
+	if err != nil {
+		return overheadReport{}, err
+	}
 	report := overheadReport{
-		reportHeader:  reportHeader{Provenance: cfg.Provenance},
+		reportHeader:  reportHeader{Provenance: cfg.Provenance, LedgerRef: run.ref()},
 		SchemaVersion: overheadSchemaVersion,
 		Mode:          "overhead",
 		OverheadMode:  cfg.Mode,
@@ -804,10 +825,7 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		report.FailedAt = &failedAt{Mode: report.Mode, RepeatIndex: index}
 		report.Error = cause.Error()
 		report.tally()
-		if cfg.Out == "" {
-			return report, cause
-		}
-		return report, failPartial(cfg.Out, report, cause)
+		return report, run.fail(cfg.Out, report, cause, intPtr(len(report.Blocks)), nil)
 	}
 	for i, order := range orders {
 		if ctx.Err() != nil {
@@ -822,7 +840,7 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		report.tally()
 		if cfg.Out != "" {
 			if err := writePartial(cfg.Out, report); err != nil {
-				return report, fmt.Errorf("checkpoint after block %d: %w", i, err)
+				return report, run.abort(fmt.Errorf("checkpoint after block %d: %w", i, err), intPtr(len(report.Blocks)), nil)
 			}
 		}
 	}
@@ -830,10 +848,8 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 	report.tally()
 	finishProvenance(&report.Provenance, env.provenanceSource())
 	report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
-	if cfg.Out != "" {
-		if err := writeFinal(cfg.Out, report); err != nil {
-			return report, err
-		}
+	if err := run.complete(cfg.Out, report, intPtr(len(report.Blocks)), nil); err != nil {
+		return report, err
 	}
 	return report, nil
 }

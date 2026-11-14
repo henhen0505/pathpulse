@@ -562,6 +562,7 @@ func TestRateSweepCmdReport(t *testing.T) {
 		"--steady", "500ms",
 		"--cooldown", "10ms",
 		"--out", out,
+		"--ledger", filepath.Join(t.TempDir(), "ledger.jsonl"),
 	})
 	if err != nil {
 		t.Fatalf("runRateSweepCmd: %v", err)
@@ -846,6 +847,7 @@ func TestRateSweepCmdNormalizesTarget(t *testing.T) {
 		"--rates", "100", "--repeats", "1",
 		"--warmup", "10ms", "--steady", "300ms", "--cooldown", "10ms",
 		"--out", out,
+		"--ledger", filepath.Join(t.TempDir(), "ledger.jsonl"),
 	})
 	if err != nil {
 		t.Fatalf("runRateSweepCmd: %v", err)

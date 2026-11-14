@@ -176,8 +176,12 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 			return calibrateReport{}, err
 		}
 	}
+	led, err := beginLedgerRun(cfg.LedgerPath, cfg.ledgerStart())
+	if err != nil {
+		return calibrateReport{}, err
+	}
 	report := calibrateReport{
-		reportHeader:    reportHeader{Provenance: cfg.Provenance},
+		reportHeader:    reportHeader{Provenance: cfg.Provenance, LedgerRef: led.ref()},
 		SchemaVersion:   overheadSchemaVersion,
 		Seed:            cfg.Seed,
 		SeedSource:      cfg.SeedSource,
@@ -206,10 +210,7 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 			report.IncompleteRun = &calibrateRun{Block: block, Workers: w}
 		}
 		report.refresh()
-		if cfg.Out == "" {
-			return report, cause
-		}
-		return report, failPartial(cfg.Out, report, cause)
+		return report, led.fail(cfg.Out, report, cause, intPtr(len(report.Runs)), nil)
 	}
 	for block := 0; block < cfg.Blocks; block++ {
 		for _, w := range cfg.Workers {
@@ -231,7 +232,7 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 			report.refresh()
 			if cfg.Out != "" {
 				if err := writePartial(cfg.Out, report); err != nil {
-					return report, fmt.Errorf("checkpoint after pass %d W=%d: %w", block, w, err)
+					return report, led.abort(fmt.Errorf("checkpoint after pass %d W=%d: %w", block, w, err), intPtr(len(report.Runs)), nil)
 				}
 			}
 		}
@@ -240,10 +241,8 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 	report.refresh()
 	finishProvenance(&report.Provenance, env.provenanceSource())
 	report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
-	if cfg.Out != "" {
-		if err := writeFinal(cfg.Out, report); err != nil {
-			return report, err
-		}
+	if err := led.complete(cfg.Out, report, intPtr(len(report.Runs)), nil); err != nil {
+		return report, err
 	}
 	return report, nil
 }
