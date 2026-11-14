@@ -78,6 +78,12 @@ func fullFiles() map[string]string {
 		ipLocalPortRangePath: "32768\t60999\n",
 		tcpTWReusePath:       "2\n",
 		somaxconnPath:        "4096\n",
+		tcpMaxTWBucketsPath:  "32768\n",
+		bootIDPath:           "boot-1\n",
+		machineIDPath:        "machine-1\n",
+		assetTagPath:         "i-0123456789abcdef0\n",
+		noHZFullPath:         "\n",
+		cmdlinePath:          "ro quiet\n",
 		preemptPath:          "none voluntary (full)\n",
 		bpfStatsPath:         "1\n",
 		lockdownPath:         "[none] integrity confidentiality\n",
@@ -87,7 +93,9 @@ func fullFiles() map[string]string {
 
 func TestCollectProvenanceFull(t *testing.T) {
 	ring := map[string]uint64{"ring_poll_interval_ms": 50}
-	p := collectProvenance(goodSources(fullFiles()), 42, ring, "c7i.xlarge", map[string]any{"repeats": 3})
+	files := fullFiles()
+	files["/boot/config-6.6.0-test"] = "CONFIG_HZ=1000\nCONFIG_IRQ_TIME_ACCOUNTING=y\n"
+	p := collectProvenance(goodSources(files), 42, ring, "c7i.xlarge", map[string]any{"repeats": 3})
 
 	if p.StartedAt != "2026-01-02T03:04:05Z" || p.EndedAt != "" {
 		t.Errorf("timestamps = %q / %q", p.StartedAt, p.EndedAt)
@@ -99,7 +107,10 @@ func TestCollectProvenanceFull(t *testing.T) {
 		t.Errorf("daemon binary = %+v", p.DaemonBinary)
 	}
 	want := hostInfo{KernelRelease: "6.6.0-test", VCPUs: 8, CPUModel: "Test CPU @ 3GHz", PreemptMode: "full", PreemptSource: "debugfs", Lockdown: "none", LockdownRaw: "[none] integrity confidentiality", BPFStatsEnabled: "1",
-		MemTotal: "16384000 kB", Hypervisor: "true", IPLocalPortRange: "32768	60999", TCPTWReuse: "2", Somaxconn: "4096"}
+		MemTotal: "16384000 kB", Hypervisor: "true", IPLocalPortRange: "32768	60999", TCPTWReuse: "2", Somaxconn: "4096",
+		BootID: "boot-1", MachineID: "machine-1", InstanceID: "i-0123456789abcdef0", TCPMaxTWBuckets: "32768",
+		KconfigSource: kconfigBootFile, ConfigHZ: "1000", ConfigIRQTimeAccounting: "y", ConfigVirtCPUAccountGen: "not set", ConfigNoHZFull: "not set",
+		NoHZFull: "none", Cmdline: "ro quiet"}
 	if p.Host != want {
 		t.Errorf("host = %+v, want %+v", p.Host, want)
 	}

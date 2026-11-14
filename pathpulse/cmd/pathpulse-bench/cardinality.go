@@ -236,7 +236,7 @@ func runCardinalitySweep(ctx context.Context, cfg cardinalitySweepConfig) (cardi
 	}
 
 	report.Complete = true
-	report.Provenance.EndedAt = time.Now().UTC().Format(time.RFC3339)
+	finishProvenance(&report.Provenance, liveProvenance)
 	report.FlatteningCheck = buildFlatteningCheck(report.Points, true)
 	if cfg.Out != "" {
 		if err := writeFinal(cfg.Out, report); err != nil {

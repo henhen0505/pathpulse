@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"regexp"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -68,6 +69,28 @@ type hostInfo struct {
 	IPLocalPortRange string `json:"ip_local_port_range"`
 	TCPTWReuse       string `json:"tcp_tw_reuse"`
 	Somaxconn        string `json:"somaxconn"`
+
+	// Identity: ties a result to one boot of one machine. BootIDEnd is set by
+	// finishProvenance; a value different from BootID means a reboot during
+	// the run. InstanceID is the cloud instance id, only when the DMI asset
+	// tag has the shape of one.
+	BootID     string `json:"boot_id"`
+	BootIDEnd  string `json:"boot_id_end,omitempty"`
+	MachineID  string `json:"machine_id"`
+	InstanceID string `json:"instance_id"`
+
+	// Kernel CPU-accounting config. Each CONFIG_ value is as the config
+	// writes it or "not set"; KconfigSource says which file it came from.
+	// NoHZFull is the runtime nohz_full CPU list ("none" when empty).
+	KconfigSource           string `json:"kconfig_source"`
+	ConfigHZ                string `json:"config_hz"`
+	ConfigIRQTimeAccounting string `json:"config_irq_time_accounting"`
+	ConfigVirtCPUAccountGen string `json:"config_virt_cpu_accounting_gen"`
+	ConfigNoHZFull          string `json:"config_no_hz_full"`
+	NoHZFull                string `json:"nohz_full"`
+	Cmdline                 string `json:"cmdline"`
+
+	TCPMaxTWBuckets string `json:"tcp_max_tw_buckets"`
 }
 
 type daemonConfig struct {
@@ -118,7 +141,52 @@ const (
 	ipLocalPortRangePath = "/proc/sys/net/ipv4/ip_local_port_range"
 	tcpTWReusePath       = "/proc/sys/net/ipv4/tcp_tw_reuse"
 	somaxconnPath        = "/proc/sys/net/core/somaxconn"
+	tcpMaxTWBucketsPath  = "/proc/sys/net/ipv4/tcp_max_tw_buckets"
+
+	bootIDPath    = "/proc/sys/kernel/random/boot_id"
+	machineIDPath = "/etc/machine-id"
+	// assetTagPath holds the instance id on AWS Nitro hosts. product_uuid is
+	// not read: it needs root and the asset tag is enough.
+	assetTagPath = "/sys/devices/virtual/dmi/id/board_asset_tag"
+	noHZFullPath = "/sys/devices/system/cpu/nohz_full"
+	cmdlinePath  = "/proc/cmdline"
 )
+
+var instanceIDPattern = regexp.MustCompile(`^i-[0-9a-f]{8,17}$`)
+
+// readInstanceID returns the instance id from the DMI asset tag, or an
+// unavailable reason when the tag is unreadable or is not an instance id.
+func readInstanceID(src provenanceSources) string {
+	v := readTrimmed(src, assetTagPath)
+	if strings.HasPrefix(v, "unavailable: ") || instanceIDPattern.MatchString(v) {
+		return v
+	}
+	if len(v) > 40 {
+		v = v[:40] + "..."
+	}
+	return unavailable(fmt.Sprintf("%s %q is not an instance id", assetTagPath, v))
+}
+
+// readNoHZFull reads the runtime nohz_full CPU list. The file exists on
+// kernels built with CONFIG_NO_HZ_FULL and is empty when no CPU is
+// tickless, which is recorded as "none".
+func readNoHZFull(src provenanceSources) string {
+	data, err := src.readFile(noHZFullPath)
+	if err != nil {
+		return unavailableErr(err)
+	}
+	if s := strings.TrimSpace(string(data)); s != "" {
+		return s
+	}
+	return "none"
+}
+
+// finishProvenance stamps the end of a run: the end time and the boot id
+// again, so a reboot between start and end is visible.
+func finishProvenance(p *provenance, src provenanceSources) {
+	p.EndedAt = src.now().UTC().Format(time.RFC3339)
+	p.Host.BootIDEnd = readTrimmed(src, bootIDPath)
+}
 
 // collectProvenance gathers the run's provenance. Every source fails soft:
 // a source that cannot be read is recorded as unavailable with its reason.
@@ -188,6 +256,15 @@ func collectHost(src provenanceSources) hostInfo {
 	h.IPLocalPortRange = readTrimmed(src, ipLocalPortRangePath)
 	h.TCPTWReuse = readTrimmed(src, tcpTWReusePath)
 	h.Somaxconn = readTrimmed(src, somaxconnPath)
+	h.TCPMaxTWBuckets = readTrimmed(src, tcpMaxTWBucketsPath)
+	h.BootID = readTrimmed(src, bootIDPath)
+	h.MachineID = readTrimmed(src, machineIDPath)
+	h.InstanceID = readInstanceID(src)
+	acct := readAccountingConfig(src, h.KernelRelease)
+	h.KconfigSource, h.ConfigHZ, h.ConfigIRQTimeAccounting = acct.Source, acct.HZ, acct.IRQTimeAccounting
+	h.ConfigVirtCPUAccountGen, h.ConfigNoHZFull = acct.VirtCPUAccountGen, acct.NoHZFull
+	h.NoHZFull = readNoHZFull(src)
+	h.Cmdline = readTrimmed(src, cmdlinePath)
 
 	data, err := src.readFile(cpuInfoPath)
 	if err != nil {

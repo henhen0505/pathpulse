@@ -448,7 +448,7 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 
 	report.Complete = true
 	report.IncompletePoint = nil
-	report.Provenance.EndedAt = time.Now().UTC().Format(time.RFC3339)
+	finishProvenance(&report.Provenance, liveProvenance)
 	if cfg.Out != "" {
 		if err := writeFinal(cfg.Out, report); err != nil {
 			return report, err

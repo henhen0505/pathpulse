@@ -626,7 +626,7 @@ func runReconcile(ctx context.Context, cfg reconcileConfig) (reconcileReport, er
 	report.Complete = true
 	report.Pass = report.TrialsPassed == cfg.Trials && len(report.Trials) == cfg.Trials
 	summarizeReconcile(&report)
-	report.Provenance.EndedAt = time.Now().UTC().Format(time.RFC3339)
+	finishProvenance(&report.Provenance, liveProvenance)
 	if cfg.Out != "" {
 		if err := writeFinal(cfg.Out, report); err != nil {
 			return report, err

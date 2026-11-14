@@ -178,6 +178,7 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 		Runs:            []calibrateRun{},
 	}
 	fail := func(block, w int, interrupted bool, cause error) (calibrateReport, error) {
+		finishProvenance(&report.Provenance, env.provenanceSource())
 		report.FailedAt = &failedAt{Mode: report.Mode, RepeatIndex: block}
 		report.Error = cause.Error()
 		if interrupted {
@@ -216,7 +217,7 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 	}
 	report.Complete = true
 	report.refresh()
-	report.Provenance.EndedAt = time.Now().UTC().Format(time.RFC3339)
+	finishProvenance(&report.Provenance, env.provenanceSource())
 	if cfg.Out != "" {
 		if err := writeFinal(cfg.Out, report); err != nil {
 			return report, err

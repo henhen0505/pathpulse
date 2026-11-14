@@ -132,6 +132,13 @@ type fakeHost struct {
 	sockstatRead int
 	onSockstat   func(n int)
 
+	// overflow is the TCPTimeWaitOverflow counter served by /proc/net/netstat,
+	// one value per read (the last repeats); empty serves no netstat file.
+	overflow     []uint64
+	overflowRead int
+	// bootID is served at the boot id path; empty serves no file.
+	bootID string
+
 	bpfStats  string
 	procs     []int
 	progs     []string
@@ -251,6 +258,22 @@ func (h *fakeHost) env() *overheadEnv {
 			switch path {
 			case bpfStatsEnabledAt:
 				return []byte(h.bpfStats), nil
+			case netstatPath:
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				if len(h.overflow) == 0 {
+					return nil, fmt.Errorf("open %s: %w", path, os.ErrNotExist)
+				}
+				i := min(h.overflowRead, len(h.overflow)-1)
+				h.overflowRead++
+				return []byte(fmt.Sprintf("TcpExt: SyncookiesSent %s ListenDrops\nTcpExt: 0 %d 7\n", counterTWOverflow, h.overflow[i])), nil
+			case bootIDPath:
+				h.mu.Lock()
+				defer h.mu.Unlock()
+				if h.bootID == "" {
+					return nil, fmt.Errorf("open %s: %w", path, os.ErrNotExist)
+				}
+				return []byte(h.bootID + "\n"), nil
 			case sockstatPath:
 				h.mu.Lock()
 				h.sockstatRead++

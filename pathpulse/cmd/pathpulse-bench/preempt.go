@@ -14,8 +14,9 @@ const (
 // preemptMode reports the kernel's preemption model. The debugfs file names
 // the runtime mode, but needs root and debugfs, and is absent under kernel
 // lockdown and on kernels with a build-time model; then the model is read from
-// /boot/config-<release>. kernelRelease is the value read from osrelease, or an
-// "unavailable: ..." string, in which case the fallback is skipped. When
+// the kernel config (see readKernelConfig: /boot/config-<release>, then
+// /proc/config.gz). kernelRelease is the value read from osrelease, or an
+// "unavailable: ..." string, in which case only /proc/config.gz is tried. When
 // neither source works the debugfs read error is returned as the mode.
 func preemptMode(src provenanceSources, kernelRelease string) (mode, source string) {
 	data, err := src.readFile(preemptPath)
@@ -26,15 +27,11 @@ func preemptMode(src provenanceSources, kernelRelease string) (mode, source stri
 		err = fmt.Errorf("%s is empty", preemptPath)
 	}
 	debugfsReason := unavailableErr(err)
-	if kernelRelease == "" || strings.HasPrefix(kernelRelease, "unavailable: ") {
-		return debugfsReason, "unavailable"
-	}
-	cfgPath := "/boot/config-" + kernelRelease
-	cfg, err := src.readFile(cfgPath)
+	cfgText, _, err := readKernelConfig(src, kernelRelease)
 	if err != nil {
 		return debugfsReason, "unavailable"
 	}
-	m, err := preemptFromBootConfig(string(cfg))
+	m, err := preemptFromBootConfig(cfgText)
 	if err != nil {
 		return debugfsReason + "; " + unavailable(err.Error()), "unavailable"
 	}
