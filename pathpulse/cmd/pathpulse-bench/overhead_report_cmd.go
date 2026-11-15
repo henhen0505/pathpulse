@@ -37,31 +37,34 @@ const (
 	verdictResolved     = "difference_resolved"
 )
 
-// cpuVerdict words the CPU result against the budget. The CI (lo, hi) cases,
-// in order:
+// cpuVerdict words the CPU result against the budget. adj is the rate
+// shortfall adjustment (>= 0, % of one CPU): the within-budget decisions use
+// the adjusted upper bound CIHigh + adj, "exceeds" the raw lower bound. The CI
+// (lo, hi) cases, in order:
 //   - lo > budget: exceeds budget.
 //   - the CI includes 0: "no difference resolved, at most hi", with "within
-//     budget" appended when hi is also below the budget. A resolved zero
-//     never reads as "no overhead".
-//   - hi < budget (the CI excludes 0): within budget.
+//     budget" appended when the adjusted bound is also below the budget. A
+//     resolved zero never reads as "no overhead".
+//   - adjusted hi < budget (the CI excludes 0): within budget.
 //   - otherwise the CI straddles the budget: inconclusive.
-func cpuVerdict(s pairedStats, budget float64) (code, text string) {
-	ci := fmt.Sprintf("mean %+.3f%% of one CPU, 95%% CI %+.3f to %+.3f", s.Mean, s.CILow, s.CIHigh)
+func cpuVerdict(s pairedStats, adj, budget float64) (code, text string) {
+	adjHigh := s.CIHigh + adj
+	ci := fmt.Sprintf("mean %+.3f%% of one CPU, 95%% CI %+.3f to %+.3f, rate-adjusted upper bound %+.3f", s.Mean, s.CILow, s.CIHigh, adjHigh)
 	switch {
 	case s.CILow > budget:
 		return verdictExceeds, fmt.Sprintf("exceeds budget of %g%% of one CPU: %s", budget, ci)
 	case s.includesZero():
-		t := fmt.Sprintf("no difference resolved, at most %.3f%% of one CPU (upper 95%% bound; %s)", s.CIHigh, ci)
-		if s.CIHigh < budget {
+		t := fmt.Sprintf("no difference resolved, at most %.3f%% of one CPU (upper 95%% bound, rate-adjusted %.3f%%; %s)", s.CIHigh, adjHigh, ci)
+		if adjHigh < budget {
 			t += fmt.Sprintf("; within budget of %g%%", budget)
 		} else {
-			t += fmt.Sprintf("; the upper bound is not below the budget of %g%%, so within budget is not shown", budget)
+			t += fmt.Sprintf("; the rate-adjusted upper bound is not below the budget of %g%%, so within budget is not shown", budget)
 		}
 		return verdictNoDiff, t
-	case s.CIHigh < budget:
+	case adjHigh < budget:
 		return verdictWithin, fmt.Sprintf("within budget of %g%% of one CPU: %s", budget, ci)
 	default:
-		return verdictInconclusive, fmt.Sprintf("inconclusive: the CI straddles the budget of %g%% of one CPU: %s", budget, ci)
+		return verdictInconclusive, fmt.Sprintf("inconclusive: the CI, after the rate adjustment, straddles the budget of %g%% of one CPU: %s", budget, ci)
 	}
 }
 
@@ -75,19 +78,26 @@ func throughputVerdict(s pairedStats) (code, text string) {
 
 // headlineResult is one headline with its A/A control and publishability.
 type headlineResult struct {
-	Name                string         `json:"name"`
-	Unit                string         `json:"unit"`
-	Load                string         `json:"load"`
-	VerdictCode         string         `json:"verdict_code"`
-	VerdictText         string         `json:"verdict"`
-	BudgetPct           *float64       `json:"budget_pct,omitempty"`
-	WithinBudget        *bool          `json:"upper_bound_below_budget,omitempty"`
-	AAIncludesZero      bool           `json:"aa_ci_includes_zero"`
-	NoiseFloorHalfWidth float64        `json:"aa_noise_floor_ci95_half_width"`
-	Publishable         bool           `json:"publishable"`
-	Unpublishable       []string       `json:"unpublishable_reasons"`
-	OnOff               reportAnalysis `json:"on_off"`
-	AA                  reportAnalysis `json:"aa"`
+	Name         string   `json:"name"`
+	Unit         string   `json:"unit"`
+	Load         string   `json:"load"`
+	VerdictCode  string   `json:"verdict_code"`
+	VerdictText  string   `json:"verdict"`
+	BudgetPct    *float64 `json:"budget_pct,omitempty"`
+	WithinBudget *bool    `json:"upper_bound_below_budget,omitempty"`
+	// CIHigh, RateShortfallAdjustmentPct and AdjustedCIHigh are set for the CPU
+	// headline: the raw upper bound, the mean on-arm rate shortfall's CPU bias,
+	// and their sum, the bound the budget decision uses.
+	CIHigh                     *float64         `json:"ci_high,omitempty"`
+	RateShortfallAdjustmentPct *float64         `json:"rate_shortfall_adjustment_pct,omitempty"`
+	AdjustedCIHigh             *float64         `json:"adjusted_ci_high,omitempty"`
+	PacerDiagnostic            *pacerDiagnostic `json:"pacer_histogram_diagnostic,omitempty"`
+	AAIncludesZero             bool             `json:"aa_ci_includes_zero"`
+	NoiseFloorHalfWidth        float64          `json:"aa_noise_floor_ci95_half_width"`
+	Publishable                bool             `json:"publishable"`
+	Unpublishable              []string         `json:"unpublishable_reasons"`
+	OnOff                      reportAnalysis   `json:"on_off"`
+	AA                         reportAnalysis   `json:"aa"`
 }
 
 type statsMethods struct {
@@ -208,6 +218,8 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 			refusals = append(refusals, fmt.Sprintf("%s vs %s: %s", p[0].Path, p[1].Path, r))
 		}
 	}
+	rate, rateRefusals := rateAdjustmentFor(fixedOnOff)
+	refusals = append(refusals, rateRefusals...)
 	refusals = append(refusals, identityRefusals(ins)...)
 	refusals = append(refusals, revisionRefusals(ins)...)
 	if !allowDirty {
@@ -228,7 +240,7 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 			PValue:    fmt.Sprintf("exact two-sided sign-flip randomization test on |sum of differences|, all 2^n sign patterns, n <= %d (more valid blocks is an error)", maxSignFlipN),
 			Pairing:   "the two arms of each valid block; excluded and invalid blocks are counted and listed, never used",
 		},
-		Unpublishable: append(machineIDUnpublishable(ins), regateUnpublishable...),
+		Unpublishable: append(append(machineIDUnpublishable(ins), regateUnpublishable...), scopeUnpublishable(fixedOnOff.Rep.Load, budget)...),
 		Host:          buildHost(fixedOnOff, closedOnOff, budget),
 	}
 	if v.Unpublishable == nil {
@@ -247,11 +259,15 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		return overheadVerdict{}, err
 	}
 	cpu := headlineResult{
-		Name: "CPU delta at 1000/s (fixed load)", Unit: "% of one CPU, agent-on minus agent-off, system-wide",
+		Name: fmt.Sprintf("CPU delta at %s (fixed load)", on.Load), Unit: "% of one CPU, agent-on minus agent-off, system-wide",
 		Load: on.Load, BudgetPct: &budget, OnOff: on, AA: aa,
 	}
-	cpu.VerdictCode, cpu.VerdictText = cpuVerdict(on.Headline.Stats, budget)
-	below := on.Headline.Stats.CIHigh < budget
+	cpu.VerdictCode, cpu.VerdictText = cpuVerdict(on.Headline.Stats, rate.ShortfallPct, budget)
+	rawHigh := on.Headline.Stats.CIHigh
+	adjHigh := rawHigh + rate.ShortfallPct
+	cpu.CIHigh, cpu.RateShortfallAdjustmentPct, cpu.AdjustedCIHigh = &rawHigh, &rate.ShortfallPct, &adjHigh
+	cpu.PacerDiagnostic = &rate.Pacer
+	below := adjHigh < budget
 	cpu.WithinBudget = &below
 	fillHeadline(&cpu)
 	v.CPUDelta = cpu
@@ -289,6 +305,19 @@ func (v overheadVerdict) summary() string {
 	p("OVERHEAD VERDICT\n\n")
 	p("%s\n  %s\n", v.CPUDelta.Name, v.CPUDelta.VerdictText)
 	p("  n=%d valid blocks, p=%.4g (sign-flip)\n", v.CPUDelta.OnOff.Headline.Stats.N, *v.CPUDelta.OnOff.Headline.Stats.PValue)
+	if c := v.CPUDelta; c.CIHigh != nil && c.RateShortfallAdjustmentPct != nil && c.AdjustedCIHigh != nil {
+		p("  upper bound: raw %+.4f + rate shortfall adjustment %.4f = adjusted %+.4f (the budget decision uses the adjusted bound)\n", *c.CIHigh, *c.RateShortfallAdjustmentPct, *c.AdjustedCIHigh)
+	}
+	if d := v.CPUDelta.PacerDiagnostic; d != nil {
+		p("  pacer wakes by dials dispatched (diagnostic only), summed over valid blocks:\n")
+		for _, s := range []struct {
+			name string
+			side pacerSide
+		}{{"on ", d.On}, {"off", d.Off}} {
+			p("    %s: 1:%d 2:%d 3-5:%d 6+:%d, max dispatch %d, window dropped %d (%d arms, %d without a record)\n",
+				s.name, s.side.Wakes1, s.side.Wakes2, s.side.Wakes3to5, s.side.Wakes6Plus, s.side.MaxDispatch, s.side.WindowDropped, s.side.Arms, s.side.ArmsNoRecord)
+		}
+	}
 	if v.Throughput != nil {
 		s := v.Throughput.OnOff.Headline.Stats
 		p("\n%s\n  %s\n  n=%d valid blocks, p=%.4g (sign-flip)\n", v.Throughput.Name, v.Throughput.VerdictText, s.N, *s.PValue)

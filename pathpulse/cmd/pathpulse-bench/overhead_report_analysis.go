@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 )
 
 // overheadInput is a loaded overhead report plus the fields whose absence
@@ -211,6 +212,7 @@ type pairRow struct {
 	RefRemainder    float64 `json:"ref_remainder_pct_of_one_cpu"`
 	RemainderDelta  float64 `json:"remainder_pct_delta"`
 	WorkloadDelta   float64 `json:"workload_pct_delta"`
+	AttemptsDelta   float64 `json:"attempts_per_sec_delta"`
 	TestCPUUsPerOK  float64 `json:"test_cpu_us_per_success"`
 	RefCPUUsPerOK   float64 `json:"ref_cpu_us_per_success"`
 	CPUUsPerOKDelta float64 `json:"cpu_us_per_success_delta"`
@@ -315,6 +317,7 @@ func buildPair(b overheadBlock, labels [2]string) (pairRow, error) {
 		TestSuccPerSec:  test.SuccessesPerSec,
 		RefSuccPerSec:   ref.SuccessesPerSec,
 		SuccPctChange:   (test.SuccessesPerSec - ref.SuccessesPerSec) / ref.SuccessesPerSec * 100,
+		AttemptsDelta:   test.AttemptsPerSec - ref.AttemptsPerSec,
 		TestAgentPct:    test.Process.AgentPct,
 		TestRemainder:   test.Process.RemainderPct,
 		RefRemainder:    ref.Process.RemainderPct,
@@ -328,7 +331,7 @@ func buildPair(b overheadBlock, labels [2]string) (pairRow, error) {
 		name string
 		v    float64
 	}{
-		{"busy delta", r.BusyPctDelta}, {"success change", r.SuccPctChange}, {"remainder delta", r.RemainderDelta},
+		{"busy delta", r.BusyPctDelta}, {"success change", r.SuccPctChange}, {"attempts delta", r.AttemptsDelta}, {"remainder delta", r.RemainderDelta},
 		{"workload delta", r.WorkloadDelta}, {"cpu us per success delta", r.CPUUsPerOKDelta}, {"agent pct", r.TestAgentPct},
 	} {
 		if err := finite(fmt.Sprintf("block %d %s", b.Index, c.name), c.v); err != nil {
@@ -473,6 +476,14 @@ func analyzeOverheadReport(in overheadInput, headline string) (reportAnalysis, e
 		{"us_test", "CPU per successful connection, " + tl + " arm", "us", "level", func(p pairRow) float64 { return p.TestCPUUsPerOK }},
 		{"us_ref", "CPU per successful connection, " + rl + " arm", "us", "level", func(p pairRow) float64 { return p.RefCPUUsPerOK }},
 		{"us_delta", "CPU per successful connection, " + tl + " minus " + rl, "us", "difference", func(p pairRow) float64 { return p.CPUUsPerOKDelta }},
+	}
+	if strings.HasPrefix(rep.Load, loadFixed+":") {
+		// At a fixed load both arms are held to the same rate, so the successes
+		// series is a rate-parity check and not a throughput result.
+		specs[1].name = "rate parity: successes/s " + tl + " vs " + rl + " (≈0 by construction at fixed load; not a throughput result)"
+		if rep.OverheadMode == overheadOnOff {
+			specs = append(specs, spec{"attempts", "attempts/s, " + tl + " minus " + rl + " (rate parity)", "attempts/s", "difference", func(p pairRow) float64 { return p.AttemptsDelta }})
+		}
 	}
 	for _, s := range specs {
 		var st pairedStats

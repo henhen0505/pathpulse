@@ -114,8 +114,19 @@ var (
 	ohrAADeltas = []float64{0.10, -0.10, 0.20, -0.20, 0.05, -0.05, 0.10, -0.10, 0.02, -0.02}
 )
 
+// ohrFillParity records each fixed-load block's rate parity from its arms, as
+// the collector does.
+func ohrFillParity(rep *overheadReport) {
+	if load, err := parseLoadSpec(rep.Load); err == nil {
+		for i := range rep.Blocks {
+			rep.Blocks[i].rateParity = blockRateParity(rep.Blocks[i].Arms, load)
+		}
+	}
+}
+
 func ohrWrite(t *testing.T, rep overheadReport, mut func(map[string]any)) overheadInput {
 	t.Helper()
+	ohrFillParity(&rep)
 	data, err := json.Marshal(rep)
 	if err != nil {
 		t.Fatal(err)
@@ -187,7 +198,7 @@ func TestVerdictWording(t *testing.T) {
 		{"straddles budget", ci(1, 5), verdictInconclusive, []string{"inconclusive"}},
 		{"lower bound exactly 0", ci(0, 1), verdictNoDiff, []string{"no difference resolved, at most 1.000"}},
 	} {
-		code, text := cpuVerdict(c.s, 3)
+		code, text := cpuVerdict(c.s, 0, 3)
 		if code != c.code {
 			t.Errorf("%s: code %s want %s (%s)", c.name, code, c.code, text)
 		}
@@ -201,7 +212,7 @@ func TestVerdictWording(t *testing.T) {
 		}
 	}
 	// CI equal to the budget at the lower edge is not "exceeds".
-	if code, _ := cpuVerdict(ci(3, 4), 3); code == verdictExceeds {
+	if code, _ := cpuVerdict(ci(3, 4), 0, 3); code == verdictExceeds {
 		t.Error("lower bound == budget must not read as exceeds")
 	}
 }
@@ -552,7 +563,7 @@ func TestSummaryAndJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := v.summary()
-	iHead, iPub, iAA, iPairs := strings.Index(s, "CPU delta at 1000/s"), strings.Index(s, "PUBLISHABLE:"), strings.Index(s, "A/A noise floor"), strings.Index(s, "raw pairs")
+	iHead, iPub, iAA, iPairs := strings.Index(s, "CPU delta at fixed:1000"), strings.Index(s, "PUBLISHABLE:"), strings.Index(s, "A/A noise floor"), strings.Index(s, "raw pairs")
 	if !(iHead >= 0 && iHead < iPub && iPub < iAA && iAA < iPairs) {
 		t.Errorf("summary order wrong: %d %d %d %d\n%s", iHead, iPub, iAA, iPairs, s)
 	}
@@ -565,6 +576,7 @@ func TestOverheadReportCmd(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name string, rep overheadReport) string {
 		p := filepath.Join(dir, name)
+		ohrFillParity(&rep)
 		if err := writeJSONAtomic(p, rep); err != nil {
 			t.Fatal(err)
 		}
