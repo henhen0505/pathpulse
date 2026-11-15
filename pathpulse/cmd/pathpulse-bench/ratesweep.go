@@ -65,8 +65,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	lossTol := flags.Int64("loss-tolerance", 0, "pre-set loss threshold in attempts (no default; without it loss_status is not_evaluated)")
 	instanceType := flags.String("instance-type", "", "instance type of this host, recorded verbatim in the report provenance")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-rate-sweep-<timestamp>.json)")
-	ledgerPath := flags.String("ledger", defaultLedgerPath, "append-only run ledger; always on. Any other path makes the run unpublishable")
-	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--instance-type s] [--out path] [--ledger path]"
+	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--instance-type s] [--out path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -88,7 +87,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		Cooldown:         *cooldown,
 		Quick:            *quick,
 		Out:              *out,
-		LedgerPath:       *ledgerPath,
+		LedgerPath:       commandLedgerPath,
 		InstanceType:     *instanceType,
 		ClkTck:           detectClkTck(),
 		LossTolerance:    *lossTol,
@@ -205,6 +204,10 @@ type runResult struct {
 	// PacerStats: the window is the steady phase, the total the generator's
 	// whole life.
 	PacerStats
+	// The TIME_WAIT counter deltas cover the generator's whole life (the outer
+	// bracket). They are diagnostics; the fixed-rate loss run reads them to
+	// decide whether TIME_WAIT overflow is in play.
+	twDeltas
 	// ObservedAttemptsFullWindow is the diagnostic whole-window sum. It loses
 	// the dials that land in a window after its last poll before a rotation,
 	// so it is biased low; use observed_attempts_clean.
@@ -412,13 +415,17 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rates %v are not ascending; vmhwm_bytes is a lifetime peak, so a lower rate after a higher one reports the earlier peak\n", cfg.Rates)
 	}
 
+	// runsDone counts every repeat finished, including those of a point the
+	// sweep never completed, for the ledger end line.
+	runsDone := 0
+
 	// fail records where the sweep stopped and the finished repeats of the
 	// unfinished point, writes the partial and returns cause.
 	fail := func(rate, repeat int, runs []runResult, cause error) (rateSweepReport, error) {
 		report.FailedAt = &failedAt{Mode: report.Mode, Rate: &rate, RepeatIndex: repeat}
 		report.Error = cause.Error()
 		report.IncompletePoint = &incompleteRatePoint{TargetRatePerSec: rate, Runs: append([]runResult{}, runs...)}
-		return report, run.fail(cfg.Out, report, cause, nil, intPtr(len(report.Points)))
+		return report, run.fail(cfg.Out, report, cause, ledgerCounts{Points: intPtr(len(report.Points)), Runs: intPtr(runsDone)})
 	}
 
 	for _, rate := range cfg.Rates {
@@ -439,6 +446,7 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 					rate, i, result.ForeignAttemptsClean, result.MissingAttemptsClean, soleInitiatorAssumption)
 			}
 			point.Runs = append(point.Runs, result)
+			runsDone++
 			cpuMeans = append(cpuMeans, result.AgentProcessCPUPctMean)
 			cpuP50s = append(cpuP50s, result.AgentProcessCPUPctP50)
 			cpuP95s = append(cpuP95s, result.AgentProcessCPUPctP95)
@@ -457,7 +465,7 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 			}
 			if cfg.Out != "" {
 				if err := writePartial(cfg.Out, report); err != nil {
-					return report, run.abort(fmt.Errorf("checkpoint after rate=%d run=%d: %w", rate, i, err), nil, intPtr(len(report.Points)))
+					return report, run.abort(fmt.Errorf("checkpoint after rate=%d run=%d: %w", rate, i, err), ledgerCounts{Points: intPtr(len(report.Points)), Runs: intPtr(runsDone)})
 				}
 			}
 		}
@@ -466,7 +474,7 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 	report.Complete = true
 	report.IncompletePoint = nil
 	finishProvenance(&report.Provenance, liveProvenance)
-	if err := run.complete(cfg.Out, report, nil, intPtr(len(report.Points))); err != nil {
+	if err := run.complete(cfg.Out, report, ledgerCounts{Points: intPtr(len(report.Points)), Runs: intPtr(runsDone)}); err != nil {
 		return report, err
 	}
 	return report, nil
@@ -537,6 +545,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, err
 	}
 
+	twStart := readTWCounters(os.ReadFile)
 	gen := newRateGenerator(cfg.Target)
 	stopGen := startDialer(ctx, func(c context.Context) { gen.Run(c, rate) })
 	defer stopGen()
@@ -688,6 +697,8 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, fmt.Errorf("outer-post metrics fetch: %w", err)
 	}
 	outerElapsed := time.Since(outerPreAt)
+	var tw twDeltas
+	tw.recordTWDeltas(os.ReadFile, twStart)
 	observerConnects := int64(observer.Count() - observerAtPre)
 
 	generatorTotal, _ := gen.Snapshot()
@@ -759,6 +770,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		GeneratorTotalAttempts:         generatorTotal,
 		GeneratorDrained:               genDrained,
 		PacerStats:                     pacerStats,
+		twDeltas:                       tw,
 		ObservedAttemptsFullWindow:     observed,
 		MetricsInnerPre:                innerPre,
 		MetricsInnerPost:               innerPost,

@@ -210,7 +210,7 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 			report.IncompleteRun = &calibrateRun{Block: block, Workers: w}
 		}
 		report.refresh()
-		return report, led.fail(cfg.Out, report, cause, intPtr(len(report.Runs)), nil)
+		return report, led.fail(cfg.Out, report, cause, calibrateCounts(report, cfg))
 	}
 	for block := 0; block < cfg.Blocks; block++ {
 		for _, w := range cfg.Workers {
@@ -232,7 +232,7 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 			report.refresh()
 			if cfg.Out != "" {
 				if err := writePartial(cfg.Out, report); err != nil {
-					return report, led.abort(fmt.Errorf("checkpoint after pass %d W=%d: %w", block, w, err), intPtr(len(report.Runs)), nil)
+					return report, led.abort(fmt.Errorf("checkpoint after pass %d W=%d: %w", block, w, err), calibrateCounts(report, cfg))
 				}
 			}
 		}
@@ -241,7 +241,7 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 	report.refresh()
 	finishProvenance(&report.Provenance, env.provenanceSource())
 	report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
-	if err := led.complete(cfg.Out, report, intPtr(len(report.Runs)), nil); err != nil {
+	if err := led.complete(cfg.Out, report, calibrateCounts(report, cfg)); err != nil {
 		return report, err
 	}
 	return report, nil
@@ -253,4 +253,15 @@ func joinInts(v []int) string {
 		parts[i] = fmt.Sprint(n)
 	}
 	return strings.Join(parts, ",")
+}
+
+// calibrateCounts is the calibrate run's end-line tally. Its start line's
+// blocks is the number of passes, so blocks_completed counts completed passes
+// too; runs_completed is the arm runs, every pass having one per worker count.
+func calibrateCounts(r calibrateReport, cfg overheadConfig) ledgerCounts {
+	passes := 0
+	if len(cfg.Workers) > 0 {
+		passes = len(r.Runs) / len(cfg.Workers)
+	}
+	return ledgerCounts{Blocks: intPtr(passes), Passes: intPtr(passes), Runs: intPtr(len(r.Runs))}
 }

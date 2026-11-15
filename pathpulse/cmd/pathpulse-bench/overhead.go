@@ -255,12 +255,11 @@ type armResult struct {
 	InvalidReasons  []invalidReason `json:"invalid_reasons"`
 	Settle          settleResult    `json:"settle"`
 	TWEnd           *uint64         `json:"tw_end"`
-	// TWOverflowDelta is the TcpExt TCPTimeWaitOverflow counter's change over
-	// the arm, a diagnostic: when TIME_WAIT hit tcp_max_tw_buckets, sockets
-	// were dropped. A failed read leaves it nil with the reason in
-	// TWOverflowNote; it never invalidates the arm.
-	TWOverflowDelta *uint64 `json:"tcp_tw_overflow_delta"`
-	TWOverflowNote  string  `json:"tcp_tw_overflow_note,omitempty"`
+	// The TcpExt TIME_WAIT counters' change over the arm, from after the settle
+	// wait to after the load drained. TCPTimeWaitOverflow means TIME_WAIT hit
+	// tcp_max_tw_buckets and sockets were dropped: a fixed-load arm with a
+	// window is gated on it (fixedGates), a closed load only records it.
+	twDeltas
 
 	WindowSeconds       float64  `json:"window_seconds"`
 	System              *sysCPU  `json:"system_cpu"`
@@ -293,26 +292,6 @@ func (a *armResult) pacerStats() *PacerStats {
 		a.PacerStats = &PacerStats{}
 	}
 	return a.PacerStats
-}
-
-// recordTWOverflow sets the TCPTimeWaitOverflow delta from the start reading
-// and a read now. Any failure is recorded as a note, not as a block reason.
-func (a *armResult) recordTWOverflow(env *overheadEnv, start uint64, startErr error) {
-	if startErr != nil {
-		a.TWOverflowNote = unavailableErr(startErr)
-		return
-	}
-	end, err := readNetstatCounter(env.readFile, counterTWOverflow)
-	if err != nil {
-		a.TWOverflowNote = unavailableErr(err)
-		return
-	}
-	d, err := netstatDelta(start, end)
-	if err != nil {
-		a.TWOverflowNote = unavailableErr(err)
-		return
-	}
-	a.TWOverflowDelta = &d
 }
 
 func (a *armResult) invalidate(code, format string, args ...any) {
@@ -371,8 +350,8 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		return ctxFail(codeSettleLimit, "tw %d still above %d after %v", settle.TWStart, cfg.SettleTW, cfg.SettleMax)
 	}
 
-	// The arm's TCPTimeWaitOverflow span starts once the settle wait is over.
-	overflowStart, overflowStartErr := readNetstatCounter(env.readFile, counterTWOverflow)
+	// The arm's TIME_WAIT counter span starts once the settle wait is over.
+	twStart := readTWCounters(env.readFile)
 
 	var (
 		handle daemonHandle
@@ -481,7 +460,7 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	} else {
 		arm.TWEnd = &tw
 	}
-	arm.recordTWOverflow(env, overflowStart, overflowStartErr)
+	arm.recordTWDeltas(env.readFile, twStart)
 
 	arm.measure(env, cfg, e0.at, e1.at, e0.sys, e1.sys, e0.self, e1.self, e0.agent, e1.agent, e0.counts, e1.counts)
 
@@ -811,6 +790,13 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 	if err != nil {
 		return overheadReport{}, err
 	}
+	// A fixed load needs the TIME_WAIT cap checked before the ledger start line,
+	// so a refused run spends nothing.
+	if cfg.Load.Kind != loadClosed {
+		if err := requireTWBuckets(env.readFile, cfg.Load.Rate, cfg.SettleTW); err != nil {
+			return overheadReport{}, err
+		}
+	}
 	run, err := beginLedgerRun(cfg.LedgerPath, cfg.ledgerStart())
 	if err != nil {
 		return overheadReport{}, err
@@ -844,7 +830,7 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		report.FailedAt = &failedAt{Mode: report.Mode, RepeatIndex: index}
 		report.Error = cause.Error()
 		report.tally()
-		return report, run.fail(cfg.Out, report, cause, intPtr(len(report.Blocks)), nil)
+		return report, run.fail(cfg.Out, report, cause, ledgerCounts{Blocks: intPtr(len(report.Blocks))})
 	}
 	for i, order := range orders {
 		if ctx.Err() != nil {
@@ -859,7 +845,7 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		report.tally()
 		if cfg.Out != "" {
 			if err := writePartial(cfg.Out, report); err != nil {
-				return report, run.abort(fmt.Errorf("checkpoint after block %d: %w", i, err), intPtr(len(report.Blocks)), nil)
+				return report, run.abort(fmt.Errorf("checkpoint after block %d: %w", i, err), ledgerCounts{Blocks: intPtr(len(report.Blocks))})
 			}
 		}
 	}
@@ -867,7 +853,7 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 	report.tally()
 	finishProvenance(&report.Provenance, env.provenanceSource())
 	report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
-	if err := run.complete(cfg.Out, report, intPtr(len(report.Blocks)), nil); err != nil {
+	if err := run.complete(cfg.Out, report, ledgerCounts{Blocks: intPtr(len(report.Blocks))}); err != nil {
 		return report, err
 	}
 	return report, nil

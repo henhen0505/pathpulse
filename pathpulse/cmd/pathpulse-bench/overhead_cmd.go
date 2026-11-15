@@ -45,7 +45,7 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 	seed := flags.Uint64("seed", 0, "plumbing runs only: fix the arm-order seed (default: derived from the boot id, which a published run needs)")
 	warmup := flags.Duration("warmup", 10*time.Second, "warmup before the measured window")
 	steady := flags.Duration("steady", 60*time.Second, "measured window")
-	settleTW := flags.Uint64("settle-tw", 100, "wait until /proc/net/sockstat TCP tw is at or below this before each arm")
+	settleTW := flags.Uint64("settle-tw", protocolSettleTW, "wait until /proc/net/sockstat TCP tw is at or below this before each arm")
 	settleMax := flags.Duration("settle-max", 5*time.Minute, "longest settle wait; hitting it invalidates the block")
 	stealLimit := flags.Float64("steal-limit-pct", 0, "steal percent of total CPU over which a block is excluded (required)")
 	window := flags.String("window", "", "daemon --window (empty: the daemon default)")
@@ -56,8 +56,7 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 	maxIdle := flags.Float64("max-idle-pct", 0, "closed load: a block counts only if the off arm's system idle percent is below this (required with closed:)")
 	maxConnErr := flags.Float64("max-connect-error-frac", 0, "closed load: dial errors allowed as a fraction of attempts, 0..1")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-overhead-<timestamp>.json)")
-	ledgerPath := flags.String("ledger", defaultLedgerPath, "append-only run ledger; always on. Any other path makes the run unpublishable")
-	const usage = "usage: pathpulse-bench overhead --agent-bin path --mode on-off|aa|calibrate --load fixed:R|closed:W|closed:W1,W2,... --steal-limit-pct X [--max-idle-pct X] [--num-ips N] [--max-connect-error-frac F] [--blocks N] [--seed N] [--warmup d] [--steady d] [--settle-tw N] [--settle-max d] [--window d] [--ring-poll-interval d] [--collector-url u] [--instance-type s] [--out path] [--ledger path]"
+	const usage = "usage: pathpulse-bench overhead --agent-bin path --mode on-off|aa|calibrate --load fixed:R|closed:W|closed:W1,W2,... --steal-limit-pct X [--max-idle-pct X] [--num-ips N] [--max-connect-error-frac F] [--blocks N] [--seed N] [--warmup d] [--steady d] [--settle-tw N] [--settle-max d] [--window d] [--ring-poll-interval d] [--collector-url u] [--instance-type s] [--out path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -169,7 +168,7 @@ func runOverheadCmd(ctx context.Context, args []string) error {
 		RingPoll:          *ringPoll,
 		CollectorURL:      *collectorURL,
 		Out:               *out,
-		LedgerPath:        *ledgerPath,
+		LedgerPath:        commandLedgerPath,
 		ClkTck:            clkTck,
 	}
 	benchConfig := map[string]any{

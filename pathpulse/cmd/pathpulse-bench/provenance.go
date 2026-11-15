@@ -91,6 +91,11 @@ type hostInfo struct {
 	Cmdline                 string `json:"cmdline"`
 
 	TCPMaxTWBuckets string `json:"tcp_max_tw_buckets"`
+	// The three TCP sysctls again at the end of the run, set by finishProvenance:
+	// a value different from the start means it changed during the run.
+	TCPMaxTWBucketsEnd  string `json:"tcp_max_tw_buckets_end,omitempty"`
+	TCPTWReuseEnd       string `json:"tcp_tw_reuse_end,omitempty"`
+	IPLocalPortRangeEnd string `json:"ip_local_port_range_end,omitempty"`
 }
 
 type daemonConfig struct {
@@ -181,11 +186,15 @@ func readNoHZFull(src provenanceSources) string {
 	return "none"
 }
 
-// finishProvenance stamps the end of a run: the end time and the boot id
-// again, so a reboot between start and end is visible.
+// finishProvenance stamps the end of a run: the end time, plus the boot id and
+// the TIME_WAIT and port-range sysctls read again, so a reboot or a sysctl
+// change between start and end is visible.
 func finishProvenance(p *provenance, src provenanceSources) {
 	p.EndedAt = src.now().UTC().Format(time.RFC3339)
 	p.Host.BootIDEnd = readTrimmed(src, bootIDPath)
+	p.Host.TCPMaxTWBucketsEnd = readTrimmed(src, tcpMaxTWBucketsPath)
+	p.Host.TCPTWReuseEnd = readTrimmed(src, tcpTWReusePath)
+	p.Host.IPLocalPortRangeEnd = readTrimmed(src, ipLocalPortRangePath)
 }
 
 // collectProvenance gathers the run's provenance. Every source fails soft:

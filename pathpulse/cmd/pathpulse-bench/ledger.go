@@ -30,6 +30,12 @@ import (
 // directory still lands in the same ledger.
 const defaultLedgerPath = "/var/lib/pathpulse-bench/ledger.jsonl"
 
+// commandLedgerPath is where the overhead and rate-sweep commands ledger their
+// runs. There is no flag for it: a run elsewhere would leave no trace in the
+// machine's ledger. It is a variable only so command-level tests can point a
+// run at a temporary file; nothing but tests assigns it.
+var commandLedgerPath = defaultLedgerPath
+
 // Ledger line types.
 const (
 	ledgerTypeHeader = "ledger"
@@ -101,7 +107,9 @@ type ledgerEnd struct {
 	SHA256          string `json:"sha256,omitempty"`
 	Bytes           int64  `json:"bytes,omitempty"`
 	BlocksCompleted *int   `json:"blocks_completed,omitempty"`
+	PassesCompleted *int   `json:"passes_completed,omitempty"`
 	PointsCompleted *int   `json:"points_completed,omitempty"`
+	RunsCompleted   *int   `json:"runs_completed,omitempty"`
 	Error           string `json:"error,omitempty"`
 }
 
@@ -124,13 +132,35 @@ func idAvailable(s string) bool {
 	return s != "" && !strings.HasPrefix(s, "unavailable")
 }
 
+// requireMachineID refuses an unavailable machine id: the ledger's scope is the
+// machine, so a run that cannot name its machine cannot be ledgered (see
+// resolveSeed, which refuses an unavailable boot id the same way).
+func requireMachineID(machineID string) error {
+	if !idAvailable(machineID) {
+		return fmt.Errorf("cannot ledger the run: machine id is %s; the run ledger is scoped to the machine, so a run needs /etc/machine-id", orEmpty(machineID))
+	}
+	return nil
+}
+
+// ledgerCounts is what a run had completed when its end line was written. A
+// field is nil where the run kind does not count it. Blocks and Passes are the
+// units of the start line's blocks; Runs is every repeat or arm run finished,
+// including those of an unfinished point or pass.
+type ledgerCounts struct {
+	Blocks, Passes, Points, Runs *int
+}
+
 func utcNow() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
 // openLedger opens the ledger at path for appending, creating the directory
 // and the file (with its header) when they are missing. An existing ledger is
 // refused when its header is missing or corrupt, or when its machine id
-// differs from machineID and both are available.
+// differs from machineID. An unavailable machineID, or a header with one, is
+// refused.
 func openLedger(path, machineID string) (*ledger, error) {
+	if err := requireMachineID(machineID); err != nil {
+		return nil, err
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("ledger path %q: %w", path, err)
@@ -196,7 +226,7 @@ func openExistingLedger(abs, machineID string) (*ledger, error) {
 		}
 		return nil, fmt.Errorf("ledger %s: %w; refusing to use it", abs, err)
 	}
-	if idAvailable(machineID) && idAvailable(hdr.MachineID) && machineID != hdr.MachineID {
+	if machineID != hdr.MachineID {
 		_ = f.Close()
 		return nil, fmt.Errorf("ledger %s was created on machine %s, this machine is %s; refusing a ledger copied from another machine", abs, hdr.MachineID, machineID)
 	}
@@ -225,8 +255,8 @@ func readLedgerHeader(f *os.File) (ledgerHeader, error) {
 		return ledgerHeader{}, fmt.Errorf("first line has type %q, want %q", h.Type, ledgerTypeHeader)
 	case !ledgerIDPattern.MatchString(h.LedgerID):
 		return ledgerHeader{}, errors.New("header ledger_id is not 32 hex characters")
-	case h.MachineID == "":
-		return ledgerHeader{}, errors.New("header has no machine_id")
+	case !idAvailable(h.MachineID):
+		return ledgerHeader{}, fmt.Errorf("header machine_id is %s", orEmpty(h.MachineID))
 	}
 	if _, err := time.Parse(time.RFC3339Nano, h.CreatedAt); err != nil {
 		return ledgerHeader{}, fmt.Errorf("header created_at: %w", err)
@@ -268,6 +298,9 @@ func beginLedgerRun(path string, s ledgerStart) (*ledgerRun, error) {
 	if path == "" {
 		return nil, errors.New("no ledger path: the run ledger cannot be disabled")
 	}
+	if err := requireMachineID(s.MachineID); err != nil {
+		return nil, err
+	}
 	if s.Out != "" {
 		abs, err := filepath.Abs(s.Out)
 		if err != nil {
@@ -299,11 +332,12 @@ func (r *ledgerRun) ref() LedgerRef {
 
 // finish appends the end line and closes the ledger. path is the report file
 // actually written ("" for none); it is hashed as it now sits on disk.
-func (r *ledgerRun) finish(status, path string, blocks, points *int, cause error) error {
+func (r *ledgerRun) finish(status, path string, n ledgerCounts, cause error) error {
 	e := ledgerEnd{
 		Type: ledgerTypeEnd, RunID: r.runID, LedgerID: r.l.header.LedgerID,
 		MachineID: r.machineID, BootID: r.bootID,
-		Status: status, Time: utcNow(), BlocksCompleted: blocks, PointsCompleted: points,
+		Status: status, Time: utcNow(), BlocksCompleted: n.Blocks, PassesCompleted: n.Passes,
+		PointsCompleted: n.Points, RunsCompleted: n.Runs,
 	}
 	var herr error
 	if path != "" {
@@ -332,19 +366,19 @@ func (r *ledgerRun) finish(status, path string, blocks, points *int, cause error
 
 // complete writes the final report and the complete end line. A failed
 // report write is recorded as an error end.
-func (r *ledgerRun) complete(out string, v any, blocks, points *int) error {
+func (r *ledgerRun) complete(out string, v any, n ledgerCounts) error {
 	if out == "" {
-		return r.finish(endComplete, "", blocks, points, nil)
+		return r.finish(endComplete, "", n, nil)
 	}
 	if err := writeFinal(out, v); err != nil {
-		return errors.Join(err, r.finish(endError, "", blocks, points, err))
+		return errors.Join(err, r.finish(endError, "", n, err))
 	}
-	return r.finish(endComplete, out, blocks, points, nil)
+	return r.finish(endComplete, out, n, nil)
 }
 
 // fail writes the failure partial (when there is an output path) and the end
 // line, and returns cause, joined with any write error.
-func (r *ledgerRun) fail(out string, v any, cause error, blocks, points *int) error {
+func (r *ledgerRun) fail(out string, v any, cause error, n ledgerCounts) error {
 	status, path := endError, ""
 	var werr error
 	if out != "" {
@@ -352,7 +386,7 @@ func (r *ledgerRun) fail(out string, v any, cause error, blocks, points *int) er
 			status, path = endPartial, partialPath(out)
 		}
 	}
-	lerr := r.finish(status, path, blocks, points, cause)
+	lerr := r.finish(status, path, n, cause)
 	if werr == nil && lerr == nil {
 		return cause
 	}
@@ -360,8 +394,8 @@ func (r *ledgerRun) fail(out string, v any, cause error, blocks, points *int) er
 }
 
 // abort ends the run after a failure that wrote no new report file.
-func (r *ledgerRun) abort(cause error, blocks, points *int) error {
-	if lerr := r.finish(endError, "", blocks, points, cause); lerr != nil {
+func (r *ledgerRun) abort(cause error, n ledgerCounts) error {
+	if lerr := r.finish(endError, "", n, cause); lerr != nil {
 		return errors.Join(cause, lerr)
 	}
 	return cause

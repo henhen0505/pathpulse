@@ -64,3 +64,71 @@ func netstatDelta(start, end uint64) (uint64, error) {
 	}
 	return end - start, nil
 }
+
+// TcpExt counters recorded next to the overflow count: TWRecycled is a
+// TIME_WAIT socket reused by a new connect, TWKilled one reaped early.
+const (
+	counterTWRecycled = "TWRecycled"
+	counterTWKilled   = "TWKilled"
+)
+
+// twReading is one TcpExt counter read.
+type twReading struct {
+	v   uint64
+	err error
+}
+
+// twCounters is one reading of the three TIME_WAIT counters.
+type twCounters struct {
+	overflow, recycled, killed twReading
+}
+
+// readTWCounters reads /proc/net/netstat once and parses the three counters
+// from it. A counter that cannot be read carries its own error.
+func readTWCounters(readFile func(string) ([]byte, error)) twCounters {
+	data, err := readFile(netstatPath)
+	if err != nil {
+		r := twReading{err: fmt.Errorf("read %s: %w", netstatPath, err)}
+		return twCounters{overflow: r, recycled: r, killed: r}
+	}
+	read := func(name string) twReading {
+		v, err := parseNetstatCounter(string(data), name)
+		return twReading{v: v, err: err}
+	}
+	return twCounters{overflow: read(counterTWOverflow), recycled: read(counterTWRecycled), killed: read(counterTWKilled)}
+}
+
+// twDeltas is the change of the three TIME_WAIT counters over a span. A counter
+// that could not be read, or went backwards, is nil with the reason in its
+// note; the notes are diagnostics. The overflow delta is gated for a fixed load
+// (see fixedGates); the other two are never gated.
+type twDeltas struct {
+	TWOverflowDelta *uint64 `json:"tcp_tw_overflow_delta"`
+	TWOverflowNote  string  `json:"tcp_tw_overflow_note,omitempty"`
+	TWRecycledDelta *uint64 `json:"tcp_tw_recycled_delta"`
+	TWRecycledNote  string  `json:"tcp_tw_recycled_note,omitempty"`
+	TWKilledDelta   *uint64 `json:"tcp_tw_killed_delta"`
+	TWKilledNote    string  `json:"tcp_tw_killed_note,omitempty"`
+}
+
+// recordTWDeltas sets the deltas from the start reading and a read now.
+func (d *twDeltas) recordTWDeltas(readFile func(string) ([]byte, error), start twCounters) {
+	end := readTWCounters(readFile)
+	d.TWOverflowDelta, d.TWOverflowNote = twDelta(start.overflow, end.overflow)
+	d.TWRecycledDelta, d.TWRecycledNote = twDelta(start.recycled, end.recycled)
+	d.TWKilledDelta, d.TWKilledNote = twDelta(start.killed, end.killed)
+}
+
+func twDelta(start, end twReading) (*uint64, string) {
+	if start.err != nil {
+		return nil, unavailableErr(start.err)
+	}
+	if end.err != nil {
+		return nil, unavailableErr(end.err)
+	}
+	d, err := netstatDelta(start.v, end.v)
+	if err != nil {
+		return nil, unavailableErr(err)
+	}
+	return &d, ""
+}

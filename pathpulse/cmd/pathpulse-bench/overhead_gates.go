@@ -6,7 +6,13 @@ package main
 // does not show what the agent costs. The gate is a pure function of the
 // recorded arm fields, so the report can run it again over a written file.
 
-import "math"
+import (
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+)
 
 // Protocol gate values. Published runs use these; see docs/PROJECT_SCOPE.md
 // "Performance" and the bench protocol (docs/benchmark-protocol.md, to be
@@ -27,15 +33,37 @@ const (
 	// block is excluded. Placeholder: the bench protocol fixes it from the VM
 	// pilot before any published run.
 	protocolStealLimitPct = 0.0
+	// protocolSettleTW is the TIME_WAIT count the settle wait drains to before
+	// each arm: at most 1% of the 60 s of TIME_WAIT a 1,000/s load leaves.
+	protocolSettleTW = 100
+	// protocolMinSettleMax is the shortest settle wait a published run may
+	// allow. Draining 60 s of TIME_WAIT takes about that long, so a shorter
+	// limit would time out. Collection does not refuse a shorter one (plumbing
+	// runs use them); the report records it next to this value.
+	protocolMinSettleMax = 90 * time.Second
+	// timeWaitSeconds is the kernel's fixed TIME_WAIT length (TCP_TIMEWAIT_LEN).
+	timeWaitSeconds = 60
 )
 
+// protocolMinTWBuckets is the smallest net.ipv4.tcp_max_tw_buckets a fixed
+// load of rate connections per second may run under: two TIME_WAIT lengths of
+// connections, so an arm that starts with a full settle and runs for a window
+// cannot reach the cap.
+func protocolMinTWBuckets(rate int) uint64 {
+	return 2 * uint64(rate) * timeWaitSeconds
+}
+
 // gateConstants are the limits the gates apply, recorded in the report.
+// SettleMaxSeconds is the settle limit in effect; the protocol value is a
+// minimum.
 type gateConstants struct {
 	FixedRateTolerance      float64 `json:"fixed_rate_tolerance"`
 	FixedMaxDialErrors      uint64  `json:"fixed_max_dial_errors"`
 	ClosedMaxIdlePct        float64 `json:"closed_max_idle_pct"`
 	ClosedMaxConnectErrFrac float64 `json:"closed_max_connect_error_frac"`
 	StealLimitPct           float64 `json:"steal_limit_pct"`
+	SettleTW                uint64  `json:"settle_tw"`
+	SettleMaxSeconds        float64 `json:"settle_max_seconds"`
 }
 
 // protocolGateConstants returns the protocol values.
@@ -46,7 +74,33 @@ func protocolGateConstants() gateConstants {
 		ClosedMaxIdlePct:        protocolClosedMaxIdlePct,
 		ClosedMaxConnectErrFrac: protocolClosedMaxConnectErrFrac,
 		StealLimitPct:           protocolStealLimitPct,
+		SettleTW:                protocolSettleTW,
+		SettleMaxSeconds:        protocolMinSettleMax.Seconds(),
 	}
+}
+
+// requireTWBuckets is the fixed-load precondition on tcp_max_tw_buckets: the
+// cap must be readable and at least protocolMinTWBuckets(rate), and the settle
+// target must be below it. A host under the cap makes TIME_WAIT overflow by
+// different amounts in different arms, and a settle target above it never
+// waits. It reads the sysctl through readFile, live.
+func requireTWBuckets(readFile func(string) ([]byte, error), rate int, settleTW uint64) error {
+	need := protocolMinTWBuckets(rate)
+	data, err := readFile(tcpMaxTWBucketsPath)
+	if err != nil {
+		return fmt.Errorf("net.ipv4.tcp_max_tw_buckets is unreadable (%v); a fixed load of %d/s needs it at least %d (set it with sysctl -w net.ipv4.tcp_max_tw_buckets=%d)", err, rate, need, need)
+	}
+	have, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil {
+		return fmt.Errorf("net.ipv4.tcp_max_tw_buckets is unreadable (parse %q: %v); a fixed load of %d/s needs it at least %d (set it with sysctl -w net.ipv4.tcp_max_tw_buckets=%d)", strings.TrimSpace(string(data)), err, rate, need, need)
+	}
+	if have < need {
+		return fmt.Errorf("net.ipv4.tcp_max_tw_buckets is %d, below the %d a fixed load of %d/s needs (2 x rate x %d s); set it with sysctl -w net.ipv4.tcp_max_tw_buckets=%d", have, need, rate, timeWaitSeconds, need)
+	}
+	if settleTW >= have {
+		return fmt.Errorf("--settle-tw %d is not below net.ipv4.tcp_max_tw_buckets %d, so the settle wait would never wait; lower --settle-tw or raise the sysctl", settleTW, have)
+	}
+	return nil
 }
 
 // gates returns the constants a collection run applies: the fixed-load limits
@@ -58,6 +112,8 @@ func (cfg overheadConfig) gates() gateConstants {
 	g.ClosedMaxIdlePct = cfg.MaxIdlePct
 	g.ClosedMaxConnectErrFrac = cfg.MaxConnectErrFrac
 	g.StealLimitPct = cfg.StealLimitPct
+	g.SettleTW = cfg.SettleTW
+	g.SettleMaxSeconds = cfg.SettleMax.Seconds()
 	return g
 }
 
@@ -110,6 +166,15 @@ func fixedGates(a *armResult, load loadSpec, g gateConstants) []invalidReason {
 	}
 	if a.TotalPreconnectErrors > 0 {
 		out = append(out, newInvalidReason(codeDialErrors, a, "arm %s had %d pre-connect errors over the whole arm", a.Label, a.TotalPreconnectErrors))
+	}
+	// Under the tcp_max_tw_buckets precondition and a working settle, TIME_WAIT
+	// overflow means abnormal accumulation during the arm, which the agent can
+	// cause. A closed load overflows by design and is not gated.
+	switch {
+	case a.TWOverflowDelta == nil:
+		out = append(out, newInvalidReason(codeGateInputsMissing, a, "arm %s has no TIME_WAIT overflow delta (%s)", a.Label, a.TWOverflowNote))
+	case *a.TWOverflowDelta > 0:
+		out = append(out, newInvalidReason(codeTWOverflow, a, "arm %s overflowed TIME_WAIT %d times", a.Label, *a.TWOverflowDelta))
 	}
 	return out
 }

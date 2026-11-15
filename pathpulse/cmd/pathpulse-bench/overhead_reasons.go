@@ -47,6 +47,7 @@ const (
 	codeDialErrors                  = "dial_errors"
 	codeCPUUsPerSuccess             = "cpu_us_per_success"
 	codeLoadNotDrained              = "load_not_drained"
+	codeTWOverflow                  = "tw_overflow"
 	// codeGateInputsMissing marks an arm that recorded no reason yet lacks a
 	// field a block gate needs, so the gate could not be applied.
 	codeGateInputsMissing = "gate_inputs_missing"
@@ -90,6 +91,7 @@ var sideDependentReasonCauses = map[string]bool{
 	codeDialErrors:      true,
 	codeCPUUsPerSuccess: true,
 	codeLoadNotDrained:  true,
+	codeTWOverflow:      true,
 }
 
 // reasonCause returns who is responsible for a reason code. An unknown code is

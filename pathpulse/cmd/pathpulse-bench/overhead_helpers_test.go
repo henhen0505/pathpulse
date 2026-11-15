@@ -134,10 +134,16 @@ type fakeHost struct {
 
 	// overflow is the TCPTimeWaitOverflow counter served by /proc/net/netstat,
 	// one value per read (the last repeats); empty serves no netstat file.
-	overflow     []uint64
-	overflowRead int
+	overflow []uint64
+	// twRecycled and twKilled are the TWRecycled and TWKilled counters, indexed by
+	// the same read; a missing entry serves 0.
+	twRecycled, twKilled []uint64
+	overflowRead         int
 	// bootID is served at the boot id path; empty serves no file.
 	bootID string
+	// files are extra files served by path (the sysctls); newFakeHost sets
+	// tcp_max_tw_buckets high enough for a 1000/s fixed load.
+	files map[string]string
 
 	bpfStats  string
 	procs     []int
@@ -163,7 +169,10 @@ type fakeHost struct {
 
 func newFakeHost(t *testing.T) *fakeHost {
 	t.Helper()
-	return &fakeHost{t: t, tw: []uint64{0}, bpfStats: "0\n", root: true, attached: true}
+	return &fakeHost{
+		t: t, tw: []uint64{0}, overflow: []uint64{0}, bpfStats: "0\n", root: true, attached: true,
+		files: map[string]string{tcpMaxTWBucketsPath: "131072\n"},
+	}
 }
 
 func (h *fakeHost) logf(format string, args ...any) {
@@ -265,8 +274,15 @@ func (h *fakeHost) env() *overheadEnv {
 					return nil, fmt.Errorf("open %s: %w", path, os.ErrNotExist)
 				}
 				i := min(h.overflowRead, len(h.overflow)-1)
+				at := func(s []uint64) uint64 {
+					if i < len(s) {
+						return s[i]
+					}
+					return 0
+				}
 				h.overflowRead++
-				return []byte(fmt.Sprintf("TcpExt: SyncookiesSent %s ListenDrops\nTcpExt: 0 %d 7\n", counterTWOverflow, h.overflow[i])), nil
+				return []byte(fmt.Sprintf("TcpExt: SyncookiesSent %s ListenDrops %s %s\nTcpExt: 0 %d 7 %d %d\n",
+					counterTWOverflow, counterTWRecycled, counterTWKilled, h.overflow[i], at(h.twRecycled), at(h.twKilled))), nil
 			case bootIDPath:
 				h.mu.Lock()
 				defer h.mu.Unlock()
@@ -289,6 +305,12 @@ func (h *fakeHost) env() *overheadEnv {
 					hook(n)
 				}
 				return []byte(fmt.Sprintf("sockets: used 10\nTCP: inuse 3 orphan 0 tw %d alloc 4 mem 1\n", tw)), nil
+			}
+			h.mu.Lock()
+			v, ok := h.files[path]
+			h.mu.Unlock()
+			if ok {
+				return []byte(v), nil
 			}
 			return nil, fmt.Errorf("unexpected read %s", path)
 		},

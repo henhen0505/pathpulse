@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -330,4 +331,14 @@ func allCounters(overrides map[string]uint64) map[string]uint64 {
 		m[k] = v
 	}
 	return m
+}
+
+// useTempCommandLedger points the overhead and rate-sweep commands at a fresh
+// ledger for the rest of the test and returns its path.
+func useTempCommandLedger(t *testing.T) string {
+	t.Helper()
+	old := commandLedgerPath
+	commandLedgerPath = filepath.Join(t.TempDir(), "ledger.jsonl")
+	t.Cleanup(func() { commandLedgerPath = old })
+	return commandLedgerPath
 }

@@ -18,7 +18,7 @@ var allReasonCodes = []string{
 	codePostMetrics, codeVMStatusRead, codeDaemonUncleanExit, codeTreatmentCheckError,
 	codeTreatmentCheckFailed, codeLossCompute, codeSystemCPU, codeProcessCPU,
 	codeGeneratorCountsDecreased, codeGeneratorCountsInconsistent, codeRateOffTarget,
-	codeDialErrors, codeCPUUsPerSuccess, codeLoadNotDrained, codeGateInputsMissing,
+	codeDialErrors, codeCPUUsPerSuccess, codeLoadNotDrained, codeGateInputsMissing, codeTWOverflow,
 }
 
 func hasCoded(rs []invalidReason, code, cause string) bool {
@@ -118,7 +118,7 @@ func TestUnknownReasonCodeIsHarness(t *testing.T) {
 }
 
 func TestSideDependentReasonCodesSplitByAgentPresent(t *testing.T) {
-	for _, code := range []string{codeRateOffTarget, codeDialErrors, codeCPUUsPerSuccess, codeLoadNotDrained} {
+	for _, code := range []string{codeRateOffTarget, codeDialErrors, codeCPUUsPerSuccess, codeLoadNotDrained, codeTWOverflow} {
 		if got := reasonCause(code, true); got != causeAgent {
 			t.Errorf("reasonCause(%q, true) = %q, want agent", code, got)
 		}

@@ -10,6 +10,7 @@ import (
 
 // gateArm is a measured arm at the given attempts per second.
 func gateArm(label string, agent bool, rate float64) armResult {
+	noOverflow := uint64(0)
 	return armResult{
 		Label:          label,
 		AgentPresent:   agent,
@@ -18,6 +19,7 @@ func gateArm(label string, agent bool, rate float64) armResult {
 		WindowSeconds:  30,
 		WindowAttempts: uint64(rate * 30),
 		AttemptsPerSec: rate,
+		twDeltas:       twDeltas{TWOverflowDelta: &noOverflow},
 	}
 }
 
@@ -249,6 +251,7 @@ func TestReportRecordsGates(t *testing.T) {
 	want := protocolGateConstants()
 	// A fixed load leaves the closed-loop flags at their zero values.
 	want.StealLimitPct, want.ClosedMaxIdlePct = 7, 0
+	want.SettleTW, want.SettleMaxSeconds = cfg.SettleTW, cfg.SettleMax.Seconds()
 	if raw.Gates != want {
 		t.Errorf("gates = %+v, want %+v", raw.Gates, want)
 	}

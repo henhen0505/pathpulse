@@ -117,13 +117,88 @@ func TestLedgerMachineMismatch(t *testing.T) {
 	if _, err := openLedger(path, "machine-b"); err == nil || !strings.Contains(err.Error(), "another machine") {
 		t.Fatalf("err = %v, want a machine mismatch refusal", err)
 	}
-	// An unavailable machine id on either side cannot be compared.
-	for _, cur := range []string{"unavailable: read /etc/machine-id: no", ""} {
-		l, err := openLedger(path, cur)
-		if err != nil {
-			t.Fatalf("current machine %q: %v", cur, err)
+}
+
+// An unavailable machine id is refused on either side: a ledger with one would
+// match any machine.
+func TestLedgerRefusesUnavailableMachineID(t *testing.T) {
+	bad := []string{"unavailable: read /etc/machine-id: no", ""}
+	path := filepath.Join(t.TempDir(), "ledger.jsonl")
+	l, err := openLedger(path, "machine-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.f.Close()
+	before, _ := os.ReadFile(path)
+	for _, cur := range bad {
+		if l, err := openLedger(path, cur); err == nil || !strings.Contains(err.Error(), "machine id is") {
+			if l != nil {
+				l.f.Close()
+			}
+			t.Errorf("current machine %q: err = %v, want a refusal", cur, err)
 		}
-		l.f.Close()
+		// No file is created for a refused run.
+		fresh := filepath.Join(t.TempDir(), "new", "ledger.jsonl")
+		if _, err := openLedger(fresh, cur); err == nil || fileExists(fresh) {
+			t.Errorf("current machine %q: created a ledger (err %v)", cur, err)
+		}
+		if _, err := beginLedgerRun(path, ledgerStart{Subcommand: "overhead", MachineID: cur}); err == nil || !strings.Contains(err.Error(), "machine id is") {
+			t.Errorf("beginLedgerRun with machine %q: err = %v", cur, err)
+		}
+	}
+	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+		t.Error("a refused run wrote to the ledger")
+	}
+	// An existing header whose machine id is unavailable is refused, whatever
+	// machine opens it.
+	goodID := strings.Repeat("ab", 16)
+	for _, hdrMachine := range bad {
+		p := filepath.Join(t.TempDir(), "ledger.jsonl")
+		content := `{"type":"ledger","ledger_id":"` + goodID + `","machine_id":"` + hdrMachine + `","created_at":"2026-01-01T00:00:00Z"}` + "\n"
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if l, err := openLedger(p, "machine-a"); err == nil || !strings.Contains(err.Error(), "refusing") {
+			if l != nil {
+				l.f.Close()
+			}
+			t.Errorf("header machine %q opened by machine-a: err = %v, want a refusal", hdrMachine, err)
+		}
+	}
+}
+
+// A run on a host with no machine id stops before any arm or point.
+func TestRunsRefuseUnavailableMachineID(t *testing.T) {
+	fastWaits(t)
+	for _, id := range []string{"", "unavailable: read /etc/machine-id: no such file"} {
+		h := newFakeHost(t)
+		cfg := testOverheadConfig(t, overheadAA)
+		cfg.Provenance.Host.MachineID = id
+		if _, err := runOverhead(context.Background(), h.env(), cfg); err == nil || !strings.Contains(err.Error(), "machine id is") {
+			t.Errorf("overhead, machine %q: err = %v", id, err)
+		}
+		ccfg := calibrateCfg(t, 1, 2)
+		ccfg.Provenance.Host.MachineID = id
+		if _, err := runCalibrate(context.Background(), calibrateEnv(h, map[int]uint64{1: 10, 2: 10}), ccfg); err == nil || !strings.Contains(err.Error(), "machine id is") {
+			t.Errorf("calibrate, machine %q: err = %v", id, err)
+		}
+		ran := false
+		rcfg := rateCfg(filepath.Join(t.TempDir(), "r.json"), func(context.Context, rateSweepConfig, int, int, string) (runResult, error) {
+			ran = true
+			return fakeRun(1), nil
+		})
+		rcfg.Provenance.Host.MachineID = id
+		if _, err := runRateSweep(context.Background(), rcfg); err == nil || !strings.Contains(err.Error(), "machine id is") || ran {
+			t.Errorf("rate-sweep, machine %q: err = %v ran %v", id, err, ran)
+		}
+		for _, p := range []string{cfg.LedgerPath, ccfg.LedgerPath, rcfg.LedgerPath} {
+			if fileExists(p) {
+				t.Errorf("a ledger was created at %s", p)
+			}
+		}
+		if len(h.logCopy()) != 0 || fileExists(cfg.Out) {
+			t.Errorf("an arm ran or a report was written: %v", h.logCopy())
+		}
 	}
 }
 
@@ -144,7 +219,7 @@ func TestLedgerStartEndContentAndHash(t *testing.T) {
 	if !ledgerIDPattern.MatchString(ref.RunID) || ref.LedgerPath != lpath {
 		t.Errorf("ref = %+v", ref)
 	}
-	if err := run.complete(out, map[string]any{"complete": true, "n": 1}, intPtr(4), nil); err != nil {
+	if err := run.complete(out, map[string]any{"complete": true, "n": 1}, ledgerCounts{Blocks: intPtr(4)}); err != nil {
 		t.Fatal(err)
 	}
 	lines := readLedgerLines(t, lpath)
@@ -179,12 +254,12 @@ func TestLedgerStartRecordsRatesAndTolerance(t *testing.T) {
 	dir := t.TempDir()
 	tol := int64(3)
 	run, err := beginLedgerRun(filepath.Join(dir, "l.jsonl"), ledgerStart{
-		Subcommand: "rate-sweep", Mode: "rate-sweep", Rates: []int{100, 200}, LossTolerance: &tol, Out: "rel.json",
+		Subcommand: "rate-sweep", Mode: "rate-sweep", Rates: []int{100, 200}, LossTolerance: &tol, Out: "rel.json", MachineID: "m",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := run.abort(errors.New("boom"), nil, intPtr(0)); err == nil {
+	if err := run.abort(errors.New("boom"), ledgerCounts{Points: intPtr(0)}); err == nil {
 		t.Fatal("abort returned nil")
 	}
 	lines := readLedgerLines(t, filepath.Join(dir, "l.jsonl"))
@@ -208,7 +283,7 @@ func TestLedgerRefusesNoPathAndBadDir(t *testing.T) {
 	if err := os.WriteFile(file, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := beginLedgerRun(filepath.Join(file, "sub", "ledger.jsonl"), ledgerStart{}); err == nil || !strings.Contains(err.Error(), "not starting") {
+	if _, err := beginLedgerRun(filepath.Join(file, "sub", "ledger.jsonl"), ledgerStart{MachineID: "m"}); err == nil || !strings.Contains(err.Error(), "not starting") {
 		t.Errorf("dir under a file: %v", err)
 	}
 }
@@ -229,7 +304,7 @@ func TestLedgerConcurrentAppends(t *testing.T) {
 				errs <- err
 				return
 			}
-			errs <- run.finish(endError, "", nil, nil, errors.New(pad))
+			errs <- run.finish(endError, "", ledgerCounts{}, errors.New(pad))
 		}()
 	}
 	wg.Wait()
@@ -463,7 +538,7 @@ func TestCalibrateWritesLedgerAndReportFields(t *testing.T) {
 	s, e := lines[1], lines[2]
 	sha, _ := fileSHA(t, cfg.Out)
 	if s["mode"] != "calibrate" || s["load"] != "closed:1,2" || e["status"] != "complete" || e["sha256"] != sha ||
-		e["blocks_completed"] != float64(2*minCalibrationPasses) {
+		e["blocks_completed"] != float64(minCalibrationPasses) || e["passes_completed"] != float64(minCalibrationPasses) || e["runs_completed"] != float64(2*minCalibrationPasses) {
 		t.Errorf("start %v end %v", s, e)
 	}
 	var back map[string]any
@@ -542,6 +617,9 @@ func TestRateSweepFailureAndStartRefusal(t *testing.T) {
 		if e["status"] != "partial" || e["sha256"] != sha || e["points_completed"] != float64(0) || !strings.Contains(e["error"].(string), "boom") {
 			t.Errorf("end = %v", e)
 		}
+		if e["runs_completed"] != float64(1) {
+			t.Errorf("runs_completed = %v, want the one repeat that finished", e["runs_completed"])
+		}
 	})
 	t.Run("start failure runs no point", func(t *testing.T) {
 		ran := false
@@ -569,4 +647,74 @@ func TestRateSweepFailureAndStartRefusal(t *testing.T) {
 			t.Error("report missing")
 		}
 	})
+}
+
+// A sweep stopped inside its first point has completed no point but has run a
+// repeat; the end line's runs_completed shows it, so a peek at a partial's
+// per-repeat results cannot hide.
+func TestRateSweepLedgerCountsRepeatsOfUnfinishedPoint(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := filepath.Join(t.TempDir(), "r.json")
+	cfg := rateCfg(out, func(context.Context, rateSweepConfig, int, int, string) (runResult, error) {
+		cancel()
+		return fakeRun(1), nil
+	})
+	cfg.Repeats = 3
+	if _, err := runRateSweep(ctx, cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want a cancellation", err)
+	}
+	e := readLedgerLines(t, cfg.LedgerPath)[2]
+	if e["status"] != "partial" || e["points_completed"] != float64(0) || e["runs_completed"] != float64(1) {
+		t.Errorf("end = %v, want points_completed 0 and runs_completed 1", e)
+	}
+}
+
+func TestRateSweepLedgerRunsCompletedAcrossPoints(t *testing.T) {
+	cfg := rateCfg(filepath.Join(t.TempDir(), "r.json"), func(context.Context, rateSweepConfig, int, int, string) (runResult, error) {
+		return fakeRun(1), nil
+	})
+	if _, err := runRateSweep(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	e := readLedgerLines(t, cfg.LedgerPath)[2]
+	if e["points_completed"] != float64(2) || e["runs_completed"] != float64(4) {
+		t.Errorf("end = %v, want 2 points and 4 runs (2 rates x 2 repeats)", e)
+	}
+}
+
+// Calibrate's start line counts passes in blocks, so the end line's
+// blocks_completed counts passes too; runs_completed counts the arm runs,
+// including those of an unfinished pass.
+func TestCalibrateLedgerEndCountsPassesAndRuns(t *testing.T) {
+	fastWaits(t)
+	h := newFakeHost(t)
+	for range 3 {
+		h.sysScript = append(append(h.sysScript, armScript(20)...), armScript(20)...)
+	}
+	env := calibrateEnv(h, map[int]uint64{1: 10, 2: 10})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	loads := 0
+	newLoad := env.newLoad
+	env.newLoad = func(spec loadSpec, target string) (loadGen, error) {
+		// Cancel while the fourth arm (pass 2, second W) is starting, after three
+		// arm runs finished: one whole pass and one run of the next.
+		if loads++; loads == 4 {
+			cancel()
+		}
+		return newLoad(spec, target)
+	}
+	cfg := calibrateCfg(t, 1, 2)
+	if _, err := runCalibrate(ctx, env, cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want a cancellation", err)
+	}
+	lines := readLedgerLines(t, cfg.LedgerPath)
+	s, e := lines[1], lines[2]
+	if s["blocks"] != float64(minCalibrationPasses) {
+		t.Errorf("start blocks = %v", s["blocks"])
+	}
+	if e["status"] != "partial" || e["blocks_completed"] != float64(1) || e["passes_completed"] != float64(1) || e["runs_completed"] != float64(3) {
+		t.Errorf("end = %v, want 1 pass and 3 runs", e)
+	}
 }

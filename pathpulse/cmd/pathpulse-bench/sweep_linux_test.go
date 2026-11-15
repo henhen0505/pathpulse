@@ -550,6 +550,7 @@ func TestRateSweepCmdReport(t *testing.T) {
 	top := func(int) fakeReply { return okReply(topBody(1_000)) }
 	d := newFakeDaemon(t, metrics, top)
 	out := filepath.Join(t.TempDir(), "rate.json")
+	useTempCommandLedger(t)
 
 	err := runRateSweepCmd(context.Background(), []string{
 		"--agent-pid", strconv.Itoa(os.Getpid()),
@@ -562,7 +563,6 @@ func TestRateSweepCmdReport(t *testing.T) {
 		"--steady", "500ms",
 		"--cooldown", "10ms",
 		"--out", out,
-		"--ledger", filepath.Join(t.TempDir(), "ledger.jsonl"),
 	})
 	if err != nil {
 		t.Fatalf("runRateSweepCmd: %v", err)
@@ -839,6 +839,7 @@ func TestRateSweepCmdNormalizesTarget(t *testing.T) {
 	top := func(int) fakeReply { return okReply(topBody(1_000)) }
 	d := newFakeDaemon(t, risingMetrics, top)
 	out := filepath.Join(t.TempDir(), "rate.json")
+	useTempCommandLedger(t)
 
 	err := runRateSweepCmd(context.Background(), []string{
 		"--agent-pid", strconv.Itoa(os.Getpid()),
@@ -847,7 +848,6 @@ func TestRateSweepCmdNormalizesTarget(t *testing.T) {
 		"--rates", "100", "--repeats", "1",
 		"--warmup", "10ms", "--steady", "300ms", "--cooldown", "10ms",
 		"--out", out,
-		"--ledger", filepath.Join(t.TempDir(), "ledger.jsonl"),
 	})
 	if err != nil {
 		t.Fatalf("runRateSweepCmd: %v", err)
