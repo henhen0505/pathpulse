@@ -97,33 +97,6 @@ func tSummary(d []float64) (pairedStats, error) {
 	}, nil
 }
 
-// signFlipP is the exact two-sided randomization p-value: the fraction of
-// the 2^n sign patterns whose |sum| is at least the observed |sum|, with a
-// relative tolerance so patterns tied to the observed value in exact
-// arithmetic count as ties. The caller guarantees n <= maxSignFlipN.
-func signFlipP(d []float64) float64 {
-	n := len(d)
-	total, absSum := 0.0, 0.0
-	for _, v := range d {
-		total += v
-		absSum += math.Abs(v)
-	}
-	obs := math.Abs(total) - 1e-9*absSum
-	count := 0
-	for mask := 0; mask < 1<<n; mask++ {
-		s := total
-		for i := 0; i < n; i++ {
-			if mask>>i&1 == 1 {
-				s -= 2 * d[i]
-			}
-		}
-		if math.Abs(s) >= obs {
-			count++
-		}
-	}
-	return float64(count) / float64(int(1)<<n)
-}
-
 // computeLevelStats summarizes a series of levels rather than differences:
 // the interval is the same, and no p-value is given because a test of a level
 // against 0 says nothing.

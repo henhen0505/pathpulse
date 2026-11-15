@@ -11,6 +11,8 @@ package main
 // A/A interval that excludes 0 makes the result unpublishable.
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -119,6 +121,8 @@ type headlineResult struct {
 	RateShortfallAdjustmentPct *float64         `json:"rate_shortfall_adjustment_pct,omitempty"`
 	AdjustedCIHigh             *float64         `json:"adjusted_ci_high,omitempty"`
 	PacerDiagnostic            *pacerDiagnostic `json:"pacer_histogram_diagnostic,omitempty"`
+	// SignFlipCI is the distribution-free cross-check on the t bound (CPU only).
+	SignFlipCI *signFlipCI `json:"signflip_ci,omitempty"`
 	// AAPrecision is set for the CPU headline.
 	AAPrecision         *aaPrecision   `json:"aa_precision,omitempty"`
 	AAIncludesZero      bool           `json:"aa_ci_includes_zero"`
@@ -424,7 +428,10 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	if cpu.VerdictCode == verdictAnomalyNegative {
 		extra = append(extra, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
 	}
-	extra = append(extra, systemBelowAgentReason(rawHigh, meanAgentPct(on)), precReason)
+	sum := sha256.Sum256(fixedOnOff.Raw)
+	sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, budget, binary.BigEndian.Uint64(sum[:8]))
+	cpu.SignFlipCI = sf
+	extra = append(extra, systemBelowAgentReason(rawHigh, meanAgentPct(on)), precReason, sfReason)
 	for _, r := range extra {
 		if r != "" {
 			cpu.Unpublishable = append(cpu.Unpublishable, r)
@@ -479,6 +486,21 @@ func (v overheadVerdict) summary() string {
 	p("  n=%d valid blocks, p=%.4g (sign-flip)\n", v.CPUDelta.OnOff.Headline.Stats.N, *v.CPUDelta.OnOff.Headline.Stats.PValue)
 	if c := v.CPUDelta; c.CIHigh != nil && c.RateShortfallAdjustmentPct != nil && c.AdjustedCIHigh != nil {
 		p("  upper bound: raw %+.4f + rate shortfall adjustment %.4f = adjusted %+.4f (the budget decision uses the adjusted bound)\n", *c.CIHigh, *c.RateShortfallAdjustmentPct, *c.AdjustedCIHigh)
+	}
+	if sf := v.CPUDelta.SignFlipCI; sf != nil {
+		switch {
+		case sf.Error != "":
+			p("  sign-flip cross-check: not available (%s), gate applied %v\n", sf.Error, sf.GateApplied)
+		default:
+			m := sf.Method
+			if sf.Draws > 0 {
+				m = fmt.Sprintf("%s, %d draws", m, sf.Draws)
+			}
+			p("  sign-flip 95%% CI (test inversion, %s): %+.4f to %+.4f, rate-adjusted upper bound %+.4f, gate applied %v\n", m, sf.Low, sf.High, sf.AdjustedHigh, sf.GateApplied)
+		}
+		if sf.Note != "" {
+			p("  note: %s\n", sf.Note)
+		}
 	}
 	if d := v.CPUDelta.PacerDiagnostic; d != nil {
 		p("  pacer wakes by dials dispatched (diagnostic only), summed over valid blocks:\n")
