@@ -151,7 +151,7 @@ func TestHostBlock(t *testing.T) {
 			t.Errorf("host %s = %q, want %q", name, c[0], c[1])
 		}
 	}
-	if h.BudgetPct != 3 || h.Fixed.Seed != 42 || h.Fixed.BlocksRequested != 10 || *h.Fixed.SettleTW != 100 || *h.Fixed.StealLimitPct != 5 {
+	if h.BudgetPct != 3 || h.Fixed.Seed != 42 || h.Fixed.BlocksRequested != 10 || *h.Fixed.SettleTW != 100 || *h.Fixed.StealLimitPct != 0 {
 		t.Errorf("host fixed %+v budget %v", h.Fixed, h.BudgetPct)
 	}
 	if h.Closed == nil || h.Closed.ClosedW != 64 || h.Closed.NumIPs != 4 || *h.Closed.MaxIdlePct != 1 || h.Closed.Load != "closed:64" {

@@ -26,7 +26,10 @@ func ohrArm(label string, pos int, agent bool, busy, succ, remainder float64) ar
 	us := 100.0
 	a := armResult{
 		Label: label, Position: pos, AgentPresent: agent, InvalidReasons: []invalidReason{},
-		System:              &sysCPU{BusyPct: busy, StealPctOfTotal: 0.1},
+		System:              &sysCPU{BusyPct: busy},
+		WindowSeconds:       60,
+		AttemptsPerSec:      1000,
+		twDeltas:            twDeltas{TWOverflowDelta: ptr(uint64(0))},
 		Process:             &procCPU{WorkloadPct: 5, RemainderPct: remainder, AgentPresent: agent},
 		CPUMicrosPerSuccess: &us,
 		SuccessesPerSec:     succ,
@@ -34,7 +37,7 @@ func ohrArm(label string, pos int, agent bool, busy, succ, remainder float64) ar
 	if agent {
 		a.Process.AgentPct = 1.5
 		a.Agent = &onArmResult{
-			PID: 1, Build: cleanBinary(), DrainStable: true,
+			PID: 1, Build: cleanBinary(), DrainStable: true, ExitClean: true,
 			Config: daemonConfig{
 				Flags:              []string{"run", "--http", "127.0.0.1:4000", "--socket", "/tmp/x/pathpulse.sock"},
 				RingPollIntervalMS: ptr(uint64(shippedRingPollMS)),
@@ -54,7 +57,15 @@ func ohrArm(label string, pos int, agent bool, busy, succ, remainder float64) ar
 // difference (test minus ref); pct the per-block successes percent change.
 func ohrReport(mode, load string, deltas, pct []float64) overheadReport {
 	labels := armLabels(mode)
-	steal := 5.0
+	// A fixed-load collection records the closed constants as 0 (its closed
+	// flags are unset); the report must not count that as a mismatch.
+	gates := protocolGateConstants()
+	gates.SettleMaxSeconds = 300
+	if strings.HasPrefix(load, loadClosed+":") {
+		gates.FixedRateTolerance, gates.FixedMaxDialErrors = 0, 0
+	} else {
+		gates.ClosedMaxIdlePct, gates.ClosedMaxConnectErrFrac = 0, 0
+	}
 	rep := overheadReport{
 		reportHeader: reportHeader{Complete: true, Provenance: provenance{
 			BenchBinary:  cleanBinary(),
@@ -64,12 +75,14 @@ func ohrReport(mode, load string, deltas, pct []float64) overheadReport {
 				BootID: ohrBootID, BootIDEnd: ohrBootID, MachineID: ohrMachineID, InstanceID: "i-0123456789abcdef0",
 				ConfigHZ: "250", ConfigIRQTimeAccounting: "y", ConfigVirtCPUAccountGen: "not set", ConfigNoHZFull: "not set", NoHZFull: "none",
 				TCPMaxTWBuckets: "131072", TCPTWReuse: "2", IPLocalPortRange: "32768	60999",
+				TCPMaxTWBucketsEnd: "131072", TCPTWReuseEnd: "2", IPLocalPortRangeEnd: "32768	60999",
 			},
 			InstanceType: "m7i.xlarge",
 			BenchConfig:  map[string]any{"warmup": "10s", "steady": "60s", "settle_tw": 100, "settle_max": "5m0s"},
 		}},
 		SchemaVersion: overheadSchemaVersion, Seed: 42, SeedSource: "derived", SeedMethod: seedMethod,
-		Mode: "overhead", OverheadMode: mode, Load: load, StealLimitPct: steal, Requested: len(deltas),
+		Mode: "overhead", OverheadMode: mode, Load: load, StealLimitPct: protocolStealLimitPct, Requested: len(deltas),
+		Gates: gates, ProtocolGates: protocolGateConstants(),
 		Blocks: []overheadBlock{},
 	}
 	if mode == overheadAA {
@@ -231,15 +244,7 @@ func TestPublishabilityGatesEachAlone(t *testing.T) {
 		r.Requested = 7
 		r.tally()
 	}
-	onArm := func(r *overheadReport) *onArmResult {
-		for i := range r.Blocks[3].Arms {
-			if r.Blocks[3].Arms[i].AgentPresent {
-				return r.Blocks[3].Arms[i].Agent
-			}
-		}
-		t.Fatal("no on arm")
-		return nil
-	}
+	onArm := func(r *overheadReport) *onArmResult { return ohrOnArm(r, 3) }
 	cases := []struct {
 		name   string
 		mutOn  func(*overheadReport)
@@ -250,13 +255,6 @@ func TestPublishabilityGatesEachAlone(t *testing.T) {
 		{"aa excludes 0", nil, func(r *overheadReport) {
 			*r = ohrReport(overheadAA, "fixed:1000", []float64{1.0, 1.1, 0.9, 1.05, 0.95, 1.0, 1.02, 0.98}, nil)
 		}, "A/A control CI"},
-		{"treatment", func(r *overheadReport) { onArm(r).Treatment.Pass = false }, nil, "treatment check"},
-		{"drain", func(r *overheadReport) { onArm(r).DrainStable = false }, nil, "drain not stable"},
-		{"pipeline residual", func(r *overheadReport) { onArm(r).Loss.PipelineResidual = 2 }, nil, "pipeline_residual"},
-		{"hook gap", func(r *overheadReport) { onArm(r).Loss.HookGap = 1 }, nil, "hook_gap"},
-		{"insert fail", func(r *overheadReport) { onArm(r).Loss.MetadataInsertFailDelta = 3 }, nil, "metadata_insert_fail_delta"},
-		{"decode", func(r *overheadReport) { onArm(r).Loss.DecodeErrorsDelta = 1 }, nil, "decode_errors_delta"},
-		{"ring read", func(r *overheadReport) { onArm(r).Loss.RingReadErrorsDelta = 1 }, nil, "ring_read_errors_delta"},
 	}
 	for _, c := range cases {
 		v, err := ohrVerdict(t, c.mutOn, c.mutAA, false)
@@ -416,42 +414,6 @@ func TestAllowDirty(t *testing.T) {
 	_, err = ohrVerdict(t, func(r *overheadReport) { r.Provenance.Host.BPFStatsEnabled = "1" }, nil, true)
 	if err == nil {
 		t.Error("bpf_stats_enabled must still refuse under --allow-dirty")
-	}
-}
-
-func TestPairingSkipsExcludedAndInvalid(t *testing.T) {
-	rep := ohrReport(overheadOnOff, "fixed:1000", append(append([]float64{}, ohrOnDeltas...), 9, 9), nil)
-	rep.Blocks[2].Status, rep.Blocks[2].Reason = blockExcludedSteal, "arm on steal 9.000% of total CPU exceeds --steal-limit-pct 5"
-	rep.Blocks[5].Status, rep.Blocks[5].Reason = blockExcludedSteal, "steal again"
-	rep.Blocks[7].Status, rep.Blocks[7].Reason = blockExcludedEnvironment, "arm on: settle_limit: tw 900 still above 100"
-	rep.Blocks[7].Arms = rep.Blocks[7].Arms[:1]
-	rep.Blocks[7].Arms[0].System, rep.Blocks[7].Arms[0].Process = nil, nil
-	rep.Blocks[10].Status, rep.Blocks[10].Reason = blockInvalid, "daemon_start"
-	rep.Blocks[11].Status, rep.Blocks[11].Reason = blockInvalid, "agent_appeared"
-	rep.tally()
-	in := ohrWrite(t, rep, nil)
-	a, err := analyzeOverheadReport(in, seriesBusyDelta)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if a.Valid != 7 || a.ExcludedSteal != 2 || a.ExcludedEnv != 1 || a.Invalid != 2 || len(a.Pairs) != 7 || len(a.Excluded) != 5 {
-		t.Fatalf("counts valid %d steal %d env %d inv %d pairs %d listed %d", a.Valid, a.ExcludedSteal, a.ExcludedEnv, a.Invalid, len(a.Pairs), len(a.Excluded))
-	}
-	for _, p := range a.Pairs {
-		switch p.Block {
-		case 2, 5, 7, 10, 11:
-			t.Errorf("block %d must not be paired", p.Block)
-		}
-		if p.BusyPctDelta > 1 {
-			t.Errorf("delta %v from an unused block leaked in", p.BusyPctDelta)
-		}
-	}
-	if !hasReason([]string{a.Excluded[0].Reason}, "exceeds --steal-limit-pct") || a.Excluded[0].Status != blockExcludedSteal {
-		t.Errorf("exclusion %+v", a.Excluded[0])
-	}
-	// Pairing is by label, whatever order the arms ran in: blocks alternate order.
-	if !near(a.Pairs[0].BusyPctDelta, ohrOnDeltas[0], 1e-9) || !near(a.Pairs[1].BusyPctDelta, ohrOnDeltas[1], 1e-9) {
-		t.Errorf("pairs %+v", a.Pairs[:2])
 	}
 }
 

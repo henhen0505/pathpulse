@@ -165,17 +165,35 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	if err := checkPair(fixedOnOff, fixedAA, loadFixed); err != nil {
 		return overheadVerdict{}, err
 	}
-	pairs := [][2]overheadInput{{fixedOnOff, fixedAA}}
-	ins := []roleInput{{roleFixedOnOff, fixedOnOff}, {roleFixedAA, fixedAA}}
 	if closedOnOff != nil {
 		if err := checkPair(*closedOnOff, *closedAA, loadClosed); err != nil {
 			return overheadVerdict{}, err
 		}
+	}
+
+	// Every block is gated again here, so the analysis pairs the recomputed
+	// statuses and never the recorded ones.
+	var regateRefusals, regateUnpublishable []string
+	regate := func(in overheadInput) overheadInput {
+		r := regateInput(in)
+		regateRefusals = append(regateRefusals, r.Refusals...)
+		regateUnpublishable = append(regateUnpublishable, r.Unpublishable...)
+		return r.Input
+	}
+	fixedOnOff, fixedAA = regate(fixedOnOff), regate(fixedAA)
+	if closedOnOff != nil {
+		co, ca := regate(*closedOnOff), regate(*closedAA)
+		closedOnOff, closedAA = &co, &ca
+	}
+
+	pairs := [][2]overheadInput{{fixedOnOff, fixedAA}}
+	ins := []roleInput{{roleFixedOnOff, fixedOnOff}, {roleFixedAA, fixedAA}}
+	if closedOnOff != nil {
 		pairs = append(pairs, [2]overheadInput{*closedOnOff, *closedAA})
 		ins = append(ins, roleInput{roleClosedOnOff, *closedOnOff}, roleInput{roleClosedAA, *closedAA})
 	}
 
-	var refusals, dirty []string
+	refusals, dirty := regateRefusals, []string(nil)
 	for _, p := range pairs {
 		for _, in := range p {
 			h, d := inputRefusals(in)
@@ -210,7 +228,7 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 			PValue:    fmt.Sprintf("exact two-sided sign-flip randomization test on |sum of differences|, all 2^n sign patterns, n <= %d (more valid blocks is an error)", maxSignFlipN),
 			Pairing:   "the two arms of each valid block; excluded and invalid blocks are counted and listed, never used",
 		},
-		Unpublishable: machineIDUnpublishable(ins),
+		Unpublishable: append(machineIDUnpublishable(ins), regateUnpublishable...),
 		Host:          buildHost(fixedOnOff, closedOnOff, budget),
 	}
 	if v.Unpublishable == nil {

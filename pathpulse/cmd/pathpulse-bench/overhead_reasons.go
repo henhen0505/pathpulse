@@ -48,6 +48,9 @@ const (
 	codeCPUUsPerSuccess             = "cpu_us_per_success"
 	codeLoadNotDrained              = "load_not_drained"
 	codeTWOverflow                  = "tw_overflow"
+	// codeLossGateFailed is a loss-record check an on arm fails when the report
+	// runs the loss gates over the recorded fields.
+	codeLossGateFailed = "loss_gate_failed"
 	// codeGateInputsMissing marks an arm that recorded no reason yet lacks a
 	// field a block gate needs, so the gate could not be applied.
 	codeGateInputsMissing = "gate_inputs_missing"
@@ -77,6 +80,7 @@ var fixedReasonCauses = map[string]string{
 	codeTreatmentCheckError:         causeAgent,
 	codeTreatmentCheckFailed:        causeAgent,
 	codeLossCompute:                 causeAgent,
+	codeLossGateFailed:              causeAgent,
 	codeSystemCPU:                   causeHarness,
 	codeGateInputsMissing:           causeHarness,
 	codeProcessCPU:                  causeHarness,

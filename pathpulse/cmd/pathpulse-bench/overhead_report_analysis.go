@@ -20,9 +20,25 @@ type overheadInput struct {
 	Extra inputExtras
 }
 
+// armGateFields are the recorded arm fields the block gates read. A missing
+// key reads as 0 in armResult, which would pass a gate; here it is nil.
+type armGateFields struct {
+	System *struct {
+		IdlePctOfTotal *float64 `json:"idle_pct_of_total"`
+	} `json:"system_cpu"`
+	AttemptsPerSec        *float64 `json:"attempts_per_sec"`
+	PreconnectErrors      *uint64  `json:"window_dial_errors_preconnect"`
+	ConnectErrors         *uint64  `json:"window_dial_errors_connect"`
+	TotalPreconnectErrors *uint64  `json:"arm_total_preconnect_errors"`
+}
+
 type inputExtras struct {
 	StealLimitPct *float64 `json:"steal_limit_pct"`
-	Provenance    struct {
+	// Blocks carries each arm's gate inputs as pointers, so an absent key shows.
+	Blocks []struct {
+		Arms []armGateFields `json:"arms"`
+	} `json:"blocks"`
+	Provenance struct {
 		BenchConfig struct {
 			Warmup    *string `json:"warmup"`
 			Steady    *string `json:"steady"`
@@ -244,13 +260,15 @@ type reportAnalysis struct {
 	ExcludedEnv   int              `json:"blocks_excluded_environment"`
 	Invalid       int              `json:"blocks_invalid"`
 	Excluded      []blockExclusion `json:"excluded_blocks"`
-	Pairs         []pairRow        `json:"pairs"`
-	Headline      namedStats       `json:"headline_series"`
-	Components    []namedStats     `json:"components"`
-	Memory        *memorySummary   `json:"memory,omitempty"`
-	LossFailures  []string         `json:"loss_gate_failures"`
-	Warnings      []string         `json:"warnings"`
-	StealLimitPct float64          `json:"steal_limit_pct"`
+	// ExclusionCounts tallies the environmental exclusions by code and arm.
+	ExclusionCounts []exclusionCount `json:"exclusion_counts"`
+	Pairs           []pairRow        `json:"pairs"`
+	Headline        namedStats       `json:"headline_series"`
+	Components      []namedStats     `json:"components"`
+	Memory          *memorySummary   `json:"memory,omitempty"`
+	LossFailures    []string         `json:"loss_gate_failures"`
+	Warnings        []string         `json:"warnings"`
+	StealLimitPct   float64          `json:"steal_limit_pct"`
 }
 
 // Headline series keys.
@@ -340,10 +358,16 @@ func lossGateFailures(b overheadBlock) []string {
 	if !a.DrainStable {
 		out = append(out, pre+"drain not stable")
 	}
-	if a.Loss == nil {
-		return append(out, pre+"no loss record")
+	return append(out, lossRecordFailures(pre, a.Loss)...)
+}
+
+// lossRecordFailures lists the loss-record gates an on arm fails; a missing
+// record is itself a failure.
+func lossRecordFailures(pre string, l *armLoss) []string {
+	if l == nil {
+		return []string{pre + "no loss record"}
 	}
-	l := a.Loss
+	var out []string
 	if l.PipelineResidual != 0 {
 		out = append(out, fmt.Sprintf("%spipeline_residual %d != 0", pre, l.PipelineResidual))
 	}
@@ -404,6 +428,7 @@ func analyzeOverheadReport(in overheadInput, headline string) (reportAnalysis, e
 	}
 	var used []overheadBlock
 	for _, b := range rep.Blocks {
+		a.ExclusionCounts = addExclusionCounts(a.ExclusionCounts, in.Path, b)
 		switch b.Status {
 		case blockValid:
 			a.Valid++
@@ -474,6 +499,9 @@ func analyzeOverheadReport(in overheadInput, headline string) (reportAnalysis, e
 		a.Memory = memoryFor(used)
 		for _, b := range used {
 			a.LossFailures = append(a.LossFailures, lossGateFailures(b)...)
+		}
+		// The warning covers every block, so one the loss gate has dropped still shows.
+		for _, b := range rep.Blocks {
 			for _, arm := range b.Arms {
 				if arm.Agent != nil && arm.Agent.Loss != nil && arm.Agent.Loss.MetadataInsertFailDelta > 0 {
 					a.Warnings = append(a.Warnings, fmt.Sprintf("block %d: on-arm metadata_insert_fail_delta %d > 0; investigate before quoting", b.Index, arm.Agent.Loss.MetadataInsertFailDelta))
