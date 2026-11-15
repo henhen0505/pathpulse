@@ -193,6 +193,7 @@ type overheadVerdict struct {
 	// Calibration is the recomputed closed-W recommendation; set with closed reports.
 	Calibration   *calibrationVerdict `json:"calibration,omitempty"`
 	Memory        memoryVerdict       `json:"memory"`
+	Loss          lossAtFixedLoad     `json:"loss_at_fixed_load"`
 	AllowDirty    bool                `json:"allow_dirty"`
 	DirtyFindings []string            `json:"dirty_findings_waived"`
 	BudgetPct     float64             `json:"budget_pct"`
@@ -242,9 +243,10 @@ func checkPair(onoff, aa overheadInput, kind string) error {
 
 // buildOverheadVerdict refuses, analyzes and judges. closedOnOff and closedAA
 // are both nil or both set. cal is the calibrate report; closed reports without
-// one are unpublishable, and one without closed reports is refused. led is the
-// run ledger; without one the result is unpublishable.
-func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, cal *calibrationInput, led *ledgerInput, budget float64, allowDirty bool) (overheadVerdict, error) {
+// one are unpublishable, and one without closed reports is refused. loss is the
+// observer-on rate-sweep and led the run ledger; without either the result is
+// unpublishable.
+func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, cal *calibrationInput, loss *lossRunInput, led *ledgerInput, budget float64, allowDirty bool) (overheadVerdict, error) {
 	if math.IsNaN(budget) || math.IsInf(budget, 0) || budget <= 0 {
 		return overheadVerdict{}, fmt.Errorf("--budget-pct %v must be positive", budget)
 	}
@@ -293,8 +295,20 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		all = append(slices.Clone(ins), roleInput{roleCalibration, cal.asOverheadInput()})
 		calDirty = binaryProblems("bench binary", cal.Rep.Provenance.BenchBinary)
 	}
+	// The loss run joins them too: same boot and machine, same builds.
+	if loss != nil {
+		all = append(slices.Clone(all), roleInput{roleLossRun, loss.asOverheadInput()})
+	}
 
 	refusals, dirty := regateRefusals, []string(nil)
+	fixedRate, err := parseLoadSpec(fixedOnOff.Rep.Load)
+	if err != nil {
+		refusals = append(refusals, fixedOnOff.Path+": "+err.Error())
+	}
+	if loss != nil {
+		refusals = append(refusals, lossRunRefusals(*loss)...)
+		dirty = append(dirty, lossRunDirty(*loss)...)
+	}
 	if cal != nil {
 		refusals = append(refusals, calibrationRefusals(*cal, []overheadInput{*closedOnOff, *closedAA})...)
 		for _, r := range calDirty {
@@ -328,6 +342,9 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		subjects := make([]ledgerSubject, len(all))
 		for i, r := range all {
 			subjects[i] = ledgerSubjectFor(r.Role, r.In)
+			if r.Role == roleLossRun {
+				subjects[i] = loss.ledgerSubject()
+			}
 		}
 		ledgerFound = checkLedger(*led, subjects)
 		refusals = append(refusals, ledgerFound.Refusals...)
@@ -374,6 +391,11 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		onoffs = append(onoffs, roleInput{roleClosedOnOff, *closedOnOff})
 	}
 	v.Memory = memoryVerdictFor(onoffs)
+	v.Loss = lossAtFixedLoadFor(loss, fixedRate.Rate, protocolLossTolerance)
+	if loss != nil && loss.Rep.LossTolerance != nil {
+		tol := float64(*loss.Rep.LossTolerance)
+		v.Host.LossTolerance = &tol
+	}
 	if allowDirty {
 		v.DirtyFindings = dirty
 		v.Unpublishable = append(v.Unpublishable, "--allow-dirty was given: local testing only, never publishable")
@@ -435,7 +457,7 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		v.Throughput = &tp
 	}
 
-	v.Publishable = len(v.Unpublishable) == 0 && len(v.CPUDelta.Unpublishable) == 0 && v.Memory.Publishable &&
+	v.Publishable = len(v.Unpublishable) == 0 && len(v.CPUDelta.Unpublishable) == 0 && v.Memory.Publishable && v.Loss.Publishable &&
 		(v.Throughput == nil || len(v.Throughput.Unpublishable) == 0)
 	return v, nil
 }
@@ -487,11 +509,21 @@ func (v overheadVerdict) summary() string {
 		}
 	}
 
+	l := v.Loss
+	p("Loss at %d/s (observer-on rate-sweep): no_unexplained_loss_supported %v, on_target %v, %d repeats, publishable %v\n",
+		l.RatePerSec, l.NoUnexplainedLossSupported, l.OnTarget, len(l.Repeats), l.Publishable)
+	if len(l.Blockers) > 0 {
+		p("  blockers: %s\n", strings.Join(l.Blockers, ", "))
+	}
+
 	p("\nPUBLISHABLE: %v\n", v.Publishable)
 	if !v.Publishable {
 		p("*** NOT PUBLISHABLE ***\n")
 		for _, r := range v.Unpublishable {
 			p("  - %s\n", r)
+		}
+		for _, r := range l.Unpublishable {
+			p("  - [loss] %s\n", r)
 		}
 		for _, r := range v.Memory.Unpublishable {
 			p("  - [memory] %s\n", r)
@@ -605,11 +637,12 @@ func runOverheadReportCmd(args []string) error {
 	closedOnOff := flags.String("closed-onoff", "", "closed-load on-off overhead report")
 	closedAA := flags.String("closed-aa", "", "closed-load A/A overhead report")
 	calibration := flags.String("calibration", "", "calibrate report that fixed the closed W (required with closed-load reports)")
+	lossRun := flags.String("loss-run", "", "observer-on rate-sweep report at the fixed rate, taken with --loss-tolerance (required for a publishable result)")
 	ledgerPath := flags.String("ledger", "", "the machine's run ledger (a copy of "+defaultLedgerPath+" is fine); without it the result is never publishable")
 	budget := flags.Float64("budget-pct", 3, "CPU budget, percent of one CPU")
 	allowDirty := flags.Bool("allow-dirty", false, "accept unstamped or modified builds for local testing; the output is then never publishable")
 	out := flags.String("out", "", "output verdict JSON path (required)")
-	const usage = "usage: pathpulse-bench overhead-report --onoff fixed.json --aa fixed-aa.json [--closed-onoff closed.json --closed-aa closed-aa.json --calibration cal.json] --ledger ledger.jsonl [--budget-pct 3] [--allow-dirty] --out verdict.json"
+	const usage = "usage: pathpulse-bench overhead-report --onoff fixed.json --aa fixed-aa.json [--closed-onoff closed.json --closed-aa closed-aa.json --calibration cal.json] --loss-run sweep.json --ledger ledger.jsonl [--budget-pct 3] [--allow-dirty] --out verdict.json"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -651,6 +684,14 @@ func runOverheadReportCmd(args []string) error {
 		}
 		cal = &c
 	}
+	var loss *lossRunInput
+	if *lossRun != "" {
+		l, err := loadLossRunInput(*lossRun)
+		if err != nil {
+			return err
+		}
+		loss = &l
+	}
 	var led *ledgerInput
 	if *ledgerPath != "" {
 		l, err := loadLedgerInput(*ledgerPath)
@@ -659,7 +700,7 @@ func runOverheadReportCmd(args []string) error {
 		}
 		led = &l
 	}
-	v, err := buildOverheadVerdict(fo, fa, co, ca, cal, led, *budget, *allowDirty)
+	v, err := buildOverheadVerdict(fo, fa, co, ca, cal, loss, led, *budget, *allowDirty)
 	if err != nil {
 		return err
 	}

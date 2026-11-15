@@ -227,6 +227,21 @@ func revisionRefusals(ins []roleInput) []string {
 			out = append(out, fmt.Sprintf("%s: on arms record different agent.daemon_config.flags", r.In.Path))
 		}
 	}
+	// The loss run's daemon is the running one the sweep attached to; it must be
+	// the same build as the on-off reports'.
+	for _, r := range ins {
+		if r.Role != roleLossRun || len(onoffs) == 0 {
+			continue
+		}
+		base := onoffs[0]
+		a, b := base.In.Rep.Provenance.DaemonBinary, r.In.Rep.Provenance.DaemonBinary
+		if a.VCS.Revision != b.VCS.Revision {
+			out = append(out, fmt.Sprintf("%s: provenance.daemon_binary.vcs.revision %q differs from %s's %q", r.In.Path, b.VCS.Revision, base.In.Path, a.VCS.Revision))
+		}
+		if a.GoVersion != b.GoVersion {
+			out = append(out, fmt.Sprintf("%s: provenance.daemon_binary.go_version %q differs from %s's %q", r.In.Path, b.GoVersion, base.In.Path, a.GoVersion))
+		}
+	}
 	if len(onoffs) == 2 {
 		a, _, _ := onArmFlags(onoffs[0].In)
 		b, _, _ := onArmFlags(onoffs[1].In)
@@ -288,8 +303,8 @@ type verdictHost struct {
 	BudgetPct float64   `json:"budget_pct"`
 	Fixed     loadHost  `json:"fixed"`
 	Closed    *loadHost `json:"closed,omitempty"`
-	// LossTolerance is the loss-run tolerance; null until the loss run is
-	// ingested.
+	// LossTolerance is the loss run's recorded tolerance; null when no loss run
+	// was given.
 	LossTolerance *float64 `json:"loss_tolerance"`
 }
 

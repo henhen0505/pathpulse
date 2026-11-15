@@ -571,6 +571,7 @@ func TestRateSweepLedgerWiring(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "r.json")
 	cfg := rateCfg(out, runPoint)
 	cfg.LossTolerance, cfg.HasLossTolerance = 3, true
+	cfg.readFile = func(string) ([]byte, error) { return []byte("131072\n"), nil }
 	cfg.Provenance.Host.BootID, cfg.Provenance.Host.MachineID = "boot-1", "machine-a"
 	if _, err := runRateSweep(context.Background(), cfg); err != nil {
 		t.Fatal(err)

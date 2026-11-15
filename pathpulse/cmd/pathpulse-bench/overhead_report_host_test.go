@@ -69,7 +69,8 @@ func TestInputHashes(t *testing.T) {
 	co := ohrWrite(t, ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, make([]float64, 10)), nil)
 	ca := ohrWrite(t, ohrReport(overheadAA, "closed:64", ohrAADeltas, make([]float64, 10)), nil)
 	cal := ohrCal(t, 64)
-	v, err := ohrBuild(t, fo, fa, &co, &ca, cal, 3, false)
+	loss := ohrLossDefault(t)
+	v, err := ohrBuildLoss(t, fo, fa, &co, &ca, cal, loss, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +84,10 @@ func TestInputHashes(t *testing.T) {
 	want = append(want, struct {
 		role string
 		in   overheadInput
-	}{roleCalibration, cal.asOverheadInput()})
+	}{roleCalibration, cal.asOverheadInput()}, struct {
+		role string
+		in   overheadInput
+	}{roleLossRun, loss.asOverheadInput()})
 	if len(v.Inputs) != len(want) {
 		t.Fatalf("inputs %+v", v.Inputs)
 	}
@@ -165,8 +169,8 @@ func TestHostBlock(t *testing.T) {
 	if h.Closed == nil || h.Closed.ClosedW != 64 || h.Closed.NumIPs != 4 || *h.Closed.MaxIdlePct != 1 || h.Closed.Load != "closed:64" {
 		t.Errorf("host closed %+v", h.Closed)
 	}
-	if h.LossTolerance != nil {
-		t.Error("loss tolerance is a placeholder until the loss run lands")
+	if h.LossTolerance == nil || *h.LossTolerance != ohrLossTol {
+		t.Errorf("host loss_tolerance = %v, want the loss run's %d", h.LossTolerance, ohrLossTol)
 	}
 	data, _ := json.Marshal(v)
 	var m map[string]map[string]any
@@ -308,7 +312,9 @@ func TestMachineIDShapeIsUnpublishable(t *testing.T) {
 	}
 	for _, c := range cases {
 		set := func(r *overheadReport) { r.Provenance.Host.MachineID = c.id }
-		v, err := ohrVerdict(t, set, set, false)
+		on, aa := ohrFixedPair(t, set, set)
+		loss := ohrLossWith(t, func(r *rateSweepReport) { r.Provenance.Host.MachineID = c.id })
+		v, err := ohrBuildLoss(t, on, aa, nil, nil, nil, loss, 3, false)
 		if err != nil {
 			t.Errorf("%q: %v (a bad shape is unpublishable, not a refusal, when both inputs agree)", c.id, err)
 			continue

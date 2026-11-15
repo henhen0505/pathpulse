@@ -131,6 +131,14 @@ func (b *ohrBook) load() *ledgerInput {
 // ledger cannot hold (two machines) is passed on without one.
 func ohrBuild(t *testing.T, fo, fa overheadInput, co, ca *overheadInput, cal *calibrationInput, budget float64, allowDirty bool) (overheadVerdict, error) {
 	t.Helper()
+	return ohrBuildLoss(t, fo, fa, co, ca, cal, ohrLossDefault(t), budget, allowDirty)
+}
+
+// ohrBuildLoss is ohrBuild with the given loss run (nil for none), recorded
+// last. The pre-registered loss tolerance stands in as ohrLossTol.
+func ohrBuildLoss(t *testing.T, fo, fa overheadInput, co, ca *overheadInput, cal *calibrationInput, loss *lossRunInput, budget float64, allowDirty bool) (overheadVerdict, error) {
+	t.Helper()
+	ohrPreregisterLossTolerance(t, ohrLossTol)
 	b := newOhrBook(t)
 	ok := true
 	if cal != nil {
@@ -141,11 +149,14 @@ func ohrBuild(t *testing.T, fo, fa overheadInput, co, ca *overheadInput, cal *ca
 			ok = b.tryRecord(in) == nil
 		}
 	}
+	if loss != nil && ok {
+		ok = b.tryRecordLoss(loss) == nil
+	}
 	var led *ledgerInput
 	if ok {
 		led = b.load()
 	}
-	return buildOverheadVerdict(fo, fa, co, ca, cal, led, budget, allowDirty)
+	return buildOverheadVerdict(fo, fa, co, ca, cal, loss, led, budget, allowDirty)
 }
 
 // ohrScenario is a fixed pair, optionally with a closed pair and calibration,
@@ -156,11 +167,13 @@ type ohrScenario struct {
 	fo, fa overheadInput
 	co, ca *overheadInput
 	cal    *calibrationInput
+	loss   *lossRunInput
 }
 
 func newOhrScenario(t *testing.T, closed bool) *ohrScenario {
 	t.Helper()
-	s := &ohrScenario{t: t, book: newOhrBook(t)}
+	ohrPreregisterLossTolerance(t, ohrLossTol)
+	s := &ohrScenario{t: t, book: newOhrBook(t), loss: ohrLossDefault(t)}
 	s.fo, s.fa = ohrFixedPair(t, nil, nil)
 	if closed {
 		on := ohrWrite(t, ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, make([]float64, 10)), nil)
@@ -181,11 +194,14 @@ func (s *ohrScenario) recordAll() {
 			s.book.record(in)
 		}
 	}
+	if s.loss != nil {
+		s.book.recordLoss(s.loss)
+	}
 }
 
 func (s *ohrScenario) verdict() (overheadVerdict, error) {
 	s.t.Helper()
-	return buildOverheadVerdict(s.fo, s.fa, s.co, s.ca, s.cal, s.book.load(), 3, false)
+	return buildOverheadVerdict(s.fo, s.fa, s.co, s.ca, s.cal, s.loss, s.book.load(), 3, false)
 }
 
 // reasons runs the scenario and returns the verdict's unpublishable reasons.
@@ -221,7 +237,7 @@ func ohrNoReasonWith(t *testing.T, rs []string, sub string) {
 
 func TestLedgerMissingIsUnpublishable(t *testing.T) {
 	fo, fa := ohrFixedPair(t, nil, nil)
-	v, err := buildOverheadVerdict(fo, fa, nil, nil, nil, nil, 3, false)
+	v, err := buildOverheadVerdict(fo, fa, nil, nil, nil, nil, nil, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,6 +536,7 @@ func TestCalibrationOrder(t *testing.T) {
 		s.book.recordCal(s.cal)
 		s.book.record(&s.fo)
 		s.book.record(&s.fa)
+		s.book.recordLoss(s.loss)
 		rs := s.reasons()
 		ohrWantReason(t, rs, codeCalibrationOrder)
 		if !hasReason(rs, "a closed on-off input") {
@@ -541,6 +558,7 @@ func TestCalibrationOrder(t *testing.T) {
 		for _, in := range []*overheadInput{s.co, s.ca, &s.fo, &s.fa} {
 			s.book.record(in)
 		}
+		s.book.recordLoss(s.loss)
 		rs := s.reasons()
 		ohrWantReason(t, rs, codeCalibrationOrder)
 		if !hasReason(rs, later.runID) {
@@ -554,6 +572,7 @@ func TestCalibrationOrder(t *testing.T) {
 		for _, in := range []*overheadInput{s.co, s.ca, &s.fo, &s.fa} {
 			s.book.record(in)
 		}
+		s.book.recordLoss(s.loss)
 		ohrNoReasonWith(t, s.reasons(), codeCalibrationOrder)
 	})
 	t.Run("in order", func(t *testing.T) {
@@ -617,14 +636,14 @@ func TestLedgerMachineIDs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := strings.Count(string(raw), ohrMachineID); got != 1+2*2 {
-			t.Fatalf("machine id occurs %d times, want 5", got)
+		if got := strings.Count(string(raw), ohrMachineID); got != 1+3*2 {
+			t.Fatalf("machine id occurs %d times, want 7", got)
 		}
 		led, err := parseLedger([]byte(ohrReplaceNth(string(raw), ohrMachineID, c.id, c.n)))
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
-		v, err := buildOverheadVerdict(s.fo, s.fa, nil, nil, nil, &led, 3, false)
+		v, err := buildOverheadVerdict(s.fo, s.fa, nil, nil, nil, s.loss, &led, 3, false)
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -639,7 +658,7 @@ func TestLedgerWithoutTheInputsRunsRefuses(t *testing.T) {
 	other := newOhrBook(t)
 	other.ended(ohrRoleStart(overheadAA, "fixed:200"), endError, 0)
 	s.recordAll()
-	if _, err := buildOverheadVerdict(s.fo, s.fa, nil, nil, nil, other.load(), 3, false); err == nil {
+	if _, err := buildOverheadVerdict(s.fo, s.fa, nil, nil, nil, s.loss, other.load(), 3, false); err == nil {
 		t.Error("another machine's ledger was accepted")
 	}
 }

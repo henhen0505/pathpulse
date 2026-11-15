@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,9 @@ type rateSweepConfig struct {
 	InstanceType string
 	// Provenance is stamped into the report header.
 	Provenance provenance
+	// readFile reads the sysctl the loss-run precondition checks; nil means
+	// os.ReadFile.
+	readFile func(string) ([]byte, error)
 	// runPoint runs one repeat; nil means runRatePoint.
 	runPoint func(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, destKey string) (runResult, error)
 }
@@ -177,6 +181,9 @@ func rateBenchConfig(cfg rateSweepConfig) map[string]any {
 		"target":           cfg.Target,
 		"http":             cfg.MetricsAddr,
 	}
+	// The observer's poll interval is recorded because a published loss run
+	// must have run with the 10 Hz /top observer.
+	c["top_poll_interval_ms"] = topSamplerPollInterval.Milliseconds()
 	if cfg.HasLossTolerance {
 		c["loss_tolerance"] = cfg.LossTolerance
 	}
@@ -348,8 +355,14 @@ type incompleteRatePoint struct {
 	Runs             []runResult `json:"runs"`
 }
 
+// rateSweepSchemaVersion is the schema of the rate-sweep report. Version 2 adds
+// schema_version itself, with the per-repeat pacer fields, TIME_WAIT deltas and
+// ledger reference that overhead-report reads from the loss run.
+const rateSweepSchemaVersion = 2
+
 type rateSweepReport struct {
 	reportHeader
+	SchemaVersion   int                  `json:"schema_version"`
 	IncompletePoint *incompleteRatePoint `json:"incomplete_point,omitempty"`
 
 	Mode           string            `json:"mode"`
@@ -381,21 +394,25 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 	if runPoint == nil {
 		runPoint = runRatePoint
 	}
-	start := ledgerStart{
-		Subcommand: "rate-sweep", Mode: "rate-sweep", Rates: cfg.Rates, Out: cfg.Out,
-		BootID: cfg.Provenance.Host.BootID, MachineID: cfg.Provenance.Host.MachineID,
-		BenchRevision: cfg.Provenance.BenchBinary.VCS.Revision,
-	}
+	// A rate-sweep with a loss tolerance is the loss-run role. The TIME_WAIT cap
+	// is checked before the ledger start line, so a misconfigured host refuses
+	// without spending the role. The sweep has no settle wait.
 	if cfg.HasLossTolerance {
-		tol := cfg.LossTolerance
-		start.LossTolerance = &tol
+		read := cfg.readFile
+		if read == nil {
+			read = os.ReadFile
+		}
+		if err := requireTWBuckets(read, slices.Max(cfg.Rates), 0); err != nil {
+			return rateSweepReport{}, fmt.Errorf("--loss-tolerance makes this the loss run: %w", err)
+		}
 	}
-	run, err := beginLedgerRun(cfg.LedgerPath, start)
+	run, err := beginLedgerRun(cfg.LedgerPath, cfg.ledgerStart())
 	if err != nil {
 		return rateSweepReport{}, err
 	}
 	report := rateSweepReport{
 		reportHeader:   reportHeader{Provenance: cfg.Provenance, LedgerRef: run.ref()},
+		SchemaVersion:  rateSweepSchemaVersion,
 		Mode:           "rate-sweep",
 		Quick:          cfg.Quick,
 		AgentPID:       cfg.AgentPID,
@@ -478,6 +495,20 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 		return report, err
 	}
 	return report, nil
+}
+
+// ledgerStart describes this sweep for its ledger start line.
+func (cfg rateSweepConfig) ledgerStart() ledgerStart {
+	start := ledgerStart{
+		Subcommand: "rate-sweep", Mode: "rate-sweep", Rates: cfg.Rates, Out: cfg.Out,
+		BootID: cfg.Provenance.Host.BootID, MachineID: cfg.Provenance.Host.MachineID,
+		BenchRevision: cfg.Provenance.BenchBinary.VCS.Revision,
+	}
+	if cfg.HasLossTolerance {
+		tol := cfg.LossTolerance
+		start.LossTolerance = &tol
+	}
+	return start
 }
 
 func ratesAscending(rates []int) bool {

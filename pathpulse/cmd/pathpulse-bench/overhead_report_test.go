@@ -867,7 +867,9 @@ func TestOverheadReportCmd(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got map[string]any
-	if err := json.Unmarshal(data, &got); err != nil || got["publishable"] != true {
+	// No --loss-run was given, so the result is not publishable; the command with
+	// one is covered by TestOverheadReportCmdLossRun.
+	if err := json.Unmarshal(data, &got); err != nil || got["publishable"] != false || !strings.Contains(string(data), codeLossRunMissing) {
 		t.Errorf("verdict file: %v %v", err, got["publishable"])
 	}
 	if err := runOverheadReportCmd([]string{"--onoff", on, "--aa", aa, "--out", out}); err == nil || !strings.Contains(err.Error(), "already exists") {
