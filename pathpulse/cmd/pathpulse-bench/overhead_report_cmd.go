@@ -20,6 +20,10 @@ import (
 	"time"
 )
 
+// verdictSchemaVersion is the schema of the verdict JSON. Version 2 adds
+// inputs[] and the host block.
+const verdictSchemaVersion = 2
+
 // minPublishBlocks is the fewest valid on-off blocks a publishable result
 // may rest on.
 const minPublishBlocks = 8
@@ -93,10 +97,15 @@ type statsMethods struct {
 }
 
 type overheadVerdict struct {
-	SchemaVersion int             `json:"schema_version"`
-	GeneratedAt   string          `json:"generated_at"`
-	Publishable   bool            `json:"publishable"`
-	Unpublishable []string        `json:"unpublishable_reasons"`
+	SchemaVersion int      `json:"schema_version"`
+	GeneratedAt   string   `json:"generated_at"`
+	Publishable   bool     `json:"publishable"`
+	Unpublishable []string `json:"unpublishable_reasons"`
+	// Inputs hash exactly the bytes parsed; Ledger is the run ledger's record,
+	// set when the ledger check lands.
+	Inputs        []inputRecord   `json:"inputs"`
+	Ledger        *inputRecord    `json:"ledger,omitempty"`
+	Host          verdictHost     `json:"host"`
 	AllowDirty    bool            `json:"allow_dirty"`
 	DirtyFindings []string        `json:"dirty_findings_waived"`
 	BudgetPct     float64         `json:"budget_pct"`
@@ -157,11 +166,13 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		return overheadVerdict{}, err
 	}
 	pairs := [][2]overheadInput{{fixedOnOff, fixedAA}}
+	ins := []roleInput{{roleFixedOnOff, fixedOnOff}, {roleFixedAA, fixedAA}}
 	if closedOnOff != nil {
 		if err := checkPair(*closedOnOff, *closedAA, loadClosed); err != nil {
 			return overheadVerdict{}, err
 		}
 		pairs = append(pairs, [2]overheadInput{*closedOnOff, *closedAA})
+		ins = append(ins, roleInput{roleClosedOnOff, *closedOnOff}, roleInput{roleClosedAA, *closedAA})
 	}
 
 	var refusals, dirty []string
@@ -179,6 +190,8 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 			refusals = append(refusals, fmt.Sprintf("%s vs %s: %s", p[0].Path, p[1].Path, r))
 		}
 	}
+	refusals = append(refusals, identityRefusals(ins)...)
+	refusals = append(refusals, revisionRefusals(ins)...)
 	if !allowDirty {
 		refusals = append(refusals, dirty...)
 	}
@@ -187,7 +200,7 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 
 	v := overheadVerdict{
-		SchemaVersion: 1,
+		SchemaVersion: verdictSchemaVersion,
 		GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
 		AllowDirty:    allowDirty,
 		DirtyFindings: []string{},
@@ -197,7 +210,14 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 			PValue:    fmt.Sprintf("exact two-sided sign-flip randomization test on |sum of differences|, all 2^n sign patterns, n <= %d (more valid blocks is an error)", maxSignFlipN),
 			Pairing:   "the two arms of each valid block; excluded and invalid blocks are counted and listed, never used",
 		},
-		Unpublishable: []string{},
+		Unpublishable: machineIDUnpublishable(ins),
+		Host:          buildHost(fixedOnOff, closedOnOff, budget),
+	}
+	if v.Unpublishable == nil {
+		v.Unpublishable = []string{}
+	}
+	for _, r := range ins {
+		v.Inputs = append(v.Inputs, recordInput(r.Role, r.In))
 	}
 	if allowDirty {
 		v.DirtyFindings = dirty
@@ -269,6 +289,11 @@ func (v overheadVerdict) summary() string {
 				p("  - [%s] %s\n", h.Load, r)
 			}
 		}
+	}
+	p("\nHost: boot %s machine %s instance %s (%s), kernel %s, preempt %s\n",
+		v.Host.BootID, v.Host.MachineID, v.Host.InstanceID, v.Host.InstanceType, v.Host.KernelRelease, v.Host.PreemptMode)
+	for _, in := range v.Inputs {
+		p("Input %s: %s sha256 %s (%d bytes)\n", in.Role, in.Path, in.SHA256, in.Bytes)
 	}
 	for _, r := range v.DirtyFindings {
 		p("  waived by --allow-dirty: %s\n", r)

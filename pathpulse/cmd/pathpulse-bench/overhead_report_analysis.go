@@ -13,7 +13,9 @@ import (
 // overheadInput is a loaded overhead report plus the fields whose absence
 // matters and that the report type cannot show (a missing key reads as 0).
 type overheadInput struct {
-	Path  string
+	Path string
+	// Raw is the exact bytes that were parsed; the verdict hashes them.
+	Raw   []byte
 	Rep   overheadReport
 	Extra inputExtras
 }
@@ -22,9 +24,10 @@ type inputExtras struct {
 	StealLimitPct *float64 `json:"steal_limit_pct"`
 	Provenance    struct {
 		BenchConfig struct {
-			Warmup   *string `json:"warmup"`
-			Steady   *string `json:"steady"`
-			SettleTW *uint64 `json:"settle_tw"`
+			Warmup    *string `json:"warmup"`
+			Steady    *string `json:"steady"`
+			SettleTW  *uint64 `json:"settle_tw"`
+			SettleMax *string `json:"settle_max"`
 		} `json:"bench_config"`
 	} `json:"provenance"`
 }
@@ -38,7 +41,10 @@ func loadOverheadInput(path string) (overheadInput, error) {
 	if r.Mode != "overhead" {
 		return overheadInput{}, fmt.Errorf("%s: mode %q is not an overhead report", path, r.Mode)
 	}
-	in := overheadInput{Path: path}
+	if err := probeSchemaVersion(path, r.Raw, overheadSchemaVersion); err != nil {
+		return overheadInput{}, err
+	}
+	in := overheadInput{Path: path, Raw: r.Raw}
 	if err := json.Unmarshal(r.Raw, &in.Rep); err != nil {
 		return overheadInput{}, fmt.Errorf("decode overhead report %s: %w", path, err)
 	}
@@ -92,6 +98,7 @@ func inputRefusals(in overheadInput) (hard, dirty []string) {
 			if a.Agent.Build.Race != raceFalse {
 				dirty = append(dirty, fmt.Sprintf("%s: race is %q, not \"false\"", who, a.Agent.Build.Race))
 			}
+			dirty = append(dirty, daemonConfigProblems(who, a.Agent.Config)...)
 			if a.Agent.BPFMemWarning != "" {
 				hard = append(hard, fmt.Sprintf("block %d on arm: bpf_kernel_mem_warning: %s", b.Index, a.Agent.BPFMemWarning))
 			}
@@ -115,6 +122,26 @@ func pairMismatches(a, b overheadInput) []string {
 	diff("instance type", a.Rep.Provenance.InstanceType, b.Rep.Provenance.InstanceType)
 	if a.Rep.Provenance.Host.VCPUs != b.Rep.Provenance.Host.VCPUs {
 		out = append(out, fmt.Sprintf("vCPUs differ: %d vs %d", a.Rep.Provenance.Host.VCPUs, b.Rep.Provenance.Host.VCPUs))
+	}
+	if a.Rep.NumIPs != b.Rep.NumIPs {
+		out = append(out, fmt.Sprintf("num_ips differs: %d vs %d", a.Rep.NumIPs, b.Rep.NumIPs))
+	}
+	for _, f := range []struct {
+		name string
+		x, y *float64
+	}{
+		{"max_idle_pct", a.Rep.MaxIdlePct, b.Rep.MaxIdlePct},
+		{"max_connect_error_frac", a.Rep.MaxConnectErrFrac, b.Rep.MaxConnectErrFrac},
+	} {
+		switch {
+		case (f.x == nil) != (f.y == nil):
+			out = append(out, fmt.Sprintf("%s is recorded in only one of the two reports", f.name))
+		case f.x != nil && *f.x != *f.y:
+			out = append(out, fmt.Sprintf("%s differs: %v vs %v", f.name, *f.x, *f.y))
+		}
+	}
+	if a.Rep.Gates != b.Rep.Gates {
+		out = append(out, fmt.Sprintf("gates differ: %+v vs %+v", a.Rep.Gates, b.Rep.Gates))
 	}
 	switch x, y := a.Extra.StealLimitPct, b.Extra.StealLimitPct; {
 	case x == nil || y == nil:

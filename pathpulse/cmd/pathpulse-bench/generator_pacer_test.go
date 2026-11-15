@@ -325,7 +325,6 @@ func TestPacerCap(t *testing.T) {
 // never straddles two drains. The agent's default poll interval lives in a
 // Linux-only package, so the shipped value is repeated here.
 func TestPacerMaxLagUnderRingPoll(t *testing.T) {
-	const shippedRingPollMS = 50
 	if pacerMaxLag >= shippedRingPollMS*time.Millisecond {
 		t.Errorf("pacerMaxLag = %v, want < %d ms", pacerMaxLag, shippedRingPollMS)
 	}

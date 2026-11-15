@@ -132,3 +132,23 @@ func loadReport(path string) (report, error) {
 	}
 	return report{Mode: head.Mode, Raw: data}, nil
 }
+
+// probeSchemaVersion reads schema_version from a report's raw bytes before
+// any full decode and refuses a missing value or one below min, naming the
+// file. Every report-consuming subcommand uses it so an old report fails
+// with a clear message instead of a half-populated analysis.
+func probeSchemaVersion(path string, raw []byte, min int) error {
+	var head struct {
+		SchemaVersion *int `json:"schema_version"`
+	}
+	if err := json.Unmarshal(raw, &head); err != nil {
+		return fmt.Errorf("decode report %s: %w", path, err)
+	}
+	if head.SchemaVersion == nil {
+		return fmt.Errorf("%s: schema_version is missing; this tool reads schema_version %d or later, rerun the collection", path, min)
+	}
+	if *head.SchemaVersion < min {
+		return fmt.Errorf("%s: schema_version %d is below %d; this report predates the current protocol, rerun the collection", path, *head.SchemaVersion, min)
+	}
+	return nil
+}

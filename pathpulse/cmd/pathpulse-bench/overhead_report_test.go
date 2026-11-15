@@ -10,6 +10,13 @@ import (
 
 const mibBytes = 1 << 20
 
+const (
+	ohrBootID    = "707594fa-8a82-4507-a0be-6804e6b11cc8"
+	ohrMachineID = "bbdf95118cce42af9e99afd423a275e2"
+)
+
+func ptr[T any](v T) *T { return &v }
+
 func cleanBinary() binaryInfo {
 	return binaryInfo{VCS: vcsInfo{Revision: "abc123", Modified: "false"}, GoVersion: "go1.27.1", Race: raceFalse}
 }
@@ -28,6 +35,10 @@ func ohrArm(label string, pos int, agent bool, busy, succ, remainder float64) ar
 		a.Process.AgentPct = 1.5
 		a.Agent = &onArmResult{
 			PID: 1, Build: cleanBinary(), DrainStable: true,
+			Config: daemonConfig{
+				Flags:              []string{"run", "--http", "127.0.0.1:4000", "--socket", "/tmp/x/pathpulse.sock"},
+				RingPollIntervalMS: ptr(uint64(shippedRingPollMS)),
+			},
 			Treatment:    &treatmentCheck{Pass: true},
 			Loss:         &armLoss{},
 			VmRSSBytes:   30 * mibBytes,
@@ -50,10 +61,14 @@ func ohrReport(mode, load string, deltas, pct []float64) overheadReport {
 			DaemonBinary: cleanBinary(),
 			Host: hostInfo{
 				KernelRelease: "6.6.0", VCPUs: 4, PreemptMode: "voluntary", BPFStatsEnabled: "0",
+				BootID: ohrBootID, BootIDEnd: ohrBootID, MachineID: ohrMachineID, InstanceID: "i-0123456789abcdef0",
+				ConfigHZ: "250", ConfigIRQTimeAccounting: "y", ConfigVirtCPUAccountGen: "not set", ConfigNoHZFull: "not set", NoHZFull: "none",
+				TCPMaxTWBuckets: "131072", TCPTWReuse: "2", IPLocalPortRange: "32768	60999",
 			},
 			InstanceType: "m7i.xlarge",
-			BenchConfig:  map[string]any{"warmup": "10s", "steady": "60s", "settle_tw": 100},
+			BenchConfig:  map[string]any{"warmup": "10s", "steady": "60s", "settle_tw": 100, "settle_max": "5m0s"},
 		}},
+		SchemaVersion: overheadSchemaVersion, Seed: 42, SeedSource: "derived", SeedMethod: seedMethod,
 		Mode: "overhead", OverheadMode: mode, Load: load, StealLimitPct: steal, Requested: len(deltas),
 		Blocks: []overheadBlock{},
 	}
