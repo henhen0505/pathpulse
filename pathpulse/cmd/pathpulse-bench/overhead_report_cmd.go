@@ -35,13 +35,34 @@ const (
 	verdictNoDiff       = "no_difference_resolved"
 	verdictInconclusive = "inconclusive"
 	verdictResolved     = "difference_resolved"
+	// Anomalies: a resolved result in the direction no cost of the agent can
+	// produce. They point at a harness or accounting problem and are never
+	// publishable.
+	verdictAnomalyNegative     = "anomaly_negative_delta"
+	verdictAnomalyPositiveTput = "anomaly_positive_throughput"
 )
+
+// Unpublishable reason codes added by the verdict gates. Each reason reads
+// "<code>: <detail>".
+const (
+	reasonAAHalfWidth        = "aa_half_width_exceeds"
+	reasonSystemBelowAgent   = "system_delta_below_agent_cpu"
+	reasonAnomalyNegativeCPU = verdictAnomalyNegative
+	reasonAnomalyPositiveTP  = verdictAnomalyPositiveTput
+)
+
+// aaMaxHalfWidthFrac caps the A/A CPU half-width at this fraction of the
+// budget before a favorable CPU verdict may be published: the A/A cannot see
+// a harness bias smaller than its own half-width.
+const aaMaxHalfWidthFrac = 1.0 / 3
 
 // cpuVerdict words the CPU result against the budget. adj is the rate
 // shortfall adjustment (>= 0, % of one CPU): the within-budget decisions use
 // the adjusted upper bound CIHigh + adj, "exceeds" the raw lower bound. The CI
 // (lo, hi) cases, in order:
 //   - lo > budget: exceeds budget.
+//   - hi < 0: the agent made the system use less CPU, resolved. That is an
+//     anomaly (anomaly_negative_delta), not a result.
 //   - the CI includes 0: "no difference resolved, at most hi", with "within
 //     budget" appended when the adjusted bound is also below the budget. A
 //     resolved zero never reads as "no overhead".
@@ -53,6 +74,8 @@ func cpuVerdict(s pairedStats, adj, budget float64) (code, text string) {
 	switch {
 	case s.CILow > budget:
 		return verdictExceeds, fmt.Sprintf("exceeds budget of %g%% of one CPU: %s", budget, ci)
+	case s.CIHigh < 0:
+		return verdictAnomalyNegative, fmt.Sprintf("anomaly: the agent-on arm used less CPU than the agent-off arm, resolved (upper bound %+.3f%% < 0); the accounting or harness is suspect: %s", s.CIHigh, ci)
 	case s.includesZero():
 		t := fmt.Sprintf("no difference resolved, at most %.3f%% of one CPU (upper 95%% bound, rate-adjusted %.3f%%; %s)", s.CIHigh, adjHigh, ci)
 		if adjHigh < budget {
@@ -73,6 +96,9 @@ func throughputVerdict(s pairedStats) (code, text string) {
 	if s.includesZero() {
 		return verdictNoDiff, fmt.Sprintf("no difference resolved; the CI includes 0 and allows as low as %+.3f%%: %s", s.CILow, t)
 	}
+	if s.CILow > 0 {
+		return verdictAnomalyPositiveTput, "anomaly: throughput at saturation is higher with the agent, resolved; the harness is suspect: " + t
+	}
 	return verdictResolved, "difference resolved: " + t
 }
 
@@ -92,12 +118,59 @@ type headlineResult struct {
 	RateShortfallAdjustmentPct *float64         `json:"rate_shortfall_adjustment_pct,omitempty"`
 	AdjustedCIHigh             *float64         `json:"adjusted_ci_high,omitempty"`
 	PacerDiagnostic            *pacerDiagnostic `json:"pacer_histogram_diagnostic,omitempty"`
-	AAIncludesZero             bool             `json:"aa_ci_includes_zero"`
-	NoiseFloorHalfWidth        float64          `json:"aa_noise_floor_ci95_half_width"`
-	Publishable                bool             `json:"publishable"`
-	Unpublishable              []string         `json:"unpublishable_reasons"`
-	OnOff                      reportAnalysis   `json:"on_off"`
-	AA                         reportAnalysis   `json:"aa"`
+	// AAPrecision is set for the CPU headline.
+	AAPrecision         *aaPrecision   `json:"aa_precision,omitempty"`
+	AAIncludesZero      bool           `json:"aa_ci_includes_zero"`
+	NoiseFloorHalfWidth float64        `json:"aa_noise_floor_ci95_half_width"`
+	Publishable         bool           `json:"publishable"`
+	Unpublishable       []string       `json:"unpublishable_reasons"`
+	OnOff               reportAnalysis `json:"on_off"`
+	AA                  reportAnalysis `json:"aa"`
+}
+
+// aaPrecision records the A/A precision gate: the A/A CPU half-width, its cap
+// (aaMaxHalfWidthFrac of the budget), and whether the gate applied. It applies
+// only to a favorable verdict; "exceeds" and "inconclusive" results stay
+// publishable on a coarse A/A.
+type aaPrecision struct {
+	HalfWidth   float64 `json:"half_width"`
+	Cap         float64 `json:"cap"`
+	GateApplied bool    `json:"gate_applied"`
+}
+
+// favorableCPU reports whether a CPU verdict claims the agent fits the budget.
+func favorableCPU(code string, adjHigh, budget float64) bool {
+	return code == verdictWithin || (code == verdictNoDiff && adjHigh < budget)
+}
+
+// aaPrecisionFor evaluates the A/A precision gate for the CPU headline.
+func aaPrecisionFor(code string, halfWidth, adjHigh, budget float64) (aaPrecision, string) {
+	p := aaPrecision{HalfWidth: halfWidth, Cap: aaMaxHalfWidthFrac * budget, GateApplied: favorableCPU(code, adjHigh, budget)}
+	if p.GateApplied && !(halfWidth <= p.Cap) {
+		return p, fmt.Sprintf("%s: A/A CPU half-width %.4f exceeds the cap of %.4f (budget/3) for a favorable verdict", reasonAAHalfWidth, halfWidth, p.Cap)
+	}
+	return p, ""
+}
+
+// systemBelowAgentReason is the accounting check: the system-wide delta's
+// upper bound cannot be below the CPU the agent process itself used.
+func systemBelowAgentReason(ciHigh, agentMean float64) string {
+	if ciHigh < agentMean {
+		return fmt.Sprintf("%s: system-wide delta upper bound %+.4f is below the agent process mean %.4f; the system accounting is missing CPU the agent used", reasonSystemBelowAgent, ciHigh, agentMean)
+	}
+	return ""
+}
+
+// meanAgentPct is the mean agent-process CPU over the valid blocks' on arms.
+func meanAgentPct(a reportAnalysis) float64 {
+	if len(a.Pairs) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, p := range a.Pairs {
+		sum += p.TestAgentPct
+	}
+	return sum / float64(len(a.Pairs))
 }
 
 type statsMethods struct {
@@ -270,6 +343,19 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	below := adjHigh < budget
 	cpu.WithinBudget = &below
 	fillHeadline(&cpu)
+	prec, precReason := aaPrecisionFor(cpu.VerdictCode, aa.Headline.Stats.HalfWidth, adjHigh, budget)
+	cpu.AAPrecision = &prec
+	var extra []string
+	if cpu.VerdictCode == verdictAnomalyNegative {
+		extra = append(extra, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
+	}
+	extra = append(extra, systemBelowAgentReason(rawHigh, meanAgentPct(on)), precReason)
+	for _, r := range extra {
+		if r != "" {
+			cpu.Unpublishable = append(cpu.Unpublishable, r)
+		}
+	}
+	cpu.Publishable = len(cpu.Unpublishable) == 0
 	v.CPUDelta = cpu
 
 	if closedOnOff != nil {
@@ -283,6 +369,10 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		}
 		tp.VerdictCode, tp.VerdictText = throughputVerdict(on.Headline.Stats)
 		fillHeadline(&tp)
+		if tp.VerdictCode == verdictAnomalyPositiveTput {
+			tp.Unpublishable = append(tp.Unpublishable, fmt.Sprintf("%s: %s", reasonAnomalyPositiveTP, tp.VerdictText))
+			tp.Publishable = false
+		}
 		v.Throughput = &tp
 	}
 
@@ -354,6 +444,9 @@ func (v overheadVerdict) summary() string {
 			p("*** A/A CI EXCLUDES 0: THE HARNESS FINDS A DIFFERENCE BETWEEN IDENTICAL ARMS; NOT PUBLISHABLE ***\n")
 		}
 		p("A/A noise floor (CI half-width): %.4f %s\n", h.NoiseFloorHalfWidth, h.OnOff.Headline.Unit)
+		if pr := h.AAPrecision; pr != nil {
+			p("A/A precision gate: half-width %.4f, cap %.4f (budget/3), applied: %v\n", pr.HalfWidth, pr.Cap, pr.GateApplied)
+		}
 		writeAnalysis(&b, "on-off", h.OnOff)
 		writeAnalysis(&b, "A/A", h.AA)
 	}
@@ -383,6 +476,10 @@ func writeAnalysis(b *strings.Builder, role string, a reportAnalysis) {
 		cs := c.Stats
 		p("  component %s [%s]: mean %+.4f, sd %.4f, 95%% CI %+.4f to %+.4f\n", c.Name, c.Unit, cs.Mean, cs.SD, cs.CILow, cs.CIHigh)
 	}
+	if d := a.TWOverflow; d != nil {
+		p("  tcp_tw_overflow_delta over %d valid blocks (diagnostic, %s): %s arm %d, %s arm %d (%d arms without a record)\n",
+			d.Blocks, "not gated for a closed load", a.TestLabel, d.TestSum, a.RefLabel, d.RefSum, d.NoRecord)
+	}
 	if m := a.Memory; m != nil {
 		p("  memory (max over %d fresh daemons): VmHWM %.2f MiB (target 75 MiB: %s), VmRSS %.2f MiB, BPF maps %.2f MiB (source: %s)\n",
 			m.Blocks, mib(m.MaxVmHWMBytes), passFail(m.HWMWithinTarget), mib(m.MaxVmRSSBytes), mib(m.MaxBPFMemBytes), strings.Join(m.BPFMemSources, ", "))
@@ -395,10 +492,17 @@ func writeAnalysis(b *strings.Builder, role string, a reportAnalysis) {
 	}
 	p("  raw pairs (test = %s, ref = %s):\n", a.TestLabel, a.RefLabel)
 	for _, r := range a.Pairs {
-		p("    block %d order %v: busy %.4f vs %.4f (delta %+.4f), successes/s %.1f vs %.1f (%+.3f%%), agent %.4f, remainder %+.4f vs %+.4f, cpu us/conn %.2f vs %.2f\n",
+		p("    block %d order %v: busy %.4f vs %.4f (delta %+.4f), successes/s %.1f vs %.1f (%+.3f%%), agent %.4f, remainder %+.4f vs %+.4f, cpu us/conn %.2f vs %.2f, tw overflow %s vs %s\n",
 			r.Block, r.Order, r.TestBusyPct, r.RefBusyPct, r.BusyPctDelta, r.TestSuccPerSec, r.RefSuccPerSec, r.SuccPctChange,
-			r.TestAgentPct, r.TestRemainder, r.RefRemainder, r.TestCPUUsPerOK, r.RefCPUUsPerOK)
+			r.TestAgentPct, r.TestRemainder, r.RefRemainder, r.TestCPUUsPerOK, r.RefCPUUsPerOK, u64OrNA(r.TestTWOverflow), u64OrNA(r.RefTWOverflow))
 	}
+}
+
+func u64OrNA(v *uint64) string {
+	if v == nil {
+		return "n/a"
+	}
+	return fmt.Sprintf("%d", *v)
 }
 
 func mib(b uint64) float64 { return float64(b) / (1 << 20) }

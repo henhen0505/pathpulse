@@ -216,7 +216,44 @@ type pairRow struct {
 	TestCPUUsPerOK  float64 `json:"test_cpu_us_per_success"`
 	RefCPUUsPerOK   float64 `json:"ref_cpu_us_per_success"`
 	CPUUsPerOKDelta float64 `json:"cpu_us_per_success_delta"`
+	// The TIME_WAIT overflow deltas of the two arms; nil when the arm could not
+	// read the counter.
+	TestTWOverflow *uint64 `json:"test_tcp_tw_overflow_delta"`
+	RefTWOverflow  *uint64 `json:"ref_tcp_tw_overflow_delta"`
 }
+
+// twOverflowDiag sums the TIME_WAIT overflow deltas of the test and ref arms
+// over the valid blocks. It is a diagnostic: a closed load is not gated on it.
+type twOverflowDiag struct {
+	TestSum uint64 `json:"test_sum"`
+	RefSum  uint64 `json:"ref_sum"`
+	Blocks  int    `json:"valid_blocks"`
+	// NoRecord counts arms (either side) whose delta is missing and so not in a sum.
+	NoRecord int `json:"arms_without_a_record"`
+}
+
+func twOverflowFor(pairs []pairRow) *twOverflowDiag {
+	d := &twOverflowDiag{Blocks: len(pairs)}
+	for _, p := range pairs {
+		if p.TestTWOverflow != nil {
+			d.TestSum += *p.TestTWOverflow
+		} else {
+			d.NoRecord++
+		}
+		if p.RefTWOverflow != nil {
+			d.RefSum += *p.RefTWOverflow
+		} else {
+			d.NoRecord++
+		}
+	}
+	return d
+}
+
+// Labels for series whose meaning the raw number does not carry.
+const (
+	remainderNote  = "unattributed, mixed accounting; not interpretable below ~1%"
+	closedBusyNote = "≈0 by construction at saturation; not a CPU result"
+)
 
 type namedStats struct {
 	Name  string      `json:"name"`
@@ -268,6 +305,7 @@ type reportAnalysis struct {
 	Headline        namedStats       `json:"headline_series"`
 	Components      []namedStats     `json:"components"`
 	Memory          *memorySummary   `json:"memory,omitempty"`
+	TWOverflow      *twOverflowDiag  `json:"tcp_tw_overflow_diagnostic,omitempty"` // closed loads only
 	LossFailures    []string         `json:"loss_gate_failures"`
 	Warnings        []string         `json:"warnings"`
 	StealLimitPct   float64          `json:"steal_limit_pct"`
@@ -326,6 +364,8 @@ func buildPair(b overheadBlock, labels [2]string) (pairRow, error) {
 		TestCPUUsPerOK:  *test.CPUMicrosPerSuccess,
 		RefCPUUsPerOK:   *ref.CPUMicrosPerSuccess,
 		CPUUsPerOKDelta: *test.CPUMicrosPerSuccess - *ref.CPUMicrosPerSuccess,
+		TestTWOverflow:  test.TWOverflowDelta,
+		RefTWOverflow:   ref.TWOverflowDelta,
 	}
 	for _, c := range []struct {
 		name string
@@ -469,13 +509,18 @@ func analyzeOverheadReport(in overheadInput, headline string) (reportAnalysis, e
 		{seriesBusyDelta, "system busy CPU, " + tl + " minus " + rl, "% of one CPU", "difference", func(p pairRow) float64 { return p.BusyPctDelta }},
 		{seriesSuccessChange, "successes per second, percent change " + tl + " vs " + rl, "%", "difference", func(p pairRow) float64 { return p.SuccPctChange }},
 		{"agent", "agent process CPU, " + tl + " arm (component)", "% of one CPU", "level", func(p pairRow) float64 { return p.TestAgentPct }},
-		{"rem_test", "remainder (system - workload - agent), " + tl + " arm, signed", "% of one CPU", "level", func(p pairRow) float64 { return p.TestRemainder }},
-		{"rem_ref", "remainder (system - workload - agent), " + rl + " arm, signed", "% of one CPU", "level", func(p pairRow) float64 { return p.RefRemainder }},
-		{"rem_delta", "remainder, " + tl + " minus " + rl + ", signed", "% of one CPU", "difference", func(p pairRow) float64 { return p.RemainderDelta }},
+		{"rem_test", "remainder (system - workload - agent), " + tl + " arm, signed; " + remainderNote, "% of one CPU", "level", func(p pairRow) float64 { return p.TestRemainder }},
+		{"rem_ref", "remainder (system - workload - agent), " + rl + " arm, signed; " + remainderNote, "% of one CPU", "level", func(p pairRow) float64 { return p.RefRemainder }},
+		{"rem_delta", "remainder, " + tl + " minus " + rl + ", signed; " + remainderNote, "% of one CPU", "difference", func(p pairRow) float64 { return p.RemainderDelta }},
 		{"wl_delta", "workload process CPU, " + tl + " minus " + rl, "% of one CPU", "difference", func(p pairRow) float64 { return p.WorkloadDelta }},
 		{"us_test", "CPU per successful connection, " + tl + " arm", "us", "level", func(p pairRow) float64 { return p.TestCPUUsPerOK }},
 		{"us_ref", "CPU per successful connection, " + rl + " arm", "us", "level", func(p pairRow) float64 { return p.RefCPUUsPerOK }},
 		{"us_delta", "CPU per successful connection, " + tl + " minus " + rl, "us", "difference", func(p pairRow) float64 { return p.CPUUsPerOKDelta }},
+	}
+	if strings.HasPrefix(rep.Load, loadClosed+":") {
+		// A closed load saturates the CPU, so the busy delta is pinned by the load.
+		specs[0].name += ": " + closedBusyNote
+		a.TWOverflow = twOverflowFor(a.Pairs)
 	}
 	if strings.HasPrefix(rep.Load, loadFixed+":") {
 		// At a fixed load both arms are held to the same rate, so the successes

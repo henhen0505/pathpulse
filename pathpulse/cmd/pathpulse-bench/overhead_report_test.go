@@ -35,7 +35,7 @@ func ohrArm(label string, pos int, agent bool, busy, succ, remainder float64) ar
 		SuccessesPerSec:     succ,
 	}
 	if agent {
-		a.Process.AgentPct = 1.5
+		a.Process.AgentPct = 0.3
 		a.Agent = &onArmResult{
 			PID: 1, Build: cleanBinary(), DrainStable: true, ExitClean: true,
 			Config: daemonConfig{
@@ -191,7 +191,8 @@ func TestVerdictWording(t *testing.T) {
 		contains []string
 	}{
 		{"within", ci(0.5, 1.5), verdictWithin, []string{"within budget"}},
-		{"within resolved negative", ci(-2, -1), verdictWithin, []string{"within budget"}},
+		{"resolved negative is an anomaly", ci(-2, -1), verdictAnomalyNegative, []string{"anomaly"}},
+		{"upper bound exactly 0 is unresolved", ci(-2, 0), verdictNoDiff, []string{"no difference resolved"}},
 		{"exceeds", ci(3.5, 4.5), verdictExceeds, []string{"exceeds budget"}},
 		{"no difference, upper below budget", ci(-0.2, 0.8), verdictNoDiff, []string{"no difference resolved, at most 0.800", "within budget"}},
 		{"no difference, upper above budget", ci(-0.2, 3.5), verdictNoDiff, []string{"no difference resolved, at most 3.500", "within budget is not shown"}},
@@ -214,6 +215,232 @@ func TestVerdictWording(t *testing.T) {
 	// CI equal to the budget at the lower edge is not "exceeds".
 	if code, _ := cpuVerdict(ci(3, 4), 0, 3); code == verdictExceeds {
 		t.Error("lower bound == budget must not read as exceeds")
+	}
+}
+
+func TestThroughputVerdictAnomaly(t *testing.T) {
+	ci := func(lo, hi float64) pairedStats {
+		return pairedStats{N: 10, Mean: (lo + hi) / 2, CILow: lo, CIHigh: hi}
+	}
+	for _, c := range []struct {
+		name string
+		s    pairedStats
+		code string
+	}{
+		{"resolved positive", ci(0.5, 2), verdictAnomalyPositiveTput},
+		{"resolved negative", ci(-6, -3), verdictResolved},
+		{"unresolved", ci(-1, 2), verdictNoDiff},
+		{"lower bound exactly 0", ci(0, 2), verdictNoDiff},
+	} {
+		if code, text := throughputVerdict(c.s); code != c.code {
+			t.Errorf("%s: code %s want %s (%s)", c.name, code, c.code, text)
+		}
+	}
+}
+
+var (
+	// ohrWideAA is an A/A whose CI includes 0 but whose half-width (about 1.2)
+	// is above budget/3 = 1.
+	ohrWideAA = []float64{1.6, -1.6, 1.6, -1.6, 1.6, -1.6, 1.6, -1.6, 1.6, -1.6}
+	// ohrNoDiffDeltas has mean 0.2 and a CI of about -0.05 to 0.45: unresolved,
+	// and above the 0.3 agent mean.
+	ohrNoDiffDeltas = []float64{0.7, -0.3, 0.6, -0.2, 0.5, -0.1, 0.4, 0.0, 0.3, 0.1}
+	ohrExceedsDelta = []float64{4.0, 4.2, 3.8, 4.1, 3.9, 4.0, 4.2, 3.8, 4.1, 3.9}
+	ohrStraddles    = []float64{1, 5, 2, 4, 3, 3, 1.5, 4.5, 2.5, 3.5}
+)
+
+func ohrVerdictFor(t *testing.T, onDeltas, aaDeltas []float64) overheadVerdict {
+	t.Helper()
+	on := ohrWrite(t, ohrReport(overheadOnOff, "fixed:1000", onDeltas, nil), nil)
+	aa := ohrWrite(t, ohrReport(overheadAA, "fixed:1000", aaDeltas, nil), nil)
+	v, err := buildOverheadVerdict(on, aa, nil, nil, 3, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
+func TestAnomalyNegativeDelta(t *testing.T) {
+	neg := []float64{-0.55, -0.45, -0.60, -0.50, -0.40, -0.65, -0.50, -0.55, -0.45, -0.50}
+	v := ohrVerdictFor(t, neg, ohrAADeltas)
+	if v.CPUDelta.VerdictCode != verdictAnomalyNegative || v.Publishable || !hasReason(v.CPUDelta.Unpublishable, verdictAnomalyNegative+":") {
+		t.Errorf("resolved negative: code %s publishable %v %v", v.CPUDelta.VerdictCode, v.Publishable, v.CPUDelta.Unpublishable)
+	}
+	// An unresolved CI is not an anomaly.
+	v = ohrVerdictFor(t, ohrNoDiffDeltas, ohrAADeltas)
+	if v.CPUDelta.VerdictCode != verdictNoDiff || hasReason(v.CPUDelta.Unpublishable, "anomaly") || !v.Publishable {
+		t.Errorf("unresolved: code %s %v", v.CPUDelta.VerdictCode, v.CPUDelta.Unpublishable)
+	}
+}
+
+func TestAnomalyPositiveThroughput(t *testing.T) {
+	build := func(pct []float64) overheadVerdict {
+		fOn, fAA := ohrFixedPair(t, nil, nil)
+		cOn := ohrWrite(t, ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, pct), nil)
+		cAA := ohrWrite(t, ohrReport(overheadAA, "closed:64", ohrAADeltas, []float64{0.5, -0.5, 0.2, -0.2, 0.1, -0.1, 0.3, -0.3, 0, 0.05}), nil)
+		v, err := buildOverheadVerdict(fOn, fAA, &cOn, &cAA, 3, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	v := build([]float64{4, 5, 3, 6, 4.5, 5.5, 4, 5, 4.5, 5})
+	if v.Throughput.VerdictCode != verdictAnomalyPositiveTput || v.Publishable || v.Throughput.Publishable ||
+		!hasReason(v.Throughput.Unpublishable, verdictAnomalyPositiveTput+":") || !v.CPUDelta.Publishable {
+		t.Errorf("resolved positive: %s publishable %v %v", v.Throughput.VerdictCode, v.Publishable, v.Throughput.Unpublishable)
+	}
+	v = build([]float64{-3, 4, -2, 3, -1, 2, -4, 5, -3, 4})
+	if v.Throughput.VerdictCode != verdictNoDiff || hasReason(v.Throughput.Unpublishable, "anomaly") || !v.Publishable {
+		t.Errorf("unresolved: %s %v", v.Throughput.VerdictCode, v.Throughput.Unpublishable)
+	}
+}
+
+func TestAAPrecisionGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		on      []float64
+		code    string
+		applied bool
+	}{
+		{"within budget", ohrOnDeltas, verdictWithin, true},
+		{"no difference, upper bound below budget", ohrNoDiffDeltas, verdictNoDiff, true},
+		{"exceeds", ohrExceedsDelta, verdictExceeds, false},
+		{"inconclusive", ohrStraddles, verdictInconclusive, false},
+	}
+	for _, c := range cases {
+		v := ohrVerdictFor(t, c.on, ohrWideAA)
+		h := v.CPUDelta
+		if h.VerdictCode != c.code || h.AAPrecision == nil || h.AAPrecision.GateApplied != c.applied {
+			t.Errorf("%s: code %s precision %+v", c.name, h.VerdictCode, h.AAPrecision)
+			continue
+		}
+		if !near(h.AAPrecision.Cap, 1, 1e-12) || h.AAPrecision.HalfWidth <= 1 {
+			t.Errorf("%s: precision %+v", c.name, *h.AAPrecision)
+		}
+		if got := hasReason(h.Unpublishable, reasonAAHalfWidth+":"); got != c.applied {
+			t.Errorf("%s: gate reason %v, applied %v: %v", c.name, got, c.applied, h.Unpublishable)
+		}
+		if v.Publishable == c.applied {
+			t.Errorf("%s: publishable %v with applied %v: %v", c.name, v.Publishable, c.applied, h.Unpublishable)
+		}
+	}
+	// A tight A/A passes a favorable verdict and still records the gate.
+	v := ohrVerdictFor(t, ohrOnDeltas, ohrAADeltas)
+	if !v.Publishable || v.CPUDelta.AAPrecision == nil || !v.CPUDelta.AAPrecision.GateApplied {
+		t.Errorf("tight A/A: %v %+v", v.Unpublishable, v.CPUDelta.AAPrecision)
+	}
+}
+
+func TestAAPrecisionForEdges(t *testing.T) {
+	if p, r := aaPrecisionFor(verdictWithin, 1, 0.5, 3); r != "" || !p.GateApplied {
+		t.Errorf("half-width equal to the cap must pass: %+v %q", p, r)
+	}
+	if _, r := aaPrecisionFor(verdictWithin, 1.0001, 0.5, 3); r == "" {
+		t.Error("half-width above the cap must fail")
+	}
+	if p, r := aaPrecisionFor(verdictNoDiff, 5, 3.5, 3); r != "" || p.GateApplied {
+		t.Errorf("no difference with adjusted bound above budget is not favorable: %+v %q", p, r)
+	}
+	if p, r := aaPrecisionFor(verdictNoDiff, 5, 2.9, 3); r == "" || !p.GateApplied {
+		t.Errorf("no difference with adjusted bound below budget is favorable: %+v %q", p, r)
+	}
+	if p, r := aaPrecisionFor(verdictAnomalyNegative, 5, -1, 3); r != "" || p.GateApplied {
+		t.Errorf("an anomaly is not favorable: %+v %q", p, r)
+	}
+}
+
+func TestSystemBelowAgentCPU(t *testing.T) {
+	if systemBelowAgentReason(0.5, 0.5) != "" || systemBelowAgentReason(0.6, 0.5) != "" {
+		t.Error("equality or above must not fire")
+	}
+	if r := systemBelowAgentReason(0.4999, 0.5); !strings.HasPrefix(r, reasonSystemBelowAgent+": ") {
+		t.Errorf("below must fire: %q", r)
+	}
+	// End to end: an agent mean above the system delta's upper bound.
+	v, err := ohrVerdict(t, func(r *overheadReport) {
+		for i := range r.Blocks {
+			for j := range r.Blocks[i].Arms {
+				if r.Blocks[i].Arms[j].AgentPresent {
+					r.Blocks[i].Arms[j].Process.AgentPct = 1.5
+				}
+			}
+		}
+	}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Publishable || !hasReason(v.CPUDelta.Unpublishable, reasonSystemBelowAgent+":") || len(v.CPUDelta.Unpublishable) != 1 {
+		t.Errorf("publishable %v %v", v.Publishable, v.CPUDelta.Unpublishable)
+	}
+}
+
+func TestRelabels(t *testing.T) {
+	find := func(a reportAnalysis, sub string) []namedStats {
+		var out []namedStats
+		for _, c := range a.Components {
+			if strings.Contains(c.Name, sub) {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	fixed := ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas, nil)
+	fa, err := analyzeOverheadReport(ohrWrite(t, fixed, nil), seriesBusyDelta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rem := find(fa, "remainder")
+	if len(rem) != 3 {
+		t.Fatalf("remainder components %d", len(rem))
+	}
+	for _, c := range rem {
+		if !strings.Contains(c.Name, "unattributed, mixed accounting; not interpretable below ~1%") {
+			t.Errorf("remainder label %q", c.Name)
+		}
+	}
+	if fa.TWOverflow != nil || strings.Contains(fa.Headline.Name, "not a CPU result") {
+		t.Errorf("a fixed load must not carry the closed relabel: %q", fa.Headline.Name)
+	}
+	closed := ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, []float64{-4, -5, -3, -6, -4.5, -5.5, -4, -5, -4.5, -5})
+	ca, err := analyzeOverheadReport(ohrWrite(t, closed, nil), seriesSuccessChange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := find(ca, "system busy CPU")
+	if len(busy) != 1 || !strings.Contains(busy[0].Name, "≈0 by construction at saturation; not a CPU result") {
+		t.Errorf("closed busy label %+v", busy)
+	}
+	for _, c := range find(ca, "remainder") {
+		if !strings.Contains(c.Name, "not interpretable below ~1%") {
+			t.Errorf("closed remainder label %q", c.Name)
+		}
+	}
+}
+
+func TestClosedTWOverflowDiagnostic(t *testing.T) {
+	rep := ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, []float64{-4, -5, -3, -6, -4.5, -5.5, -4, -5, -4.5, -5})
+	for i := range rep.Blocks {
+		on, off := ohrArmByLabel(&rep, i, "on"), ohrArmByLabel(&rep, i, "off")
+		on.TWOverflowDelta, off.TWOverflowDelta = ptr(uint64(10+i)), ptr(uint64(3))
+	}
+	// One off arm could not read the counter: it is counted, not summed.
+	ohrArmByLabel(&rep, 4, "off").TWOverflowDelta = nil
+	ohrArmByLabel(&rep, 4, "off").TWOverflowNote = "unavailable: test"
+	a, err := analyzeOverheadReport(ohrWrite(t, rep, nil), seriesSuccessChange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := a.TWOverflow
+	if d == nil || d.TestSum != 145 || d.RefSum != 27 || d.Blocks != 10 || d.NoRecord != 1 {
+		t.Fatalf("diagnostic %+v", d)
+	}
+	if a.Pairs[2].TestTWOverflow == nil || *a.Pairs[2].TestTWOverflow != 12 || a.Pairs[4].RefTWOverflow != nil {
+		t.Errorf("per block deltas %+v %+v", a.Pairs[2], a.Pairs[4])
+	}
+	var b strings.Builder
+	writeAnalysis(&b, "on-off", a)
+	if !strings.Contains(b.String(), "on arm 145, off arm 27") {
+		t.Errorf("summary lacks the diagnostic:\n%s", b.String())
 	}
 }
 
@@ -241,7 +468,7 @@ func TestBasePublishable(t *testing.T) {
 			agent = &v.CPUDelta.OnOff.Components[i]
 		}
 	}
-	if agent == nil || !near(agent.Stats.Mean, 1.5, 1e-9) || agent.Kind != "level" {
+	if agent == nil || !near(agent.Stats.Mean, 0.3, 1e-9) || agent.Kind != "level" {
 		t.Errorf("agent component %+v", agent)
 	}
 	if v.Throughput != nil {
@@ -266,6 +493,18 @@ func TestPublishabilityGatesEachAlone(t *testing.T) {
 		{"aa excludes 0", nil, func(r *overheadReport) {
 			*r = ohrReport(overheadAA, "fixed:1000", []float64{1.0, 1.1, 0.9, 1.05, 0.95, 1.0, 1.02, 0.98}, nil)
 		}, "A/A control CI"},
+		{"aa half-width, favorable verdict", nil, func(r *overheadReport) {
+			*r = ohrReport(overheadAA, "fixed:1000", ohrWideAA, nil)
+		}, reasonAAHalfWidth + ":"},
+		{"system delta below agent cpu", func(r *overheadReport) {
+			for i := range r.Blocks {
+				for j := range r.Blocks[i].Arms {
+					if r.Blocks[i].Arms[j].AgentPresent {
+						r.Blocks[i].Arms[j].Process.AgentPct = 1.5
+					}
+				}
+			}
+		}, nil, reasonSystemBelowAgent + ":"},
 	}
 	for _, c := range cases {
 		v, err := ohrVerdict(t, c.mutOn, c.mutAA, false)
