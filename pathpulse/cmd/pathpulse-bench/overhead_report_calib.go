@@ -11,8 +11,9 @@ package main
 // protocol_gates must equal this binary's, as for every other input.
 //
 // Refusals: a partial, a report that is not a calibrate report, a different
-// boot, machine or bench revision, drifted protocol constants, and a
-// calibration that ended after a closed run started. Everything else is an
+// boot, machine or bench revision, drifted protocol constants, a calibration
+// that ended after a closed run started, and a num_ips that differs from the
+// closed reports' (the calibration then measured another port space). Everything else is an
 // unpublishable reason on the throughput result, worded "<code>: <detail>".
 
 import (
@@ -103,6 +104,11 @@ func calibrationRefusals(c calibrationInput, closed []overheadInput) []string {
 	}
 	if proto := protocolGateConstants(); c.Rep.ProtocolGates != proto {
 		out = append(out, fmt.Sprintf("%s: recorded protocol_gates %+v differ from this binary's %+v: collector and report constants have drifted", c.Path, c.Rep.ProtocolGates, proto))
+	}
+	for _, in := range closed {
+		if in.Rep.NumIPs != c.Rep.NumIPs {
+			out = append(out, fmt.Sprintf("%s: num_ips is %d, the calibration's is %d: the calibration measured a different port space, so its W does not carry over", in.Path, in.Rep.NumIPs, c.Rep.NumIPs))
+		}
 	}
 	ended, err := time.Parse(time.RFC3339, c.Rep.Provenance.EndedAt)
 	if err != nil {

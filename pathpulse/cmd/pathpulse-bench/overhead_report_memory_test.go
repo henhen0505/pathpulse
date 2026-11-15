@@ -44,7 +44,7 @@ func TestMemoryVerdictCountsEveryOnArm(t *testing.T) {
 	on.tally()
 	onIn := ohrWrite(t, on, nil)
 	aaIn := ohrWrite(t, ohrReport(overheadAA, "fixed:1000", ohrAADeltas, nil), nil)
-	v, err := buildOverheadVerdict(onIn, aaIn, nil, nil, nil, 3, false)
+	v, err := ohrBuild(t, onIn, aaIn, nil, nil, nil, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}

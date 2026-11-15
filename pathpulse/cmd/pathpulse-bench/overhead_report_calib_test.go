@@ -116,7 +116,7 @@ func ohrCalVerdict(t *testing.T, closedLoad string, cal *calibrationInput, mutCl
 		mutClosed(&aa)
 	}
 	co, ca := ohrWrite(t, on, nil), ohrWrite(t, aa, nil)
-	return buildOverheadVerdict(fo, fa, &co, &ca, cal, 3, false)
+	return ohrBuild(t, fo, fa, &co, &ca, cal, 3, false)
 }
 
 func TestCalibrationMissingMakesThroughputUnpublishable(t *testing.T) {
@@ -132,7 +132,7 @@ func TestCalibrationMissingMakesThroughputUnpublishable(t *testing.T) {
 	}
 	// Fixed-load only needs none.
 	fo, fa := ohrFixedPair(t, nil, nil)
-	if v, err := buildOverheadVerdict(fo, fa, nil, nil, nil, 3, false); err != nil || !v.Publishable || v.Calibration != nil {
+	if v, err := ohrBuild(t, fo, fa, nil, nil, nil, 3, false); err != nil || !v.Publishable || v.Calibration != nil {
 		t.Errorf("fixed only: %v %v", err, v.Publishable)
 	}
 }
@@ -354,7 +354,7 @@ func TestCalibrationRefusals(t *testing.T) {
 	}
 	// A calibration without closed reports has nothing to fix.
 	fo, fa := ohrFixedPair(t, nil, nil)
-	if _, err := buildOverheadVerdict(fo, fa, nil, nil, ohrCal(t, 64), 3, false); err == nil || !strings.Contains(err.Error(), "--calibration") {
+	if _, err := ohrBuild(t, fo, fa, nil, nil, ohrCal(t, 64), 3, false); err == nil || !strings.Contains(err.Error(), "--calibration") {
 		t.Errorf("calibration without closed reports: %v", err)
 	}
 }

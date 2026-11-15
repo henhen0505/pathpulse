@@ -97,6 +97,17 @@ func ohrReport(mode, load string, deltas, pct []float64) overheadReport {
 	if mode == overheadAA {
 		rep.Provenance.DaemonBinary = binaryInfo{VCS: vcsInfo{Revision: "unknown", Modified: "unknown"}, Race: raceUnknown, Unavailable: "agent absent"}
 	}
+	// The seed is the one derived from the fixtures' boot, and the orders are the
+	// ones it generates. An odd block count has no balanced orders: the fixture
+	// then alternates and records none, which overhead-report refuses.
+	if strings.HasPrefix(load, loadClosed+":") {
+		rep.NumIPs = 1 // the collector records at least one address
+	}
+	rep.Seed = deriveSeed(ohrBootID, mode, load)
+	orders, oerr := blockOrders(mode, len(deltas), rep.Seed)
+	if oerr == nil {
+		rep.BlockOrder = orders
+	}
 	for i, d := range deltas {
 		p := 0.0
 		if pct != nil {
@@ -107,7 +118,11 @@ func ohrReport(mode, load string, deltas, pct []float64) overheadReport {
 		ref := ohrArm(labels[1], 1, false, base, 1000, 0.2)
 		order := []string{labels[0], labels[1]}
 		arms := []armResult{test, ref}
-		if i%2 == 1 {
+		testSecond := i%2 == 1
+		if oerr == nil {
+			testSecond = orders[i][0] != labels[0]
+		}
+		if testSecond {
 			order = []string{labels[1], labels[0]}
 			arms = []armResult{ref, test}
 			arms[0].Position, arms[1].Position = 0, 1
@@ -146,6 +161,11 @@ func ohrWrite(t *testing.T, rep overheadReport, mut func(map[string]any)) overhe
 			t.Fatal(err)
 		}
 		mut(m)
+		// The map holds numbers as float64, which cannot carry a 64-bit seed; put
+		// the exact seed back unless the mutation changed it.
+		if f, ok := m["seed"].(float64); ok && f == float64(rep.Seed) {
+			m["seed"] = rep.Seed
+		}
 		if data, err = json.Marshal(m); err != nil {
 			t.Fatal(err)
 		}
@@ -177,7 +197,7 @@ func ohrFixedPair(t *testing.T, mutOn, mutAA func(*overheadReport)) (overheadInp
 func ohrVerdict(t *testing.T, mutOn, mutAA func(*overheadReport), allowDirty bool) (overheadVerdict, error) {
 	t.Helper()
 	on, aa := ohrFixedPair(t, mutOn, mutAA)
-	return buildOverheadVerdict(on, aa, nil, nil, nil, 3, allowDirty)
+	return ohrBuild(t, on, aa, nil, nil, nil, 3, allowDirty)
 }
 
 func hasReason(rs []string, sub string) bool {
@@ -262,7 +282,7 @@ func ohrVerdictFor(t *testing.T, onDeltas, aaDeltas []float64) overheadVerdict {
 	t.Helper()
 	on := ohrWrite(t, ohrReport(overheadOnOff, "fixed:1000", onDeltas, nil), nil)
 	aa := ohrWrite(t, ohrReport(overheadAA, "fixed:1000", aaDeltas, nil), nil)
-	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, 3, false)
+	v, err := ohrBuild(t, on, aa, nil, nil, nil, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,7 +307,7 @@ func TestAnomalyPositiveThroughput(t *testing.T) {
 		fOn, fAA := ohrFixedPair(t, nil, nil)
 		cOn := ohrWrite(t, ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, pct), nil)
 		cAA := ohrWrite(t, ohrReport(overheadAA, "closed:64", ohrAADeltas, []float64{0.5, -0.5, 0.2, -0.2, 0.1, -0.1, 0.3, -0.3, 0, 0.05}), nil)
-		v, err := buildOverheadVerdict(fOn, fAA, &cOn, &cAA, ohrCal(t, 64), 3, false)
+		v, err := ohrBuild(t, fOn, fAA, &cOn, &cAA, ohrCal(t, 64), 3, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -486,10 +506,17 @@ func TestBasePublishable(t *testing.T) {
 }
 
 func TestPublishabilityGatesEachAlone(t *testing.T) {
-	seven := func(r *overheadReport) {
-		r.Blocks = r.Blocks[:7]
-		r.Requested = 7
+	// Eight blocks (the most an even-count report can have just above the
+	// minimum), seven of them valid after re-gating.
+	eight := func(r *overheadReport) {
+		r.Blocks = r.Blocks[:8]
+		r.Requested = 8
+		ohrSetSeed(r, r.Seed)
 		r.tally()
+	}
+	seven := func(r *overheadReport) {
+		eight(r)
+		ohrArmByLabel(r, 0, "off").AttemptsPerSec = 500
 	}
 	onArm := func(r *overheadReport) *onArmResult { return ohrOnArm(r, 3) }
 	cases := []struct {
@@ -534,11 +561,7 @@ func TestPublishabilityGatesEachAlone(t *testing.T) {
 		t.Errorf("negative hook gap should pass: %v %v", err, v.CPUDelta.Unpublishable)
 	}
 	// n=8 passes.
-	v, err = ohrVerdict(t, func(r *overheadReport) {
-		r.Blocks = r.Blocks[:8]
-		r.Requested = 8
-		r.tally()
-	}, nil, false)
+	v, err = ohrVerdict(t, eight, nil, false)
 	if err != nil || !v.Publishable {
 		t.Errorf("n=8 should pass: %v %v", err, v.CPUDelta.Unpublishable)
 	}
@@ -614,7 +637,7 @@ func TestRefusals(t *testing.T) {
 			continue
 		}
 		onIn, aaIn = ohrWrite(t, on, nil), ohrWrite(t, aa, nil)
-		_, err := buildOverheadVerdict(onIn, aaIn, nil, nil, nil, 3, false)
+		_, err := ohrBuild(t, onIn, aaIn, nil, nil, nil, 3, false)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: error %v, want %q", c.name, err, c.want)
 		}
@@ -626,13 +649,13 @@ func TestRefusalMissingStealLimit(t *testing.T) {
 	aa := ohrReport(overheadAA, "fixed:1000", ohrAADeltas, nil)
 	onIn := ohrWrite(t, on, func(m map[string]any) { delete(m, "steal_limit_pct") })
 	aaIn := ohrWrite(t, aa, nil)
-	_, err := buildOverheadVerdict(onIn, aaIn, nil, nil, nil, 3, false)
+	_, err := ohrBuild(t, onIn, aaIn, nil, nil, nil, 3, false)
 	if err == nil || !strings.Contains(err.Error(), "no steal_limit_pct is set") {
 		t.Errorf("got %v", err)
 	}
 	// Absent in both: still refused.
 	aaIn = ohrWrite(t, aa, func(m map[string]any) { delete(m, "steal_limit_pct") })
-	if _, err = buildOverheadVerdict(ohrWrite(t, on, nil), aaIn, nil, nil, nil, 3, false); err == nil {
+	if _, err = ohrBuild(t, ohrWrite(t, on, nil), aaIn, nil, nil, nil, 3, false); err == nil {
 		t.Error("A/A without steal limit must refuse")
 	}
 }
@@ -643,7 +666,7 @@ func TestRefusalMissingBenchConfig(t *testing.T) {
 	aaIn := ohrWrite(t, aa, func(m map[string]any) {
 		delete(m["provenance"].(map[string]any)["bench_config"].(map[string]any), "warmup")
 	})
-	_, err := buildOverheadVerdict(ohrWrite(t, on, nil), aaIn, nil, nil, nil, 3, false)
+	_, err := ohrBuild(t, ohrWrite(t, on, nil), aaIn, nil, nil, nil, 3, false)
 	if err == nil || !strings.Contains(err.Error(), "warmup missing") {
 		t.Errorf("got %v", err)
 	}
@@ -752,7 +775,7 @@ func TestClosedPairThroughput(t *testing.T) {
 	aaRep := ohrReport(overheadAA, "closed:64", ohrAADeltas, []float64{0.5, -0.5, 0.2, -0.2, 0.1, -0.1, 0.3, -0.3, 0, 0.05})
 	fOn, fAA := ohrFixedPair(t, nil, nil)
 	cOn, cAA := ohrWrite(t, onRep, nil), ohrWrite(t, aaRep, nil)
-	v, err := buildOverheadVerdict(fOn, fAA, &cOn, &cAA, ohrCal(t, 64), 3, false)
+	v, err := ohrBuild(t, fOn, fAA, &cOn, &cAA, ohrCal(t, 64), 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -770,21 +793,21 @@ func TestClosedPairThroughput(t *testing.T) {
 	// Closed A/A that excludes 0 blocks only the throughput headline and so the whole result.
 	bad := ohrReport(overheadAA, "closed:64", ohrAADeltas, []float64{2, 2.2, 1.9, 2.1, 2, 2.05, 1.95, 2, 2.1, 1.9})
 	cBad := ohrWrite(t, bad, nil)
-	v, err = buildOverheadVerdict(fOn, fAA, &cOn, &cBad, ohrCal(t, 64), 3, false)
+	v, err = ohrBuild(t, fOn, fAA, &cOn, &cBad, ohrCal(t, 64), 3, false)
 	if err != nil || v.Publishable || v.Throughput.Publishable || !v.CPUDelta.Publishable {
 		t.Errorf("closed A/A excluding 0: %v %v %+v", err, v.Publishable, v.Throughput)
 	}
 	// Roles and kinds.
-	if _, err := buildOverheadVerdict(fOn, fAA, &cOn, nil, nil, 3, false); err == nil {
+	if _, err := ohrBuild(t, fOn, fAA, &cOn, nil, nil, 3, false); err == nil {
 		t.Error("one closed report alone must error")
 	}
-	if _, err := buildOverheadVerdict(fOn, fAA, &fOn, &fAA, nil, 3, false); err == nil || !strings.Contains(err.Error(), "not a closed load") {
+	if _, err := ohrBuild(t, fOn, fAA, &fOn, &fAA, nil, 3, false); err == nil || !strings.Contains(err.Error(), "not a closed load") {
 		t.Errorf("fixed reports as the closed pair: %v", err)
 	}
-	if _, err := buildOverheadVerdict(fAA, fOn, nil, nil, nil, 3, false); err == nil {
+	if _, err := ohrBuild(t, fAA, fOn, nil, nil, nil, 3, false); err == nil {
 		t.Error("swapped on-off and A/A must error")
 	}
-	if _, err := buildOverheadVerdict(fOn, fAA, nil, nil, nil, 0, false); err == nil {
+	if _, err := ohrBuild(t, fOn, fAA, nil, nil, nil, 0, false); err == nil {
 		t.Error("budget 0 must error")
 	}
 }
@@ -806,10 +829,18 @@ func TestSummaryAndJSON(t *testing.T) {
 
 func TestOverheadReportCmd(t *testing.T) {
 	dir := t.TempDir()
+	book := newOhrBook(t)
+	// write ledgers the report as a complete run, as the overhead command would,
+	// then writes it.
 	write := func(name string, rep overheadReport) string {
 		p := filepath.Join(dir, name)
+		run := book.begin(ohrStartFor(rep))
+		ohrPatchRef(&rep.LedgerRef, run)
 		ohrFillParity(&rep)
 		if err := writeJSONAtomic(p, rep); err != nil {
+			t.Fatal(err)
+		}
+		if err := run.finish(endComplete, p, ledgerCounts{Blocks: intPtr(len(rep.Blocks))}, nil); err != nil {
 			t.Fatal(err)
 		}
 		return p
@@ -817,7 +848,18 @@ func TestOverheadReportCmd(t *testing.T) {
 	on := write("on.json", ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas, nil))
 	aa := write("aa.json", ohrReport(overheadAA, "fixed:1000", ohrAADeltas, nil))
 	out := filepath.Join(dir, "verdict.json")
-	if err := runOverheadReportCmd([]string{"--onoff", on, "--aa", aa, "--out", out}); err != nil {
+	// Without a ledger the result is unpublishable; the command still runs.
+	noLedger := filepath.Join(dir, "noledger.json")
+	if err := runOverheadReportCmd([]string{"--onoff", on, "--aa", aa, "--out", noLedger}); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(noLedger); err != nil || !strings.Contains(string(data), codeLedgerMissing) {
+		t.Errorf("a run without --ledger: %v", err)
+	}
+	if err := runOverheadReportCmd([]string{"--onoff", on, "--aa", aa, "--ledger", filepath.Join(dir, "absent.jsonl"), "--out", filepath.Join(dir, "z.json")}); err == nil {
+		t.Error("a --ledger that does not exist must error")
+	}
+	if err := runOverheadReportCmd([]string{"--onoff", on, "--aa", aa, "--ledger", book.path, "--out", out}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(out)
@@ -837,7 +879,7 @@ func TestOverheadReportCmd(t *testing.T) {
 	if err := runOverheadReportCmd([]string{"--onoff", on, "--out", filepath.Join(dir, "y.json")}); err == nil {
 		t.Error("missing --aa must error")
 	}
-	if fileExists(filepath.Join(dir, "x.json")) || fileExists(filepath.Join(dir, "y.json")) {
+	if fileExists(filepath.Join(dir, "x.json")) || fileExists(filepath.Join(dir, "y.json")) || fileExists(filepath.Join(dir, "z.json")) {
 		t.Error("a failed run must not write output")
 	}
 }

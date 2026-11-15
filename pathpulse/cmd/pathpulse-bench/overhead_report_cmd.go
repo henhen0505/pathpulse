@@ -186,7 +186,7 @@ type overheadVerdict struct {
 	Publishable   bool     `json:"publishable"`
 	Unpublishable []string `json:"unpublishable_reasons"`
 	// Inputs hash exactly the bytes parsed; Ledger is the run ledger's record,
-	// set when the ledger check lands.
+	// absent only when no ledger was given (which makes the result unpublishable).
 	Inputs []inputRecord `json:"inputs"`
 	Ledger *inputRecord  `json:"ledger,omitempty"`
 	Host   verdictHost   `json:"host"`
@@ -242,8 +242,9 @@ func checkPair(onoff, aa overheadInput, kind string) error {
 
 // buildOverheadVerdict refuses, analyzes and judges. closedOnOff and closedAA
 // are both nil or both set. cal is the calibrate report; closed reports without
-// one are unpublishable, and one without closed reports is refused.
-func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, cal *calibrationInput, budget float64, allowDirty bool) (overheadVerdict, error) {
+// one are unpublishable, and one without closed reports is refused. led is the
+// run ledger; without one the result is unpublishable.
+func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, cal *calibrationInput, led *ledgerInput, budget float64, allowDirty bool) (overheadVerdict, error) {
 	if math.IsNaN(budget) || math.IsInf(budget, 0) || budget <= 0 {
 		return overheadVerdict{}, fmt.Errorf("--budget-pct %v must be positive", budget)
 	}
@@ -316,6 +317,21 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 	rate, rateRefusals := rateAdjustmentFor(fixedOnOff)
 	refusals = append(refusals, rateRefusals...)
+	var seedUnpublishable []string
+	for _, r := range ins {
+		sr, su := seedChecks(r.In)
+		refusals = append(refusals, sr...)
+		seedUnpublishable = append(seedUnpublishable, su...)
+	}
+	var ledgerFound ledgerFindings
+	if led != nil {
+		subjects := make([]ledgerSubject, len(all))
+		for i, r := range all {
+			subjects[i] = ledgerSubjectFor(r.Role, r.In)
+		}
+		ledgerFound = checkLedger(*led, subjects)
+		refusals = append(refusals, ledgerFound.Refusals...)
+	}
 	refusals = append(refusals, identityRefusals(all)...)
 	refusals = append(refusals, revisionRefusals(all)...)
 	if !allowDirty {
@@ -338,6 +354,14 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		},
 		Unpublishable: append(append(machineIDUnpublishable(all), regateUnpublishable...), scopeUnpublishable(fixedOnOff.Rep.Load, budget)...),
 		Host:          buildHost(fixedOnOff, closedOnOff, budget),
+	}
+	v.Unpublishable = append(v.Unpublishable, seedUnpublishable...)
+	if led != nil {
+		rec := ledgerRecord(*led)
+		v.Ledger = &rec
+		v.Unpublishable = append(v.Unpublishable, ledgerFound.Unpublishable...)
+	} else {
+		v.Unpublishable = append(v.Unpublishable, codeLedgerMissing+": no --ledger was given, so no input can be matched to a complete run and no other run of its role can be ruled out")
 	}
 	if v.Unpublishable == nil {
 		v.Unpublishable = []string{}
@@ -483,6 +507,9 @@ func (v overheadVerdict) summary() string {
 	for _, in := range v.Inputs {
 		p("Input %s: %s sha256 %s (%d bytes)\n", in.Role, in.Path, in.SHA256, in.Bytes)
 	}
+	if l := v.Ledger; l != nil {
+		p("Ledger: %s sha256 %s (%d bytes)\n", l.Path, l.SHA256, l.Bytes)
+	}
 	for _, r := range v.DirtyFindings {
 		p("  waived by --allow-dirty: %s\n", r)
 	}
@@ -535,6 +562,12 @@ func writeAnalysis(b *strings.Builder, role string, a reportAnalysis) {
 		p("  memory (max over %d fresh daemons): VmHWM %.2f MiB (target 75 MiB: %s), VmRSS %.2f MiB, BPF maps %.2f MiB (source: %s)\n",
 			m.Blocks, mib(m.MaxVmHWMBytes), passFail(m.HWMWithinTarget), mib(m.MaxVmRSSBytes), mib(m.MaxBPFMemBytes), strings.Join(m.BPFMemSources, ", "))
 	}
+	if d := a.Position; d != nil {
+		p("  position diagnostic (not gated), %s minus %s busy delta: %s-first blocks n=%d mean %s, %s-second blocks n=%d mean %s, difference %s\n",
+			a.TestLabel, a.RefLabel, a.TestLabel, d.TestFirst.N, fmtPtr(d.TestFirst.Mean), a.TestLabel, d.TestSecond.N, fmtPtr(d.TestSecond.Mean), fmtPtr(d.TestFirstMinusTestSecond))
+		p("    first arm minus second arm busy: n=%d mean %s sd %s; lag-1 autocorrelation of deltas %s; steal exclusions by triggering arm %v\n",
+			d.FirstArmMinusSecondArm.N, fmtPtr(d.FirstArmMinusSecondArm.Mean), fmtPtr(d.FirstArmMinusSecondArm.SD), fmtPtr(d.Lag1Autocorrelation), d.StealExclusionsByArm)
+	}
 	for _, w := range a.Warnings {
 		p("  WARNING %s\n", w)
 	}
@@ -572,10 +605,11 @@ func runOverheadReportCmd(args []string) error {
 	closedOnOff := flags.String("closed-onoff", "", "closed-load on-off overhead report")
 	closedAA := flags.String("closed-aa", "", "closed-load A/A overhead report")
 	calibration := flags.String("calibration", "", "calibrate report that fixed the closed W (required with closed-load reports)")
+	ledgerPath := flags.String("ledger", "", "the machine's run ledger (a copy of "+defaultLedgerPath+" is fine); without it the result is never publishable")
 	budget := flags.Float64("budget-pct", 3, "CPU budget, percent of one CPU")
 	allowDirty := flags.Bool("allow-dirty", false, "accept unstamped or modified builds for local testing; the output is then never publishable")
 	out := flags.String("out", "", "output verdict JSON path (required)")
-	const usage = "usage: pathpulse-bench overhead-report --onoff fixed.json --aa fixed-aa.json [--closed-onoff closed.json --closed-aa closed-aa.json --calibration cal.json] [--budget-pct 3] [--allow-dirty] --out verdict.json"
+	const usage = "usage: pathpulse-bench overhead-report --onoff fixed.json --aa fixed-aa.json [--closed-onoff closed.json --closed-aa closed-aa.json --calibration cal.json] --ledger ledger.jsonl [--budget-pct 3] [--allow-dirty] --out verdict.json"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -617,7 +651,15 @@ func runOverheadReportCmd(args []string) error {
 		}
 		cal = &c
 	}
-	v, err := buildOverheadVerdict(fo, fa, co, ca, cal, *budget, *allowDirty)
+	var led *ledgerInput
+	if *ledgerPath != "" {
+		l, err := loadLedgerInput(*ledgerPath)
+		if err != nil {
+			return err
+		}
+		led = &l
+	}
+	v, err := buildOverheadVerdict(fo, fa, co, ca, cal, led, *budget, *allowDirty)
 	if err != nil {
 		return err
 	}

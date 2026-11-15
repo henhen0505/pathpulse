@@ -69,7 +69,7 @@ func TestInputHashes(t *testing.T) {
 	co := ohrWrite(t, ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, make([]float64, 10)), nil)
 	ca := ohrWrite(t, ohrReport(overheadAA, "closed:64", ohrAADeltas, make([]float64, 10)), nil)
 	cal := ohrCal(t, 64)
-	v, err := buildOverheadVerdict(fo, fa, &co, &ca, cal, 3, false)
+	v, err := ohrBuild(t, fo, fa, &co, &ca, cal, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,12 +98,13 @@ func TestInputHashes(t *testing.T) {
 			t.Errorf("input %d = %+v, want role %s sha %x bytes %d", i, got, w.role, sum, len(data))
 		}
 	}
-	if v.Ledger != nil {
-		t.Error("ledger record must stay unset until the ledger check lands")
+	// The ledger is hashed into the verdict like an input.
+	if v.Ledger == nil || v.Ledger.Role != roleLedger || v.Ledger.Bytes == 0 || len(v.Ledger.SHA256) != 64 {
+		t.Errorf("ledger record = %+v", v.Ledger)
 	}
 	data, _ := json.Marshal(v)
-	if strings.Contains(string(data), `"ledger"`) {
-		t.Error("an unset ledger record must be omitted from the JSON")
+	if !strings.Contains(string(data), `"ledger"`) {
+		t.Error("the ledger record is missing from the JSON")
 	}
 }
 
@@ -119,7 +120,9 @@ func TestHostBlock(t *testing.T) {
 		m["max_idle_pct"] = 1.0
 		m["max_connect_error_frac"] = 0.0
 	})
-	v, err := buildOverheadVerdict(fo, fa, &co, &ca, ohrCal(t, 64), 3, false)
+	calRep := ohrCalDefault(64)
+	calRep.NumIPs = 4 // the closed reports above dial four addresses
+	v, err := ohrBuild(t, fo, fa, &co, &ca, ohrCalPtr(t, calRep), 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +159,7 @@ func TestHostBlock(t *testing.T) {
 			t.Errorf("host %s = %q, want %q", name, c[0], c[1])
 		}
 	}
-	if h.BudgetPct != 3 || h.Fixed.Seed != 42 || h.Fixed.BlocksRequested != 10 || *h.Fixed.SettleTW != 100 || *h.Fixed.StealLimitPct != 0 {
+	if h.BudgetPct != 3 || h.Fixed.Seed != deriveSeed(ohrBootID, overheadOnOff, "fixed:1000") || h.Fixed.BlocksRequested != 10 || *h.Fixed.SettleTW != 100 || *h.Fixed.StealLimitPct != 0 {
 		t.Errorf("host fixed %+v budget %v", h.Fixed, h.BudgetPct)
 	}
 	if h.Closed == nil || h.Closed.ClosedW != 64 || h.Closed.NumIPs != 4 || *h.Closed.MaxIdlePct != 1 || h.Closed.Load != "closed:64" {
@@ -285,7 +288,7 @@ func TestIdentityRefusals(t *testing.T) {
 	other(&on)
 	co := ohrWrite(t, on, nil)
 	ca := ohrWrite(t, ohrReport(overheadAA, "closed:64", ohrAADeltas, make([]float64, 10)), nil)
-	if _, err := buildOverheadVerdict(fo, fa, &co, &ca, ohrCal(t, 64), 3, true); err == nil || !strings.Contains(err.Error(), "different boots") {
+	if _, err := ohrBuild(t, fo, fa, &co, &ca, ohrCal(t, 64), 3, true); err == nil || !strings.Contains(err.Error(), "different boots") {
 		t.Errorf("closed report from another boot: %v", err)
 	}
 }
@@ -335,7 +338,7 @@ func TestRevisionRefusals(t *testing.T) {
 		{"on arm daemon go", func(r *overheadReport) { eachOnArm(r, func(a *onArmResult) { a.Build = bin("abc123", "go1.26.0") }) }, nil, "go version"},
 		{"report daemon binary", func(r *overheadReport) { r.Provenance.DaemonBinary = bin("def456", "go1.27.1") }, nil, "agent.daemon_binary differs from provenance.daemon_binary"},
 		{"on arms flags differ", func(r *overheadReport) {
-			r.Blocks[1].Arms[1].Agent.Config.Flags = []string{"run", "--http", "127.0.0.1:1", "--socket", "/a", "--verbose"}
+			ohrArmByLabel(r, 1, "on").Agent.Config.Flags = []string{"run", "--http", "127.0.0.1:1", "--socket", "/a", "--verbose"}
 		}, nil, "on arms record different agent.daemon_config.flags"},
 	}
 	for _, c := range cases {
@@ -360,7 +363,7 @@ func TestRevisionRefusals(t *testing.T) {
 		on.Provenance.DaemonBinary = c.b
 		eachOnArm(&on, func(a *onArmResult) { a.Build = c.b })
 		co := ohrWrite(t, on, nil)
-		if _, err := buildOverheadVerdict(fo, fa, &co, &ca, ohrCal(t, 64), 3, true); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := ohrBuild(t, fo, fa, &co, &ca, ohrCal(t, 64), 3, true); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("closed daemon %s: error %v, want %q", c.name, err, c.want)
 		}
 	}
@@ -368,7 +371,7 @@ func TestRevisionRefusals(t *testing.T) {
 	cOn := ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, make([]float64, 10))
 	cOn.Provenance.BenchBinary = bin("def456", "go1.27.1")
 	co := ohrWrite(t, cOn, nil)
-	if _, err := buildOverheadVerdict(fo, fa, &co, &ca, ohrCal(t, 64), 3, true); err == nil || !strings.Contains(err.Error(), "bench_binary.vcs.revision") {
+	if _, err := ohrBuild(t, fo, fa, &co, &ca, ohrCal(t, 64), 3, true); err == nil || !strings.Contains(err.Error(), "bench_binary.vcs.revision") {
 		t.Errorf("closed bench revision: %v", err)
 	}
 }

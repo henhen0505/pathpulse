@@ -90,7 +90,7 @@ func TestHeadlineLabelAndScope(t *testing.T) {
 	}
 
 	on, aa := ohrFixedPair(t, nil, nil)
-	v, err = buildOverheadVerdict(on, aa, nil, nil, nil, 2, false)
+	v, err = ohrBuild(t, on, aa, nil, nil, nil, 2, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,7 +145,7 @@ func TestRateAdjustedBound(t *testing.T) {
 	// A budget just above the raw bound: within budget on the raw bound alone.
 	budget := raw + 0.05
 	on, aa := ohrFixedPair(t, nil, nil)
-	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, budget, false)
+	v, err := ohrBuild(t, on, aa, nil, nil, nil, budget, false)
 	if err != nil || v.CPUDelta.VerdictCode != verdictWithin {
 		t.Fatalf("raw bound under budget: %v %s", err, v.CPUDelta.VerdictCode)
 	}
@@ -153,7 +153,7 @@ func TestRateAdjustedBound(t *testing.T) {
 	// The on arm 1% slower in every block: the adjustment is the mean of
 	// 1% x the off arm's busy (10 + 0.01 i), and flips the decision.
 	on, aa = ohrFixedPair(t, setRate("on", func(int) float64 { return 990 }), nil)
-	v, err = buildOverheadVerdict(on, aa, nil, nil, nil, budget, false)
+	v, err = ohrBuild(t, on, aa, nil, nil, nil, budget, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,7 +171,7 @@ func TestRateAdjustedBound(t *testing.T) {
 
 	// A faster on arm gives no adjustment.
 	on, aa = ohrFixedPair(t, setRate("on", func(int) float64 { return 1010 }), nil)
-	v, err = buildOverheadVerdict(on, aa, nil, nil, nil, budget, false)
+	v, err = ohrBuild(t, on, aa, nil, nil, nil, budget, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestTamperedRateShortfallRefuses(t *testing.T) {
 		"missing":  func(m map[string]any) { delete(m["blocks"].([]any)[3].(map[string]any), "on_rate_shortfall_pct") },
 	} {
 		on := ohrWrite(t, ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas, nil), mut)
-		_, err := buildOverheadVerdict(on, aa, nil, nil, nil, 3, false)
+		_, err := ohrBuild(t, on, aa, nil, nil, nil, 3, false)
 		if err == nil || !strings.Contains(err.Error(), "on_rate_shortfall_pct") {
 			t.Errorf("%s: err %v", name, err)
 		}
@@ -197,7 +197,7 @@ func TestTamperedRateShortfallRefuses(t *testing.T) {
 		b := m["blocks"].([]any)[3].(map[string]any)
 		b["on_rate_shortfall_pct"] = b["on_rate_shortfall_pct"].(float64) + 1e-12
 	})
-	if _, err := buildOverheadVerdict(on, aa, nil, nil, nil, 3, false); err != nil {
+	if _, err := ohrBuild(t, on, aa, nil, nil, nil, 3, false); err != nil {
 		t.Errorf("1e-12 difference refused: %v", err)
 	}
 }

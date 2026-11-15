@@ -310,6 +310,8 @@ type reportAnalysis struct {
 	LossFailures    []string         `json:"loss_gate_failures"`
 	Warnings        []string         `json:"warnings"`
 	StealLimitPct   float64          `json:"steal_limit_pct"`
+	// Position is a diagnostic only; see positionDiagnostic.
+	Position *positionDiagnostic `json:"position_diagnostic"`
 }
 
 // Headline series keys.
@@ -493,6 +495,12 @@ func analyzeOverheadReport(in overheadInput, headline string) (reportAnalysis, e
 			a.Excluded = append(a.Excluded, blockExclusion{b.Index, b.Status, b.Reason})
 		}
 	}
+
+	pos, err := positionFor(a.Pairs, labels[0], rep.Blocks)
+	if err != nil {
+		return reportAnalysis{}, fmt.Errorf("%s: position diagnostic: %w", in.Path, err)
+	}
+	a.Position = pos
 
 	col := func(f func(pairRow) float64) []float64 {
 		out := make([]float64, len(a.Pairs))

@@ -60,7 +60,7 @@ func TestPairingCountsEnvironmentalExclusions(t *testing.T) {
 	rep.tally()
 
 	on, aa := ohrWrite(t, rep, nil), ohrWrite(t, ohrReport(overheadAA, "fixed:1000", ohrAADeltas, nil), nil)
-	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, 3, false)
+	v, err := ohrBuild(t, on, aa, nil, nil, nil, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestPairingAgentCausedInvalidIsUnpublishable(t *testing.T) {
 	rep.Blocks[11].Status = blockInvalid
 	rep.tally()
 	on, aa := ohrWrite(t, rep, nil), ohrWrite(t, ohrReport(overheadAA, "fixed:1000", ohrAADeltas, nil), nil)
-	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, 3, false)
+	v, err := ohrBuild(t, on, aa, nil, nil, nil, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,7 +261,7 @@ func TestMissingGateFieldIsHarness(t *testing.T) {
 				delete(arm, key)
 			}
 		})
-		v, err := buildOverheadVerdict(on, ohrWrite(t, aaRep, nil), nil, nil, nil, 3, false)
+		v, err := ohrBuild(t, on, ohrWrite(t, aaRep, nil), nil, nil, nil, 3, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -320,7 +320,7 @@ func ohrClosedVerdict(t *testing.T, mutOn, mutAA func(*overheadReport)) (overhea
 		mutAA(&aa)
 	}
 	co, ca := ohrWrite(t, on, nil), ohrWrite(t, aa, nil)
-	return buildOverheadVerdict(fo, fa, &co, &ca, ohrCal(t, 64), 3, false)
+	return ohrBuild(t, fo, fa, &co, &ca, ohrCal(t, 64), 3, false)
 }
 
 func TestClosedGateConstantsMustBeProtocol(t *testing.T) {
@@ -459,6 +459,9 @@ func TestMinimumValidBlocksPerInput(t *testing.T) {
 		return func(r *overheadReport) {
 			r.Blocks = r.Blocks[:n]
 			r.Requested = n
+			if n%2 == 0 {
+				ohrSetSeed(r, r.Seed) // keep the recorded orders the seed's
+			}
 			r.tally()
 		}
 	}
@@ -473,9 +476,9 @@ func TestMinimumValidBlocksPerInput(t *testing.T) {
 		mutAA func(*overheadReport)
 		ok    bool
 	}{
-		{"on-off 7", trim(7), nil, false},
+		{"on-off 6", trim(6), nil, false},
 		{"on-off 8", trim(8), nil, true},
-		{"aa 7", nil, aa(7), false},
+		{"aa 6", nil, aa(6), false},
 		{"aa 8", nil, aa(8), true},
 	} {
 		v, err := ohrVerdict(t, c.mutOn, c.mutAA, false)
