@@ -236,35 +236,61 @@ func TestPacerNeverDispatchesAheadOfSchedule(t *testing.T) {
 }
 
 func TestPacerCancelMidBacklogReturnsPromptly(t *testing.T) {
-	g := newRateGenerator("unused")
-	c := newFakePacerClock()
-	c.install(g)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	// Run reads the clock once at start and once per wake. Cancel on the wake's
-	// read: a 10-dial backlog has been computed, none sent.
-	c.onNow = func(n int) {
-		if n == 2 {
-			cancel()
-		}
-	}
-	c.at = 10 * time.Millisecond
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		g.Run(ctx, 1000)
-	}()
-	c.send(t)
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after cancel mid-backlog")
-	}
-	if got := attemptsOf(g); got != 0 {
-		t.Errorf("attempts = %d, want 0 (canceled before the backlog was dispatched)", got)
-	}
-	if len(g.PacerSnapshot().Hist) != 0 {
-		t.Errorf("hist = %v, want empty", g.PacerSnapshot().Hist)
+	// Run reads the clock once at start (t0 = base) and once per wake. The
+	// clock moves to 10 ms only after Run has started, so the wake computes a
+	// 10-dial backlog. With cancelOnWake the context is canceled on the wake's
+	// clock read, after the backlog is computed and before any dial is sent.
+	for _, tc := range []struct {
+		name         string
+		cancelOnWake bool
+		want         uint64
+	}{
+		{"control: backlog is dispatched", false, 10},
+		{"canceled: backlog is abandoned", true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newRateGenerator("unused")
+			c := newFakePacerClock()
+			c.install(g)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancelOnWake {
+				c.onNow = func(n int) {
+					if n == 2 {
+						cancel()
+					}
+				}
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				g.Run(ctx, 1000)
+			}()
+			select {
+			case <-c.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Run did not start")
+			}
+			c.mu.Lock()
+			c.at = 10 * time.Millisecond
+			c.mu.Unlock()
+			c.send(t)
+			if !tc.cancelOnWake {
+				c.barrier(t)
+				cancel()
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Run did not return after cancel")
+			}
+			if got := attemptsOf(g); got != tc.want {
+				t.Errorf("attempts = %d, want %d", got, tc.want)
+			}
+			if tc.cancelOnWake && len(g.PacerSnapshot().Hist) != 0 {
+				t.Errorf("hist = %v, want empty", g.PacerSnapshot().Hist)
+			}
+		})
 	}
 }
 
