@@ -6,13 +6,14 @@
 // the daemon's build info and BPF map memory can be read. overhead starts
 // and stops its own daemon and always needs root.
 //
-// Five modes:
+// Six modes:
 //
 //	pathpulse-bench rate-sweep       [flags]
 //	pathpulse-bench cardinality-sweep [flags]
 //	pathpulse-bench reconcile         [flags]
 //	pathpulse-bench overhead          [flags]   (starts its own daemon; needs root)
 //	pathpulse-bench overhead-report   [flags]   (analyzes overhead reports; no root)
+//	pathpulse-bench overhead-summary  [flags]   (combines per-instance verdicts per kernel setup; no root)
 package main
 
 import (
@@ -34,7 +35,7 @@ func main() {
 }
 
 func run(ctx context.Context, args []string) error {
-	const usage = "usage: pathpulse-bench <rate-sweep|cardinality-sweep|reconcile|overhead|overhead-report> [flags]"
+	const usage = "usage: pathpulse-bench <rate-sweep|cardinality-sweep|reconcile|overhead|overhead-report|overhead-summary> [flags]"
 	if len(args) == 0 {
 		return fmt.Errorf(usage)
 	}
@@ -44,6 +45,8 @@ func run(ctx context.Context, args []string) error {
 		return runRateSweepCmd(ctx, args[1:])
 	case "overhead-report":
 		return runOverheadReportCmd(args[1:])
+	case "overhead-summary":
+		return runOverheadSummaryCmd(args[1:])
 	case "overhead":
 		return runOverheadCmd(ctx, args[1:])
 	case "reconcile":

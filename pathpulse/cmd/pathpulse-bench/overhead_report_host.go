@@ -279,6 +279,9 @@ type verdictHost struct {
 	MachineID    string `json:"machine_id"`
 	InstanceID   string `json:"instance_id"`
 	InstanceType string `json:"instance_type"`
+	// LedgerID is the header id of the run ledger the verdict was checked
+	// against; empty when no ledger was given.
+	LedgerID string `json:"ledger_id"`
 
 	KernelRelease              string `json:"kernel_release"`
 	PreemptMode                string `json:"preempt_mode"`

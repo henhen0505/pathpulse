@@ -142,7 +142,7 @@ func TestRunArgumentErrors(t *testing.T) {
 		args    []string
 		wantErr string
 	}{
-		{"no mode", nil, "usage: pathpulse-bench <rate-sweep|cardinality-sweep|reconcile|overhead|overhead-report>"},
+		{"no mode", nil, "usage: pathpulse-bench <rate-sweep|cardinality-sweep|reconcile|overhead|overhead-report|overhead-summary>"},
 		{"unknown mode", []string{"bogus"}, `unknown mode "bogus"`},
 		{"rate-sweep without agent pid", []string{"rate-sweep"}, "--agent-pid is required"},
 		{"rate-sweep negative agent pid", []string{"rate-sweep", "--agent-pid", "-3"}, "--agent-pid is required"},

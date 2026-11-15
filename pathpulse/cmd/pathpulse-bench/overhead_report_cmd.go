@@ -376,6 +376,7 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	if led != nil {
 		rec := ledgerRecord(*led)
 		v.Ledger = &rec
+		v.Host.LedgerID = led.Header.LedgerID
 		v.Unpublishable = append(v.Unpublishable, ledgerFound.Unpublishable...)
 	} else {
 		v.Unpublishable = append(v.Unpublishable, codeLedgerMissing+": no --ledger was given, so no input can be matched to a complete run and no other run of its role can be ruled out")

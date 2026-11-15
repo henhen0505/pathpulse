@@ -381,3 +381,21 @@ func TestRevisionRefusals(t *testing.T) {
 		t.Errorf("closed bench revision: %v", err)
 	}
 }
+
+func TestHostCarriesLedgerID(t *testing.T) {
+	s := newOhrScenario(t, false)
+	s.recordAll()
+	v, err := s.verdict()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Host.LedgerID != s.book.load().Header.LedgerID || !ledgerIDPattern.MatchString(v.Host.LedgerID) {
+		t.Errorf("host.ledger_id = %q, want the ledger header's %q", v.Host.LedgerID, s.book.load().Header.LedgerID)
+	}
+	// Without a ledger the id is empty (and the verdict is unpublishable).
+	fo, fa := ohrFixedPair(t, nil, nil)
+	v, err = buildOverheadVerdict(fo, fa, nil, nil, nil, nil, nil, 3, false)
+	if err != nil || v.Host.LedgerID != "" {
+		t.Errorf("no ledger: %v host.ledger_id = %q", err, v.Host.LedgerID)
+	}
+}
