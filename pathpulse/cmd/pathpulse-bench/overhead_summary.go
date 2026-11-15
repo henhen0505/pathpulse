@@ -334,7 +334,7 @@ func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []
 			!isFinite(v.CPUDelta.OnOff.Headline.Stats.CILow) || !isFinite(v.CPUDelta.OnOff.Headline.Stats.CIHigh) || !isFinite(v.CPUDelta.AAPrecision.HalfWidth) {
 			r.add("%s: a CPU headline value is not finite", in.Path)
 		}
-		if !v.CPUDelta.Publishable || !v.Memory.Publishable || !v.Loss.Publishable {
+		if v.Publishable && (!v.CPUDelta.Publishable || !v.Memory.Publishable || !v.Loss.Publishable) {
 			r.add("%s: publishable is true but a section says otherwise (cpu %v, memory %v, loss %v)", in.Path, v.CPUDelta.Publishable, v.Memory.Publishable, v.Loss.Publishable)
 		}
 		if (v.Host.Closed != nil) != (v.Throughput != nil) {

@@ -218,6 +218,19 @@ func TestSummaryVerdictRefusals(t *testing.T) {
 	}
 }
 
+// An unpublishable verdict whose sections are unpublishable too is refused
+// once, as unpublishable, not also as "publishable is true".
+func TestSummaryUnpublishableNotReportedAsPublishable(t *testing.T) {
+	f := newSumFixture(t, false)
+	f.ins[0].V.Publishable = false
+	f.ins[0].V.Loss.Publishable = false
+	for _, r := range f.refusals() {
+		if strings.Contains(r, "a section says otherwise") {
+			t.Errorf("unpublishable verdict also refused as publishable: %s", r)
+		}
+	}
+}
+
 func TestSummaryIdenticalAcrossAll(t *testing.T) {
 	// Each mutation is applied to one verdict of setup B and must be caught
 	// against the first verdict.
