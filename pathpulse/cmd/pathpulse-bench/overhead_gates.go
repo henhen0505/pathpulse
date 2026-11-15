@@ -121,7 +121,13 @@ func (cfg overheadConfig) gates() gateConstants {
 // errors are what calibration measures, so those two limits are set beyond
 // anything reachable; the arm's other checks and the steal limit still apply.
 func (cfg overheadConfig) calibrateGates() gateConstants {
-	g := cfg.gates()
+	return relaxCalibrateGates(cfg.gates())
+}
+
+// relaxCalibrateGates sets the two limits calibration measures beyond anything
+// reachable. The report applies it to the protocol constants when it judges a
+// calibration run.
+func relaxCalibrateGates(g gateConstants) gateConstants {
 	g.ClosedMaxIdlePct = 101
 	g.ClosedMaxConnectErrFrac = 1
 	return g

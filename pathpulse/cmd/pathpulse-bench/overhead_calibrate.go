@@ -127,12 +127,27 @@ func summarizeWorkers(workers []int, runs []calibrateRun) []calibrateWorker {
 	return out
 }
 
+// recommendLimits are the limits a worker count must meet to be recommended:
+// mean idle strictly below MaxIdlePct and a mean connect-error fraction of at
+// most MaxConnectErrFrac. Collection and the report's recomputation share
+// recommendWorkers and pass their own limits.
+type recommendLimits struct {
+	MaxIdlePct        float64
+	MaxConnectErrFrac float64
+}
+
+// protocolRecommendLimits are the limits a published run's closed W must meet.
+func protocolRecommendLimits() recommendLimits {
+	return recommendLimits{MaxIdlePct: protocolClosedMaxIdlePct, MaxConnectErrFrac: protocolClosedMaxConnectErrFrac}
+}
+
 // recommendWorkers picks the smallest W whose throughput is within
-// recommendThroughputTol of the best across the list, with idle below maxIdle
-// and no dial errors. A W with fewer than minCalibrationPasses valid runs is
-// skipped and cannot be the best. perWorker is in ascending W. It returns nil
-// and the reason when none qualifies.
-func recommendWorkers(perWorker []calibrateWorker, maxIdle float64) (*int, string) {
+// recommendThroughputTol of the best across the list, with idle below
+// lim.MaxIdlePct and a connect-error fraction of at most lim.MaxConnectErrFrac.
+// A W with fewer than minCalibrationPasses valid runs is skipped and cannot be
+// the best. perWorker is in ascending W. It returns nil and the reason when
+// none qualifies, and one note per W saying whether it qualifies and why not.
+func recommendWorkers(perWorker []calibrateWorker, lim recommendLimits) (*int, string, []string) {
 	tolPct := 100 * recommendThroughputTol
 	best, bestW := 0.0, 0
 	for _, s := range perWorker {
@@ -141,30 +156,48 @@ func recommendWorkers(perWorker []calibrateWorker, maxIdle float64) (*int, strin
 		}
 	}
 	if bestW == 0 {
-		return nil, fmt.Sprintf("no worker count had at least %d valid runs with successes", minCalibrationPasses)
+		notes := make([]string, len(perWorker))
+		for i, s := range perWorker {
+			notes[i] = fmt.Sprintf("W=%d: %d valid runs, need %d", s.Workers, s.RunsValid, minCalibrationPasses)
+		}
+		return nil, fmt.Sprintf("no worker count had at least %d valid runs with successes", minCalibrationPasses), notes
 	}
-	var why []string
+	var chosen *int
+	var chosenIdle float64
+	var notes, why []string
 	for _, s := range perWorker {
+		var n string
 		switch {
 		case s.RunsValid < minCalibrationPasses || s.SuccessesPerSec == nil:
-			why = append(why, fmt.Sprintf("W=%d: %d valid runs, need %d", s.Workers, s.RunsValid, minCalibrationPasses))
+			n = fmt.Sprintf("W=%d: %d valid runs, need %d", s.Workers, s.RunsValid, minCalibrationPasses)
 		case *s.SuccessesPerSec < (1-recommendThroughputTol)*best:
-			why = append(why, fmt.Sprintf("W=%d: %.0f/s is more than %g%% below the best %.0f/s", s.Workers, *s.SuccessesPerSec, tolPct, best))
-		case *s.IdlePct >= maxIdle:
-			why = append(why, fmt.Sprintf("W=%d: idle %.1f%% is not below --max-idle-pct %v", s.Workers, *s.IdlePct, maxIdle))
-		case *s.ConnectErrFrac > 0:
-			why = append(why, fmt.Sprintf("W=%d: dial errors %.2f%%", s.Workers, 100**s.ConnectErrFrac))
+			n = fmt.Sprintf("W=%d: %.0f/s is more than %g%% below the best %.0f/s", s.Workers, *s.SuccessesPerSec, tolPct, best)
+		case !(*s.IdlePct < lim.MaxIdlePct):
+			n = fmt.Sprintf("W=%d: idle %.1f%% is not below the idle limit %v", s.Workers, *s.IdlePct, lim.MaxIdlePct)
+		case *s.ConnectErrFrac > lim.MaxConnectErrFrac:
+			n = fmt.Sprintf("W=%d: dial errors %.2f%% exceed the limit %g%%", s.Workers, 100**s.ConnectErrFrac, 100*lim.MaxConnectErrFrac)
 		default:
-			w := s.Workers
-			return &w, fmt.Sprintf("smallest W within %g%% of the best %.0f/s (W=%d) with idle %.1f%% below %v and no dial errors", tolPct, best, bestW, *s.IdlePct, maxIdle)
+			notes = append(notes, fmt.Sprintf("W=%d: qualifies", s.Workers))
+			if chosen == nil {
+				w := s.Workers
+				chosen, chosenIdle = &w, *s.IdlePct
+			}
+			continue
 		}
+		notes = append(notes, n)
+		why = append(why, n)
 	}
-	return nil, fmt.Sprintf("no W qualifies (best %.0f/s at W=%d); %s", best, bestW, strings.Join(why, "; "))
+	if chosen != nil {
+		return chosen, fmt.Sprintf("smallest W within %g%% of the best %.0f/s (W=%d) with idle %.1f%% below %v and dial errors within %g%%", tolPct, best, bestW, chosenIdle, lim.MaxIdlePct, 100*lim.MaxConnectErrFrac), notes
+	}
+	return nil, fmt.Sprintf("no W qualifies (best %.0f/s at W=%d); %s", best, bestW, strings.Join(why, "; ")), notes
 }
 
 func (r *calibrateReport) refresh() {
 	r.PerWorker = summarizeWorkers(r.WorkerList, r.Runs)
-	r.RecommendedW, r.RecommendedReason = recommendWorkers(r.PerWorker, r.MaxIdlePct)
+	// Collection keeps its recorded idle limit and the protocol's dial-error
+	// limit: any dial error in the valid runs disqualifies a W.
+	r.RecommendedW, r.RecommendedReason, _ = recommendWorkers(r.PerWorker, recommendLimits{MaxIdlePct: r.MaxIdlePct, MaxConnectErrFrac: protocolClosedMaxConnectErrFrac})
 }
 
 // runCalibrate runs cfg.Blocks passes over cfg.Workers, checkpointing after

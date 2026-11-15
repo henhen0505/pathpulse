@@ -270,8 +270,9 @@ type blockMemory struct {
 	BPFMemSource string `json:"bpf_kernel_mem_source"`
 }
 
-// memoryTargetBytes is the PROJECT_SCOPE agent memory target, 75 MiB.
-const memoryTargetBytes = 75 << 20
+// memoryTargetBytes is the PROJECT_SCOPE agent memory budget: a maximum VmHWM
+// must be strictly below it.
+const memoryTargetBytes = scopeMemoryMiB << 20
 
 // memorySummary is the maximum over the used blocks' fresh daemons; the
 // target is judged on the maximum VmHWM, never a median.
@@ -448,7 +449,7 @@ func memoryFor(blocks []overheadBlock) *memorySummary {
 	}
 	slices.Sort(m.BPFMemSources)
 	m.Blocks = len(m.PerBlock)
-	m.HWMWithinTarget = m.MaxVmHWMBytes <= memoryTargetBytes
+	m.HWMWithinTarget = m.MaxVmHWMBytes < memoryTargetBytes
 	return m
 }
 

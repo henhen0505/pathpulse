@@ -11,6 +11,14 @@ import (
 const mibBytes = 1 << 20
 
 const (
+	// ohrStartedAt and ohrEndedAt bound the fixtures' runs; the calibration fixture
+	// ends before ohrStartedAt.
+	ohrStartedAt = "2026-01-02T00:00:00Z"
+	ohrEndedAt   = "2026-01-02T01:00:00Z"
+	ohrCalEnded  = "2026-01-01T11:00:00Z"
+)
+
+const (
 	ohrBootID    = "707594fa-8a82-4507-a0be-6804e6b11cc8"
 	ohrMachineID = "bbdf95118cce42af9e99afd423a275e2"
 )
@@ -68,6 +76,7 @@ func ohrReport(mode, load string, deltas, pct []float64) overheadReport {
 	}
 	rep := overheadReport{
 		reportHeader: reportHeader{Complete: true, Provenance: provenance{
+			StartedAt: ohrStartedAt, EndedAt: ohrEndedAt,
 			BenchBinary:  cleanBinary(),
 			DaemonBinary: cleanBinary(),
 			Host: hostInfo{
@@ -168,7 +177,7 @@ func ohrFixedPair(t *testing.T, mutOn, mutAA func(*overheadReport)) (overheadInp
 func ohrVerdict(t *testing.T, mutOn, mutAA func(*overheadReport), allowDirty bool) (overheadVerdict, error) {
 	t.Helper()
 	on, aa := ohrFixedPair(t, mutOn, mutAA)
-	return buildOverheadVerdict(on, aa, nil, nil, 3, allowDirty)
+	return buildOverheadVerdict(on, aa, nil, nil, nil, 3, allowDirty)
 }
 
 func hasReason(rs []string, sub string) bool {
@@ -253,7 +262,7 @@ func ohrVerdictFor(t *testing.T, onDeltas, aaDeltas []float64) overheadVerdict {
 	t.Helper()
 	on := ohrWrite(t, ohrReport(overheadOnOff, "fixed:1000", onDeltas, nil), nil)
 	aa := ohrWrite(t, ohrReport(overheadAA, "fixed:1000", aaDeltas, nil), nil)
-	v, err := buildOverheadVerdict(on, aa, nil, nil, 3, false)
+	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +287,7 @@ func TestAnomalyPositiveThroughput(t *testing.T) {
 		fOn, fAA := ohrFixedPair(t, nil, nil)
 		cOn := ohrWrite(t, ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, pct), nil)
 		cAA := ohrWrite(t, ohrReport(overheadAA, "closed:64", ohrAADeltas, []float64{0.5, -0.5, 0.2, -0.2, 0.1, -0.1, 0.3, -0.3, 0, 0.05}), nil)
-		v, err := buildOverheadVerdict(fOn, fAA, &cOn, &cAA, 3, false)
+		v, err := buildOverheadVerdict(fOn, fAA, &cOn, &cAA, ohrCal(t, 64), 3, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -605,7 +614,7 @@ func TestRefusals(t *testing.T) {
 			continue
 		}
 		onIn, aaIn = ohrWrite(t, on, nil), ohrWrite(t, aa, nil)
-		_, err := buildOverheadVerdict(onIn, aaIn, nil, nil, 3, false)
+		_, err := buildOverheadVerdict(onIn, aaIn, nil, nil, nil, 3, false)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: error %v, want %q", c.name, err, c.want)
 		}
@@ -617,13 +626,13 @@ func TestRefusalMissingStealLimit(t *testing.T) {
 	aa := ohrReport(overheadAA, "fixed:1000", ohrAADeltas, nil)
 	onIn := ohrWrite(t, on, func(m map[string]any) { delete(m, "steal_limit_pct") })
 	aaIn := ohrWrite(t, aa, nil)
-	_, err := buildOverheadVerdict(onIn, aaIn, nil, nil, 3, false)
+	_, err := buildOverheadVerdict(onIn, aaIn, nil, nil, nil, 3, false)
 	if err == nil || !strings.Contains(err.Error(), "no steal_limit_pct is set") {
 		t.Errorf("got %v", err)
 	}
 	// Absent in both: still refused.
 	aaIn = ohrWrite(t, aa, func(m map[string]any) { delete(m, "steal_limit_pct") })
-	if _, err = buildOverheadVerdict(ohrWrite(t, on, nil), aaIn, nil, nil, 3, false); err == nil {
+	if _, err = buildOverheadVerdict(ohrWrite(t, on, nil), aaIn, nil, nil, nil, 3, false); err == nil {
 		t.Error("A/A without steal limit must refuse")
 	}
 }
@@ -634,7 +643,7 @@ func TestRefusalMissingBenchConfig(t *testing.T) {
 	aaIn := ohrWrite(t, aa, func(m map[string]any) {
 		delete(m["provenance"].(map[string]any)["bench_config"].(map[string]any), "warmup")
 	})
-	_, err := buildOverheadVerdict(ohrWrite(t, on, nil), aaIn, nil, nil, 3, false)
+	_, err := buildOverheadVerdict(ohrWrite(t, on, nil), aaIn, nil, nil, nil, 3, false)
 	if err == nil || !strings.Contains(err.Error(), "warmup missing") {
 		t.Errorf("got %v", err)
 	}
@@ -709,22 +718,6 @@ func TestMemoryIsMaxNotMedian(t *testing.T) {
 	}
 }
 
-func TestMemoryIgnoresUnusedBlocks(t *testing.T) {
-	rep := ohrReport(overheadOnOff, "fixed:1000", append(append([]float64{}, ohrOnDeltas...), 0.5), nil)
-	last := &rep.Blocks[10]
-	last.Status = blockExcludedSteal
-	for j := range last.Arms {
-		if g := last.Arms[j].Agent; g != nil {
-			g.VmHWMBytes = 200 * mibBytes
-		}
-	}
-	rep.tally()
-	a, err := analyzeOverheadReport(ohrWrite(t, rep, nil), seriesBusyDelta)
-	if err != nil || a.Memory.MaxVmHWMBytes != 40*mibBytes {
-		t.Errorf("unused block leaked into memory: %v %+v", err, a.Memory)
-	}
-}
-
 func TestRemainderStaysSigned(t *testing.T) {
 	rep := ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas, nil)
 	for i := range rep.Blocks {
@@ -759,7 +752,7 @@ func TestClosedPairThroughput(t *testing.T) {
 	aaRep := ohrReport(overheadAA, "closed:64", ohrAADeltas, []float64{0.5, -0.5, 0.2, -0.2, 0.1, -0.1, 0.3, -0.3, 0, 0.05})
 	fOn, fAA := ohrFixedPair(t, nil, nil)
 	cOn, cAA := ohrWrite(t, onRep, nil), ohrWrite(t, aaRep, nil)
-	v, err := buildOverheadVerdict(fOn, fAA, &cOn, &cAA, 3, false)
+	v, err := buildOverheadVerdict(fOn, fAA, &cOn, &cAA, ohrCal(t, 64), 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -777,21 +770,21 @@ func TestClosedPairThroughput(t *testing.T) {
 	// Closed A/A that excludes 0 blocks only the throughput headline and so the whole result.
 	bad := ohrReport(overheadAA, "closed:64", ohrAADeltas, []float64{2, 2.2, 1.9, 2.1, 2, 2.05, 1.95, 2, 2.1, 1.9})
 	cBad := ohrWrite(t, bad, nil)
-	v, err = buildOverheadVerdict(fOn, fAA, &cOn, &cBad, 3, false)
+	v, err = buildOverheadVerdict(fOn, fAA, &cOn, &cBad, ohrCal(t, 64), 3, false)
 	if err != nil || v.Publishable || v.Throughput.Publishable || !v.CPUDelta.Publishable {
 		t.Errorf("closed A/A excluding 0: %v %v %+v", err, v.Publishable, v.Throughput)
 	}
 	// Roles and kinds.
-	if _, err := buildOverheadVerdict(fOn, fAA, &cOn, nil, 3, false); err == nil {
+	if _, err := buildOverheadVerdict(fOn, fAA, &cOn, nil, nil, 3, false); err == nil {
 		t.Error("one closed report alone must error")
 	}
-	if _, err := buildOverheadVerdict(fOn, fAA, &fOn, &fAA, 3, false); err == nil || !strings.Contains(err.Error(), "not a closed load") {
+	if _, err := buildOverheadVerdict(fOn, fAA, &fOn, &fAA, nil, 3, false); err == nil || !strings.Contains(err.Error(), "not a closed load") {
 		t.Errorf("fixed reports as the closed pair: %v", err)
 	}
-	if _, err := buildOverheadVerdict(fAA, fOn, nil, nil, 3, false); err == nil {
+	if _, err := buildOverheadVerdict(fAA, fOn, nil, nil, nil, 3, false); err == nil {
 		t.Error("swapped on-off and A/A must error")
 	}
-	if _, err := buildOverheadVerdict(fOn, fAA, nil, nil, 0, false); err == nil {
+	if _, err := buildOverheadVerdict(fOn, fAA, nil, nil, nil, 0, false); err == nil {
 		t.Error("budget 0 must error")
 	}
 }

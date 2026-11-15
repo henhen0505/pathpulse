@@ -420,14 +420,14 @@ func TestRecommendWorkers(t *testing.T) {
 		{"just over 2 percent below does not", []calibrateWorker{w(1, 9799, 1, 0), w(2, 10000, 1, 0)}, 2, ""},
 		{"idle too high skips to larger", []calibrateWorker{w(1, 10000, 30, 0), w(2, 10000, 3, 0)}, 2, ""},
 		{"errors disqualify", []calibrateWorker{w(1, 10000, 1, 0.001), w(2, 9990, 1, 0)}, 2, ""},
-		{"none idle", []calibrateWorker{w(1, 10000, 30, 0), w(2, 10000, 20, 0)}, 0, "not below --max-idle-pct"},
+		{"none idle", []calibrateWorker{w(1, 10000, 30, 0), w(2, 10000, 20, 0)}, 0, "not below the idle limit"},
 		{"none errors", []calibrateWorker{w(1, 10000, 1, 0.5), w(2, 10000, 1, 0.5)}, 0, "dial errors"},
 		{"no valid runs", []calibrateWorker{{Workers: 1}, {Workers: 2}}, 0, "no worker count had at least 3 valid runs"},
 		{"one without a valid run", []calibrateWorker{{Workers: 1, RunsInvalid: 1}, w(2, 10000, 1, 0)}, 2, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, reason := recommendWorkers(tt.in, 5)
+			got, reason, _ := recommendWorkers(tt.in, recommendLimits{MaxIdlePct: 5})
 			if tt.want == 0 {
 				if got != nil {
 					t.Fatalf("recommended %d, want none", *got)
@@ -601,11 +601,11 @@ func TestCalibrateCancelWritesFailedPartial(t *testing.T) {
 func TestRecommendWorkersSkipsThinW(t *testing.T) {
 	thin := calibrateWorker{Workers: 1, RunsValid: minCalibrationPasses - 1, SuccessesPerSec: f64(20000), IdlePct: f64(0.5), ConnectErrFrac: f64(0)}
 	ok := calibrateWorker{Workers: 2, RunsValid: minCalibrationPasses, SuccessesPerSec: f64(10000), IdlePct: f64(0.5), ConnectErrFrac: f64(0)}
-	got, reason := recommendWorkers([]calibrateWorker{thin, ok}, 5)
+	got, reason, _ := recommendWorkers([]calibrateWorker{thin, ok}, recommendLimits{MaxIdlePct: 5})
 	if got == nil || *got != 2 || !strings.Contains(reason, "(W=2)") {
 		t.Fatalf("recommended %v (%s), want W=2 judged against its own best", got, reason)
 	}
-	got, reason = recommendWorkers([]calibrateWorker{thin}, 5)
+	got, reason, _ = recommendWorkers([]calibrateWorker{thin}, recommendLimits{MaxIdlePct: 5})
 	if got != nil || !strings.Contains(reason, "at least 3 valid runs") {
 		t.Errorf("only a thin W: recommended %v (%s)", got, reason)
 	}
@@ -623,5 +623,28 @@ func TestCalibrateBlocksDefaultsToThree(t *testing.T) {
 	}
 	if got := effectiveBlocks(overheadOnOff, false, 10); got != 10 {
 		t.Errorf("on-off default = %d, want 10", got)
+	}
+}
+
+// The recommendation's limits are parameters: a looser dial-error limit lets a
+// W with a small error fraction qualify, and every W gets a note.
+func TestRecommendWorkersLimitsAndNotes(t *testing.T) {
+	w := func(n int, succ, idle, errs float64) calibrateWorker {
+		return calibrateWorker{Workers: n, RunsValid: minCalibrationPasses, SuccessesPerSec: f64(succ), IdlePct: f64(idle), ConnectErrFrac: f64(errs)}
+	}
+	in := []calibrateWorker{w(1, 10000, 0.5, 0.001), w(2, 10000, 3, 0)}
+	if got, _, _ := recommendWorkers(in, recommendLimits{MaxIdlePct: 5, MaxConnectErrFrac: 0}); got == nil || *got != 2 {
+		t.Errorf("limit 0 recommended %v, want W=2", got)
+	}
+	got, _, notes := recommendWorkers(in, recommendLimits{MaxIdlePct: 5, MaxConnectErrFrac: 0.01})
+	if got == nil || *got != 1 {
+		t.Errorf("limit 0.01 recommended %v, want W=1", got)
+	}
+	if len(notes) != 2 || !strings.Contains(notes[0], "W=1: qualifies") || !strings.Contains(notes[1], "W=2: qualifies") {
+		t.Errorf("notes %q", notes)
+	}
+	_, _, notes = recommendWorkers(in, protocolRecommendLimits())
+	if len(notes) != 2 || !strings.Contains(notes[0], "dial errors") || !strings.Contains(notes[1], "idle 3.0%") {
+		t.Errorf("protocol notes %q", notes)
 	}
 }

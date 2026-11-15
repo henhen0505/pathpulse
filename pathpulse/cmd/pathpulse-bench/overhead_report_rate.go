@@ -15,6 +15,8 @@ import (
 const (
 	scopeFixedLoad = "fixed:1000"
 	scopeBudgetPct = 3.0
+	// scopeMemoryMiB is the agent memory budget: less than this many MiB of RSS.
+	scopeMemoryMiB = 75
 )
 
 // Unpublishable reason codes owned by this file.

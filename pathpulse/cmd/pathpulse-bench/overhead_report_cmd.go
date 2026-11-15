@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"time"
 )
@@ -186,15 +187,18 @@ type overheadVerdict struct {
 	Unpublishable []string `json:"unpublishable_reasons"`
 	// Inputs hash exactly the bytes parsed; Ledger is the run ledger's record,
 	// set when the ledger check lands.
-	Inputs        []inputRecord   `json:"inputs"`
-	Ledger        *inputRecord    `json:"ledger,omitempty"`
-	Host          verdictHost     `json:"host"`
-	AllowDirty    bool            `json:"allow_dirty"`
-	DirtyFindings []string        `json:"dirty_findings_waived"`
-	BudgetPct     float64         `json:"budget_pct"`
-	Methods       statsMethods    `json:"statistics"`
-	CPUDelta      headlineResult  `json:"cpu_delta_at_fixed_load"`
-	Throughput    *headlineResult `json:"throughput_delta_at_saturation,omitempty"`
+	Inputs []inputRecord `json:"inputs"`
+	Ledger *inputRecord  `json:"ledger,omitempty"`
+	Host   verdictHost   `json:"host"`
+	// Calibration is the recomputed closed-W recommendation; set with closed reports.
+	Calibration   *calibrationVerdict `json:"calibration,omitempty"`
+	Memory        memoryVerdict       `json:"memory"`
+	AllowDirty    bool                `json:"allow_dirty"`
+	DirtyFindings []string            `json:"dirty_findings_waived"`
+	BudgetPct     float64             `json:"budget_pct"`
+	Methods       statsMethods        `json:"statistics"`
+	CPUDelta      headlineResult      `json:"cpu_delta_at_fixed_load"`
+	Throughput    *headlineResult     `json:"throughput_delta_at_saturation,omitempty"`
 }
 
 // gateReasons lists why a headline is not publishable, given the on-off and
@@ -237,8 +241,9 @@ func checkPair(onoff, aa overheadInput, kind string) error {
 }
 
 // buildOverheadVerdict refuses, analyzes and judges. closedOnOff and closedAA
-// are both nil or both set.
-func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, budget float64, allowDirty bool) (overheadVerdict, error) {
+// are both nil or both set. cal is the calibrate report; closed reports without
+// one are unpublishable, and one without closed reports is refused.
+func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, cal *calibrationInput, budget float64, allowDirty bool) (overheadVerdict, error) {
 	if math.IsNaN(budget) || math.IsInf(budget, 0) || budget <= 0 {
 		return overheadVerdict{}, fmt.Errorf("--budget-pct %v must be positive", budget)
 	}
@@ -252,6 +257,9 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		if err := checkPair(*closedOnOff, *closedAA, loadClosed); err != nil {
 			return overheadVerdict{}, err
 		}
+	}
+	if cal != nil && closedOnOff == nil {
+		return overheadVerdict{}, errors.New("--calibration fixes the closed W and is only used with --closed-onoff and --closed-aa")
 	}
 
 	// Every block is gated again here, so the analysis pairs the recomputed
@@ -276,7 +284,22 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		ins = append(ins, roleInput{roleClosedOnOff, *closedOnOff}, roleInput{roleClosedAA, *closedAA})
 	}
 
+	// The calibration joins the identity, revision and machine checks as one more
+	// input; its own gates are compared to nothing.
+	all := ins
+	var calDirty []string
+	if cal != nil {
+		all = append(slices.Clone(ins), roleInput{roleCalibration, cal.asOverheadInput()})
+		calDirty = binaryProblems("bench binary", cal.Rep.Provenance.BenchBinary)
+	}
+
 	refusals, dirty := regateRefusals, []string(nil)
+	if cal != nil {
+		refusals = append(refusals, calibrationRefusals(*cal, []overheadInput{*closedOnOff, *closedAA})...)
+		for _, r := range calDirty {
+			dirty = append(dirty, cal.Path+": "+r)
+		}
+	}
 	for _, p := range pairs {
 		for _, in := range p {
 			h, d := inputRefusals(in)
@@ -293,8 +316,8 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 	rate, rateRefusals := rateAdjustmentFor(fixedOnOff)
 	refusals = append(refusals, rateRefusals...)
-	refusals = append(refusals, identityRefusals(ins)...)
-	refusals = append(refusals, revisionRefusals(ins)...)
+	refusals = append(refusals, identityRefusals(all)...)
+	refusals = append(refusals, revisionRefusals(all)...)
 	if !allowDirty {
 		refusals = append(refusals, dirty...)
 	}
@@ -313,15 +336,20 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 			PValue:    fmt.Sprintf("exact two-sided sign-flip randomization test on |sum of differences|, all 2^n sign patterns, n <= %d (more valid blocks is an error)", maxSignFlipN),
 			Pairing:   "the two arms of each valid block; excluded and invalid blocks are counted and listed, never used",
 		},
-		Unpublishable: append(append(machineIDUnpublishable(ins), regateUnpublishable...), scopeUnpublishable(fixedOnOff.Rep.Load, budget)...),
+		Unpublishable: append(append(machineIDUnpublishable(all), regateUnpublishable...), scopeUnpublishable(fixedOnOff.Rep.Load, budget)...),
 		Host:          buildHost(fixedOnOff, closedOnOff, budget),
 	}
 	if v.Unpublishable == nil {
 		v.Unpublishable = []string{}
 	}
-	for _, r := range ins {
+	for _, r := range all {
 		v.Inputs = append(v.Inputs, recordInput(r.Role, r.In))
 	}
+	onoffs := []roleInput{ins[0]}
+	if closedOnOff != nil {
+		onoffs = append(onoffs, roleInput{roleClosedOnOff, *closedOnOff})
+	}
+	v.Memory = memoryVerdictFor(onoffs)
 	if allowDirty {
 		v.DirtyFindings = dirty
 		v.Unpublishable = append(v.Unpublishable, "--allow-dirty was given: local testing only, never publishable")
@@ -369,6 +397,13 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		}
 		tp.VerdictCode, tp.VerdictText = throughputVerdict(on.Headline.Stats)
 		fillHeadline(&tp)
+		closedW := v.Host.Closed.ClosedW
+		if cal != nil {
+			cv := buildCalibrationVerdict(*cal, closedW)
+			v.Calibration = &cv
+		}
+		tp.Unpublishable = append(tp.Unpublishable, calibrationReasons(v.Calibration, closedW)...)
+		tp.Publishable = len(tp.Unpublishable) == 0
 		if tp.VerdictCode == verdictAnomalyPositiveTput {
 			tp.Unpublishable = append(tp.Unpublishable, fmt.Sprintf("%s: %s", reasonAnomalyPositiveTP, tp.VerdictText))
 			tp.Publishable = false
@@ -376,7 +411,7 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		v.Throughput = &tp
 	}
 
-	v.Publishable = len(v.Unpublishable) == 0 && len(v.CPUDelta.Unpublishable) == 0 &&
+	v.Publishable = len(v.Unpublishable) == 0 && len(v.CPUDelta.Unpublishable) == 0 && v.Memory.Publishable &&
 		(v.Throughput == nil || len(v.Throughput.Unpublishable) == 0)
 	return v, nil
 }
@@ -415,11 +450,27 @@ func (v overheadVerdict) summary() string {
 		p("\n%s: not analyzed (no closed-load reports given)\n", "Throughput delta at saturation (closed load)")
 	}
 
+	p("\nMemory verdict: %s", v.Memory.VerdictText)
+	for _, n := range v.Memory.Notes {
+		p(" (%s)", n)
+	}
+	p("\n")
+	if c := v.Calibration; c != nil {
+		if c.RecomputedW != nil {
+			p("Calibration %s: recomputed W=%d (closed W used %d): %s\n", c.Input.Path, *c.RecomputedW, c.ClosedW, c.Reason)
+		} else {
+			p("Calibration %s: no W qualifies (closed W used %d): %s\n", c.Input.Path, c.ClosedW, c.Reason)
+		}
+	}
+
 	p("\nPUBLISHABLE: %v\n", v.Publishable)
 	if !v.Publishable {
 		p("*** NOT PUBLISHABLE ***\n")
 		for _, r := range v.Unpublishable {
 			p("  - %s\n", r)
+		}
+		for _, r := range v.Memory.Unpublishable {
+			p("  - [memory] %s\n", r)
 		}
 		for _, h := range v.headlines() {
 			for _, r := range h.Unpublishable {
@@ -520,10 +571,11 @@ func runOverheadReportCmd(args []string) error {
 	aa := flags.String("aa", "", "fixed-load A/A overhead report (required)")
 	closedOnOff := flags.String("closed-onoff", "", "closed-load on-off overhead report")
 	closedAA := flags.String("closed-aa", "", "closed-load A/A overhead report")
+	calibration := flags.String("calibration", "", "calibrate report that fixed the closed W (required with closed-load reports)")
 	budget := flags.Float64("budget-pct", 3, "CPU budget, percent of one CPU")
 	allowDirty := flags.Bool("allow-dirty", false, "accept unstamped or modified builds for local testing; the output is then never publishable")
 	out := flags.String("out", "", "output verdict JSON path (required)")
-	const usage = "usage: pathpulse-bench overhead-report --onoff fixed.json --aa fixed-aa.json [--closed-onoff closed.json --closed-aa closed-aa.json] [--budget-pct 3] [--allow-dirty] --out verdict.json"
+	const usage = "usage: pathpulse-bench overhead-report --onoff fixed.json --aa fixed-aa.json [--closed-onoff closed.json --closed-aa closed-aa.json --calibration cal.json] [--budget-pct 3] [--allow-dirty] --out verdict.json"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -557,7 +609,15 @@ func runOverheadReportCmd(args []string) error {
 		}
 		co, ca = &x, &y
 	}
-	v, err := buildOverheadVerdict(fo, fa, co, ca, *budget, *allowDirty)
+	var cal *calibrationInput
+	if *calibration != "" {
+		c, err := loadCalibrationInput(*calibration)
+		if err != nil {
+			return err
+		}
+		cal = &c
+	}
+	v, err := buildOverheadVerdict(fo, fa, co, ca, cal, *budget, *allowDirty)
 	if err != nil {
 		return err
 	}

@@ -68,7 +68,8 @@ func TestInputHashes(t *testing.T) {
 	fo, fa := ohrFixedPair(t, nil, nil)
 	co := ohrWrite(t, ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, make([]float64, 10)), nil)
 	ca := ohrWrite(t, ohrReport(overheadAA, "closed:64", ohrAADeltas, make([]float64, 10)), nil)
-	v, err := buildOverheadVerdict(fo, fa, &co, &ca, 3, false)
+	cal := ohrCal(t, 64)
+	v, err := buildOverheadVerdict(fo, fa, &co, &ca, cal, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,6 +80,10 @@ func TestInputHashes(t *testing.T) {
 		role string
 		in   overheadInput
 	}{{roleFixedOnOff, fo}, {roleFixedAA, fa}, {roleClosedOnOff, co}, {roleClosedAA, ca}}
+	want = append(want, struct {
+		role string
+		in   overheadInput
+	}{roleCalibration, cal.asOverheadInput()})
 	if len(v.Inputs) != len(want) {
 		t.Fatalf("inputs %+v", v.Inputs)
 	}
@@ -114,7 +119,7 @@ func TestHostBlock(t *testing.T) {
 		m["max_idle_pct"] = 1.0
 		m["max_connect_error_frac"] = 0.0
 	})
-	v, err := buildOverheadVerdict(fo, fa, &co, &ca, 3, false)
+	v, err := buildOverheadVerdict(fo, fa, &co, &ca, ohrCal(t, 64), 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -280,7 +285,7 @@ func TestIdentityRefusals(t *testing.T) {
 	other(&on)
 	co := ohrWrite(t, on, nil)
 	ca := ohrWrite(t, ohrReport(overheadAA, "closed:64", ohrAADeltas, make([]float64, 10)), nil)
-	if _, err := buildOverheadVerdict(fo, fa, &co, &ca, 3, true); err == nil || !strings.Contains(err.Error(), "different boots") {
+	if _, err := buildOverheadVerdict(fo, fa, &co, &ca, ohrCal(t, 64), 3, true); err == nil || !strings.Contains(err.Error(), "different boots") {
 		t.Errorf("closed report from another boot: %v", err)
 	}
 }
@@ -355,7 +360,7 @@ func TestRevisionRefusals(t *testing.T) {
 		on.Provenance.DaemonBinary = c.b
 		eachOnArm(&on, func(a *onArmResult) { a.Build = c.b })
 		co := ohrWrite(t, on, nil)
-		if _, err := buildOverheadVerdict(fo, fa, &co, &ca, 3, true); err == nil || !strings.Contains(err.Error(), c.want) {
+		if _, err := buildOverheadVerdict(fo, fa, &co, &ca, ohrCal(t, 64), 3, true); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("closed daemon %s: error %v, want %q", c.name, err, c.want)
 		}
 	}
@@ -363,7 +368,7 @@ func TestRevisionRefusals(t *testing.T) {
 	cOn := ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, make([]float64, 10))
 	cOn.Provenance.BenchBinary = bin("def456", "go1.27.1")
 	co := ohrWrite(t, cOn, nil)
-	if _, err := buildOverheadVerdict(fo, fa, &co, &ca, 3, true); err == nil || !strings.Contains(err.Error(), "bench_binary.vcs.revision") {
+	if _, err := buildOverheadVerdict(fo, fa, &co, &ca, ohrCal(t, 64), 3, true); err == nil || !strings.Contains(err.Error(), "bench_binary.vcs.revision") {
 		t.Errorf("closed bench revision: %v", err)
 	}
 }
