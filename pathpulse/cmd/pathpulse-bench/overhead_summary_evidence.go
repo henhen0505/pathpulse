@@ -1,0 +1,814 @@
+package main
+
+// overhead-summary replacement evidence. An instance may be replaced only
+// when what went wrong with it was not the agent's and no result against the
+// claim is being set aside. The instance log says why; this file checks the
+// evidence the log supplies for it. Every check is a pure function over loaded
+// data: runOverheadSummaryCmd reads and hashes the files (loadEvidenceFiles),
+// and these functions compare the bytes with the logged hashes.
+//
+// A replaced entry takes one of these paths:
+//
+//	launch failed  instance_launch_failed alone, no ledger_id, no evidence.
+//	lost, bare     instance_lost alone for an instance that never recorded a run
+//	               (no ledger_id), no evidence.
+//	lost, recorded instance_lost alone for an instance with a ledger_id: its last
+//	               off-box ledger copy (role ledger), the report of every run the
+//	               ledger shows complete (role report), the verdict when its fixed
+//	               on-off and A/A runs are both complete (role verdict), and an
+//	               aws_record file.
+//	verdict        reasons that are E-class codes or harness codes whose cause does
+//	               not depend on the arm, with exactly one verdict as evidence.
+//
+// Whatever the path, a replacement never removes evidence against the claim:
+// a valid CPU result that is not favorable and every on-arm VmHWM in the
+// evidence count in the setup's headline and memory.
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Evidence roles in the instance log.
+const (
+	evidenceVerdict   = "verdict"
+	evidenceLedger    = "ledger"
+	evidenceReport    = "report"
+	evidenceAWSRecord = "aws_record"
+)
+
+// Evidence paths a replacement can take.
+const (
+	pathLaunchFailed = "launch_failed"
+	pathLostBare     = "lost_bare"
+	pathLostRecorded = "lost_recorded"
+	pathVerdict      = "verdict"
+)
+
+// Row statuses of a used instance.
+const (
+	rowStatusPublishable    = "publishable"
+	rowStatusCPUUnconfirmed = "cpu_unconfirmed"
+)
+
+// derivationTolerance is how far a re-derived value may be from the recorded
+// one; float64 writing and reading preserve values exactly, so the slack is for
+// hand-rounded files only.
+const derivationTolerance = 1e-9
+
+var sha256HexPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// evidenceRef is one evidence file in an instance log entry. Path is relative
+// to the log's directory.
+type evidenceRef struct {
+	Role   string `json:"role"`
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+}
+
+// awsRecord is the aws_record evidence file: the AWS-side record that an
+// instance was lost. It is one JSON object, unknown fields refused:
+//
+//	{"instance_id":"i-0123456789abcdef0","type":"system_status_check_failed",
+//	 "observed_at":"2026-11-20T09:00:00Z","detail":"free text, optional"}
+//
+// instance_id must equal the log entry's. type is one of
+// system_status_check_failed (an EC2 system status check failure),
+// scheduled_retirement (a scheduled retirement event) or health_event (an AWS
+// Health event for the instance). An instance status check failure
+// (instance_status_check_failed) is refused: it points at the guest OS, where a
+// panic, an OOM kill or a hang can be the agent's doing. So is anything that is
+// not one of the three. observed_at is RFC3339. The summary checks only the
+// record's shape and kind; showing that AWS really reported it is the
+// protocol's job.
+type awsRecord struct {
+	InstanceID string `json:"instance_id"`
+	Type       string `json:"type"`
+	ObservedAt string `json:"observed_at"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+const (
+	awsSystemStatusCheckFailed   = "system_status_check_failed"
+	awsScheduledRetirement       = "scheduled_retirement"
+	awsHealthEvent               = "health_event"
+	awsInstanceStatusCheckFailed = "instance_status_check_failed"
+)
+
+// evidenceFile is one evidence file as read.
+type evidenceFile struct {
+	Ref evidenceRef
+	Raw []byte
+}
+
+// carriedCPU is a replaced instance's valid CPU result that is not favorable;
+// it counts against the setup's claim.
+type carriedCPU struct {
+	InstanceID         string  `json:"instance_id"`
+	VerdictCode        string  `json:"verdict_code"`
+	N                  int     `json:"n"`
+	Mean               float64 `json:"mean_pct_of_one_cpu"`
+	CILow              float64 `json:"ci95_low"`
+	CIHigh             float64 `json:"ci95_high"`
+	AdjustedCIHigh     float64 `json:"adjusted_ci_high"`
+	QuotedAdjustedHigh float64 `json:"quoted_adjusted_high"`
+}
+
+// carriedEvidence is what a replaced instance's evidence contributes to its
+// setup.
+type carriedEvidence struct {
+	// CPU is set when the evidence holds a valid, non-favorable CPU result.
+	CPU *carriedCPU `json:"cpu,omitempty"`
+	// CPUNote says why there is or is not a CPU result carried.
+	CPUNote string `json:"cpu_note"`
+	// OnArms is the number of on arms with a VmHWM, MaxVmHWMBytes the largest.
+	OnArms           int    `json:"on_arms_with_vm_hwm"`
+	MaxVmHWMBytes    uint64 `json:"max_vm_hwm_bytes"`
+	MemoryOverBudget bool   `json:"memory_over_budget"`
+}
+
+// memoryOverBudget is the outcome check for memory: a VmHWM at or above the
+// budget. The verdict has no reason code for it.
+func memoryOverBudget(vmHWM, budget uint64) bool { return vmHWM >= budget }
+
+// evidencePathProblem says why an evidence path is not acceptable, or "".
+func evidencePathProblem(p string) string {
+	switch {
+	case p == "":
+		return "is empty"
+	case !filepath.IsLocal(p):
+		return "is absolute or leaves the log's directory"
+	}
+	return ""
+}
+
+// loadEvidenceFiles reads every evidence file the log names, so the checks can
+// hash them. A path that is not acceptable is not read (the checks refuse it).
+func loadEvidenceFiles(log *instanceLogInput) error {
+	dir := filepath.Dir(log.Path)
+	log.Files = map[string][]byte{}
+	for _, e := range log.Entries {
+		for _, ref := range e.Evidence {
+			if evidencePathProblem(ref.Path) != "" {
+				continue
+			}
+			key := filepath.Clean(ref.Path)
+			if _, done := log.Files[key]; done {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, key))
+			if err != nil {
+				return fmt.Errorf("read evidence %s (instance %s): %w", ref.Path, e.InstanceID, err)
+			}
+			log.Files[key] = raw
+		}
+	}
+	return nil
+}
+
+// replacementContext is what the evidence checks compare against.
+type replacementContext struct {
+	Own           binaryInfo
+	Budget        float64
+	BudgetBytes   uint64
+	SetupHosts    map[string]verdictHost
+	ClosedPresent bool
+}
+
+// reasonCodes returns the code of each logged reason.
+func reasonCodes(reasons []string) []string {
+	out := make([]string, 0, len(reasons))
+	for _, r := range reasons {
+		c, _, _ := strings.Cut(r, ":")
+		out = append(out, strings.TrimSpace(c))
+	}
+	return out
+}
+
+// replacementPath classifies a replaced entry by its reasons. The reasons have
+// each passed replacedReasonProblem.
+func replacementPath(e instanceLogEntry) (path string, problems []string) {
+	codes := reasonCodes(e.Reasons)
+	for _, c := range codes {
+		if c != codeInstanceLaunchFailed && c != codeInstanceLost {
+			continue
+		}
+		if len(codes) != 1 {
+			problems = append(problems, fmt.Sprintf("%s must be the only reason, not one of %d", c, len(codes)))
+		}
+		switch {
+		case c == codeInstanceLaunchFailed:
+			return pathLaunchFailed, problems
+		case e.LedgerID == "":
+			return pathLostBare, problems
+		}
+		return pathLostRecorded, problems
+	}
+	return pathVerdict, nil
+}
+
+// replacementChecks checks the evidence of every replaced entry and returns
+// one record per replaced entry, in log order.
+func replacementChecks(log instanceLogInput, ctx replacementContext) ([]replacedRecord, []string) {
+	var r refusalList
+	recs := []replacedRecord{}
+	for _, e := range log.Entries {
+		if e.Outcome != outcomeReplaced || !instanceIDPattern.MatchString(e.InstanceID) || len(e.Reasons) == 0 {
+			continue
+		}
+		where := fmt.Sprintf("%s line %d (instance %s)", log.Path, e.line, e.InstanceID)
+		rec := replacedRecord{InstanceID: e.InstanceID, Setup: e.Setup, LaunchedAt: e.LaunchedAt, Reasons: e.Reasons, LedgerID: e.LedgerID, Evidence: e.Evidence}
+		if rec.Evidence == nil {
+			rec.Evidence = []evidenceRef{}
+		}
+		if slices.ContainsFunc(e.Reasons, func(x string) bool { return replacedReasonProblem(x) != "" }) {
+			recs = append(recs, rec) // already refused
+			continue
+		}
+		path, problems := replacementPath(e)
+		rec.EvidencePath = path
+		for _, p := range problems {
+			r.add("%s: %s", where, p)
+		}
+		var files []evidenceFile
+		var fr []string
+		if path != pathLaunchFailed && path != pathLostBare {
+			files, fr = evidenceFiles(where, e, log.Files)
+			r = append(r, fr...)
+		}
+		host, haveHost := ctx.SetupHosts[e.Setup]
+		if len(problems) == 0 && len(fr) == 0 {
+			switch path {
+			case pathLaunchFailed:
+				if e.LedgerID != "" || len(e.Evidence) != 0 {
+					r.add("%s: %s takes no ledger_id and no evidence: the instance never ran", where, codeInstanceLaunchFailed)
+				}
+			case pathLostBare:
+				if len(e.Evidence) != 0 {
+					r.add("%s: %s without a ledger_id (no run recorded) takes no evidence", where, codeInstanceLost)
+				}
+			case pathLostRecorded:
+				if haveHost {
+					c, rs := lostEvidenceChecks(where, e, files, host, ctx)
+					r = append(r, rs...)
+					rec.Carried = c
+				}
+			case pathVerdict:
+				if haveHost {
+					c, rs := verdictPathChecks(where, e, files, host, ctx)
+					r = append(r, rs...)
+					rec.Carried = c
+				}
+			}
+		}
+		recs = append(recs, rec)
+	}
+	return recs, r
+}
+
+// evidenceFiles matches an entry's evidence to the files read and checks each
+// path, role and hash.
+func evidenceFiles(where string, e instanceLogEntry, read map[string][]byte) ([]evidenceFile, []string) {
+	var r refusalList
+	var out []evidenceFile
+	seen := map[string]bool{}
+	for _, ref := range e.Evidence {
+		if p := evidencePathProblem(ref.Path); p != "" {
+			r.add("%s: evidence path %q %s", where, ref.Path, p)
+			continue
+		}
+		key := filepath.Clean(ref.Path)
+		switch ref.Role {
+		case evidenceVerdict, evidenceLedger, evidenceReport, evidenceAWSRecord:
+		default:
+			r.add("%s: evidence %q has the role %q, want verdict, ledger, report or aws_record", where, ref.Path, ref.Role)
+			continue
+		}
+		if seen[key] {
+			r.add("%s: evidence path %q is listed twice", where, ref.Path)
+			continue
+		}
+		seen[key] = true
+		if !sha256HexPattern.MatchString(ref.SHA256) {
+			r.add("%s: evidence %q sha256 %q is not 64 lowercase hex characters", where, ref.Path, ref.SHA256)
+			continue
+		}
+		raw, ok := read[key]
+		if !ok {
+			r.add("%s: evidence %q was not read", where, ref.Path)
+			continue
+		}
+		sum := sha256.Sum256(raw)
+		if got := hex.EncodeToString(sum[:]); got != ref.SHA256 {
+			r.add("%s: evidence %q hashes to %s, the log says %s", where, ref.Path, got, ref.SHA256)
+			continue
+		}
+		out = append(out, evidenceFile{Ref: ref, Raw: raw})
+	}
+	return out, r
+}
+
+func filesOf(files []evidenceFile, role string) []evidenceFile {
+	var out []evidenceFile
+	for _, f := range files {
+		if f.Ref.Role == role {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// decodeVerdict parses a verdict's bytes, refusing any schema but the current
+// one.
+func decodeVerdict(path string, raw []byte) (overheadVerdict, error) {
+	if err := probeSchemaVersion(path, raw, verdictSchemaVersion); err != nil {
+		return overheadVerdict{}, err
+	}
+	var v overheadVerdict
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return overheadVerdict{}, fmt.Errorf("decode verdict %s: %w", path, err)
+	}
+	if v.SchemaVersion != verdictSchemaVersion {
+		return overheadVerdict{}, fmt.Errorf("%s: schema_version %d, this tool reads %d only", path, v.SchemaVersion, verdictSchemaVersion)
+	}
+	return v, nil
+}
+
+// blockFailureProblems applies the cause rules to a verdict's block failures:
+// the recorded cause must be the one this binary derives from the code, and a
+// failure must be neither the agent's nor a harness failure on an arm that had
+// the agent (a harness code there, such as process_cpu after an agent restart,
+// cannot be told from the agent's doing).
+func blockFailureProblems(path string, fs []blockFailure) []string {
+	var out []string
+	for _, f := range fs {
+		want := reasonCause(f.Code, f.AgentPresent)
+		switch {
+		case want != f.Cause:
+			out = append(out, fmt.Sprintf("%s: block failure %s block %d arm %s code %s records the cause %q, this binary derives %q", path, f.Role, f.Block, f.Arm, f.Code, f.Cause, want))
+		case want == causeAgent:
+			out = append(out, fmt.Sprintf("%s: block failure %s block %d arm %s code %s is agent-caused", path, f.Role, f.Block, f.Arm, f.Code))
+		case want == causeHarness && f.AgentPresent:
+			out = append(out, fmt.Sprintf("%s: block failure %s block %d arm %s code %s is a harness failure on an arm that had the agent", path, f.Role, f.Block, f.Arm, f.Code))
+		}
+	}
+	return out
+}
+
+// verdictDerivationChecks re-derives what a verdict's consumers rely on: the
+// keys this tool reads are present, and the crossover bound and the quoted
+// bound are what their parts give.
+func verdictDerivationChecks(path string, v overheadVerdict) []string {
+	var out []string
+	if v.BlockFailures == nil {
+		out = append(out, path+": the verdict has no block_failures key; it was written by an older overhead-report")
+	}
+	if v.UnpublishableCoded == nil {
+		out = append(out, path+": the verdict has no unpublishable_coded key; it was written by an older overhead-report")
+	}
+	c := v.CPUDelta
+	xo := c.CrossoverCI
+	xoOK := xo != nil && xo.Error == ""
+	if xoOK {
+		switch {
+		case !isFinite(xo.High) || !isFinite(xo.RateAdjustment) || !isFinite(xo.AdjustedHigh) || !isFinite(xo.Estimate) || !isFinite(xo.MeanTestFirst) || !isFinite(xo.MeanTestSecond):
+			out = append(out, path+": a crossover value is not finite")
+		default:
+			if xo.RateAdjustment < 0 {
+				out = append(out, fmt.Sprintf("%s: crossover rate_adjustment_pct %v is negative; the adjustment can only raise the bound", path, xo.RateAdjustment))
+			}
+			if want := xo.High + xo.RateAdjustment; !(math.Abs(xo.AdjustedHigh-want) <= derivationTolerance) {
+				out = append(out, fmt.Sprintf("%s: crossover adjusted_high %v is not high %v plus rate_adjustment_pct %v (%v)", path, xo.AdjustedHigh, xo.High, xo.RateAdjustment, want))
+			}
+			if want := (xo.MeanTestFirst + xo.MeanTestSecond) / 2; !(math.Abs(xo.Estimate-want) <= derivationTolerance) {
+				out = append(out, fmt.Sprintf("%s: crossover estimate %v is not the mean of the two group means (%v)", path, xo.Estimate, want))
+			}
+		}
+	}
+	if c.AdjustedCIHigh != nil && isFinite(*c.AdjustedCIHigh) {
+		switch {
+		case c.QuotedAdjustedHigh == nil || !isFinite(*c.QuotedAdjustedHigh):
+			out = append(out, path+": cpu_delta_at_fixed_load.quoted_adjusted_high is missing or not finite")
+		default:
+			want := *c.AdjustedCIHigh
+			if xoOK && isFinite(xo.AdjustedHigh) {
+				want = math.Max(want, xo.AdjustedHigh)
+			}
+			if !(math.Abs(*c.QuotedAdjustedHigh-want) <= derivationTolerance) {
+				out = append(out, fmt.Sprintf("%s: quoted_adjusted_high %v is not the larger of the t and crossover adjusted bounds (%v)", path, *c.QuotedAdjustedHigh, want))
+			}
+		}
+	}
+	return out
+}
+
+// withinRowChecks re-checks a row the summary counts within budget: the
+// crossover cross-check must be present, applied, error-free and below the
+// budget.
+func withinRowChecks(path string, v overheadVerdict, budget float64) []string {
+	c := v.CPUDelta
+	if c.AdjustedCIHigh == nil || !(*c.AdjustedCIHigh < budget) {
+		return nil
+	}
+	xo := c.CrossoverCI
+	switch {
+	case xo == nil:
+		return []string{path + ": counted within budget but crossover_ci is missing"}
+	case !xo.GateApplied:
+		return []string{path + ": counted within budget but the crossover gate was not applied"}
+	case xo.Error != "":
+		return []string{fmt.Sprintf("%s: counted within budget but the crossover check has an error: %s", path, xo.Error)}
+	case !(xo.AdjustedHigh < budget):
+		return []string{fmt.Sprintf("%s: counted within budget but the crossover adjusted upper bound %v is not below the budget %g", path, xo.AdjustedHigh, budget)}
+	}
+	return nil
+}
+
+// reasonClassProblems says which of a verdict's coded reasons may not be in
+// replacement evidence: F, anomaly, agent_result and protocol codes, and
+// unregistered ones. The verdict's lists are checked to be consistent first.
+func reasonClassProblems(path string, v overheadVerdict) []string {
+	if err := checkVerdictReasons(v); err != nil {
+		return []string{fmt.Sprintf("%s: %v", path, err)}
+	}
+	var out []string
+	check := func(where string, texts []string) {
+		for _, t := range texts {
+			code, _ := parseReasonCode(t)
+			switch verdictReasons[code].Class {
+			case classF, classAnomaly, classAgentResult, classProtocol:
+				out = append(out, fmt.Sprintf("%s: the %s reason %q is class %s: never acceptable in replacement evidence", path, where, code, verdictReasons[code].Class))
+			}
+		}
+	}
+	check("verdict", v.Unpublishable)
+	check("memory", v.Memory.Unpublishable)
+	check("loss", v.Loss.Unpublishable)
+	for _, h := range v.headlines() {
+		check(h.Name, h.Unpublishable)
+	}
+	return out
+}
+
+// verdictReasonCodes lists every code in every section of a verdict.
+func verdictReasonCodes(v overheadVerdict) []string {
+	var out []string
+	add := func(texts []string) {
+		for _, t := range texts {
+			c, _ := parseReasonCode(t)
+			out = append(out, c)
+		}
+	}
+	add(v.Unpublishable)
+	add(v.Memory.Unpublishable)
+	add(v.Loss.Unpublishable)
+	for _, h := range v.headlines() {
+		add(h.Unpublishable)
+	}
+	return out
+}
+
+// evidenceVerdictChecks decodes a verdict given as evidence and checks it is
+// from this analyzer build, from this instance and setup, and consistent.
+func evidenceVerdictChecks(where string, e instanceLogEntry, f evidenceFile, host verdictHost, ctx replacementContext) (overheadVerdict, []string) {
+	v, err := decodeVerdict(f.Ref.Path, f.Raw)
+	if err != nil {
+		return v, []string{fmt.Sprintf("%s: %v", where, err)}
+	}
+	var r refusalList
+	for _, p := range verdictDerivationChecks(f.Ref.Path, v) {
+		r.add("%s: %s", where, p)
+	}
+	for _, p := range analyzerProblems(v.AnalyzerBinary) {
+		r.add("%s: evidence %s: %s", where, f.Ref.Path, p)
+	}
+	if d := binaryDiffers(ctx.Own, v.AnalyzerBinary); len(d) > 0 {
+		r.add("%s: evidence %s: analyzer differs from this overhead-summary build: %s", where, f.Ref.Path, strings.Join(d, "; "))
+	}
+	if v.Host.InstanceID != e.InstanceID {
+		r.add("%s: evidence %s is for instance %q", where, f.Ref.Path, v.Host.InstanceID)
+	}
+	if v.Host.LedgerID != e.LedgerID {
+		r.add("%s: evidence %s has ledger_id %q, the log's is %q", where, f.Ref.Path, v.Host.LedgerID, e.LedgerID)
+	}
+	if v.Host.KernelRelease != host.KernelRelease || v.Host.PreemptMode != host.PreemptMode {
+		r.add("%s: evidence %s ran kernel %q preempt %q, the setup's is %q preempt %q", where, f.Ref.Path, v.Host.KernelRelease, v.Host.PreemptMode, host.KernelRelease, host.PreemptMode)
+	}
+	if v.Host.BudgetPct != ctx.Budget {
+		r.add("%s: evidence %s has budget %g, the summary's is %g", where, f.Ref.Path, v.Host.BudgetPct, ctx.Budget)
+	}
+	for _, p := range blockFailureProblems(f.Ref.Path, v.BlockFailures) {
+		r.add("%s: %s", where, p)
+	}
+	return v, r
+}
+
+// carryVerdict is what a verdict given as evidence contributes: its CPU result
+// if valid and not favorable, and its on-arm VmHWM.
+func carryVerdict(inst string, v overheadVerdict, ctx replacementContext) carriedEvidence {
+	c := v.CPUDelta
+	ce := carriedEvidence{CPUNote: "no valid CPU section"}
+	st := c.OnOff.Headline.Stats
+	valid := c.CIHigh != nil && c.AdjustedCIHigh != nil && c.QuotedAdjustedHigh != nil &&
+		isFinite(*c.AdjustedCIHigh) && isFinite(*c.QuotedAdjustedHigh) && isFinite(st.Mean) && isFinite(st.CILow) && isFinite(st.CIHigh) &&
+		c.VerdictCode != verdictInsufficient && st.N >= minPublishBlocks
+	if valid {
+		if favorableCPU(c.VerdictCode, *c.AdjustedCIHigh, ctx.Budget) {
+			ce.CPUNote = "favorable CPU result, ignored"
+		} else {
+			ce.CPUNote = "valid CPU result that is not favorable, counted"
+			ce.CPU = &carriedCPU{InstanceID: inst, VerdictCode: c.VerdictCode, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh}
+		}
+	}
+	ce.OnArms = len(v.Memory.Arms)
+	ce.MaxVmHWMBytes = v.Memory.MaxVmHWMBytes
+	ce.MemoryOverBudget = memoryOverBudget(ce.MaxVmHWMBytes, ctx.BudgetBytes)
+	return ce
+}
+
+// verdictPathChecks is the verdict path: exactly one verdict, which is not
+// publishable and whose every reason is one a replacement may rest on, that
+// explains every logged reason.
+func verdictPathChecks(where string, e instanceLogEntry, files []evidenceFile, host verdictHost, ctx replacementContext) (*carriedEvidence, []string) {
+	var r refusalList
+	vs := filesOf(files, evidenceVerdict)
+	if len(e.Evidence) != 1 || len(vs) != 1 {
+		r.add("%s: the verdict path takes exactly one evidence file, a verdict; the entry has %d files", where, len(e.Evidence))
+		return nil, r
+	}
+	if e.LedgerID == "" {
+		r.add("%s: the verdict path needs the entry's ledger_id", where)
+	}
+	v, rs := evidenceVerdictChecks(where, e, vs[0], host, ctx)
+	r = append(r, rs...)
+	if len(rs) > 0 && v.SchemaVersion == 0 {
+		return nil, r
+	}
+	if v.Publishable {
+		r.add("%s: evidence %s is publishable: a completed publishable result cannot be set aside", where, vs[0].Ref.Path)
+	}
+	for _, p := range reasonClassProblems(vs[0].Ref.Path, v) {
+		r.add("%s: %s", where, p)
+	}
+	inVerdict := verdictReasonCodes(v)
+	for _, code := range reasonCodes(e.Reasons) {
+		found := slices.Contains(inVerdict, code) && verdictReasons[code].Class == classE
+		if !found {
+			found = slices.ContainsFunc(v.BlockFailures, func(f blockFailure) bool { return f.Code == code && f.Cause == causeHarness })
+		}
+		if !found {
+			r.add("%s: reason %q does not appear in evidence %s (as an E-class reason or a harness block failure)", where, code, vs[0].Ref.Path)
+		}
+	}
+	ce := carryVerdict(e.InstanceID, v, ctx)
+	return &ce, r
+}
+
+// parseAWSRecord checks an aws_record file against the instance.
+func parseAWSRecord(where, instanceID string, raw []byte) []string {
+	var a awsRecord
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&a); err != nil {
+		return []string{fmt.Sprintf("%s: aws_record is not a valid record: %v", where, err)}
+	}
+	if dec.More() {
+		return []string{where + ": aws_record has more than one JSON value"}
+	}
+	var r refusalList
+	if a.InstanceID != instanceID {
+		r.add("%s: aws_record is for instance %q", where, a.InstanceID)
+	}
+	switch a.Type {
+	case awsSystemStatusCheckFailed, awsScheduledRetirement, awsHealthEvent:
+	case awsInstanceStatusCheckFailed:
+		r.add("%s: aws_record type %q is refused: an instance status check failure points at the guest OS, where the agent can be the cause", where, a.Type)
+	default:
+		r.add("%s: aws_record type %q is not one of %s, %s, %s", where, a.Type, awsSystemStatusCheckFailed, awsScheduledRetirement, awsHealthEvent)
+	}
+	if _, err := time.Parse(time.RFC3339, a.ObservedAt); err != nil {
+		r.add("%s: aws_record observed_at %q is not RFC3339", where, a.ObservedAt)
+	}
+	return r
+}
+
+// claimRoleOf is the claim role of a ledger run, or "" for a run that is no
+// claim role: calibrate (re-running it is the remedy) and anything unreported.
+// Closed roles count only when the setup has closed reports.
+func claimRoleOf(s *ledgerStart, closedPresent bool) string {
+	if s.Subcommand == "rate-sweep" {
+		if s.LossTolerance != nil {
+			return roleLossRun
+		}
+		return ""
+	}
+	if s.Subcommand != "overhead" || (s.Mode != overheadOnOff && s.Mode != overheadAA) {
+		return ""
+	}
+	closed := strings.HasPrefix(s.Load, loadClosed+":")
+	switch {
+	case closed && !closedPresent:
+		return ""
+	case closed && s.Mode == overheadOnOff:
+		return roleClosedOnOff
+	case closed:
+		return roleClosedAA
+	case s.Mode == overheadOnOff:
+		return roleFixedOnOff
+	}
+	return roleFixedAA
+}
+
+// incompleteRunProblems is the hook for instances whose ledger shows a claim
+// run that did not complete. Such runs are not supported yet, so each is a
+// refusal.
+func incompleteRunProblems(where string, incomplete []string) []string {
+	if len(incomplete) == 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("%s: the ledger shows claim runs that did not complete (%s); replacing an instance for an incomplete run is not supported yet", where, strings.Join(incomplete, "; "))}
+}
+
+// parseOverheadBytes parses an overhead report given as evidence.
+func parseOverheadBytes(path string, raw []byte) (overheadInput, error) {
+	if err := probeSchemaVersion(path, raw, overheadSchemaVersion); err != nil {
+		return overheadInput{}, err
+	}
+	in := overheadInput{Path: path, Raw: raw}
+	if err := json.Unmarshal(raw, &in.Rep); err != nil {
+		return overheadInput{}, fmt.Errorf("decode overhead report %s: %w", path, err)
+	}
+	if err := json.Unmarshal(raw, &in.Extra); err != nil {
+		return overheadInput{}, fmt.Errorf("decode overhead report %s: %w", path, err)
+	}
+	if in.Rep.Mode != "overhead" {
+		return overheadInput{}, fmt.Errorf("%s: mode %q is not an overhead report", path, in.Rep.Mode)
+	}
+	return in, nil
+}
+
+// lostEvidenceChecks is the path for an instance that is lost after it
+// recorded a run: its last off-box ledger, the report of every run the ledger
+// shows complete, the verdict when both fixed-load runs are complete, and the
+// AWS-side record.
+func lostEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile, host verdictHost, ctx replacementContext) (*carriedEvidence, []string) {
+	var r refusalList
+	if e.LedgerID == "" {
+		r.add("%s: needs the entry's ledger_id", where)
+		return nil, r
+	}
+	leds, reps, vs, aws := filesOf(files, evidenceLedger), filesOf(files, evidenceReport), filesOf(files, evidenceVerdict), filesOf(files, evidenceAWSRecord)
+	if len(leds) != 1 || len(aws) != 1 {
+		r.add("%s: %s with a ledger_id needs exactly one ledger and one aws_record file (and the reports of its complete runs); the entry has %d ledger, %d aws_record", where, codeInstanceLost, len(leds), len(aws))
+		return nil, r
+	}
+	if len(aws) == 1 {
+		r = append(r, parseAWSRecord(where, e.InstanceID, aws[0].Raw)...)
+	}
+	led, err := parseLedger(leds[0].Raw)
+	if err != nil {
+		r.add("%s: ledger %s: %v", where, leds[0].Ref.Path, err)
+		return nil, r
+	}
+	if led.Header.LedgerID != e.LedgerID {
+		r.add("%s: ledger %s has ledger_id %q, the log's is %q", where, leds[0].Ref.Path, led.Header.LedgerID, e.LedgerID)
+	}
+	if !machineIDPattern.MatchString(led.Header.MachineID) {
+		r.add("%s: ledger %s header machine_id %q is not 32 hex characters", where, leds[0].Ref.Path, led.Header.MachineID)
+	}
+
+	ce := carriedEvidence{CPUNote: "no verdict: the fixed on-off and A/A runs were not both complete"}
+	used := map[string]bool{}
+	complete := map[string]bool{}
+	var incomplete []string
+	for _, run := range led.Runs {
+		role := claimRoleOf(run.Start, ctx.ClosedPresent)
+		if role == "" {
+			continue
+		}
+		if run.End == nil || run.End.Status != endComplete {
+			st := "no end line"
+			if run.End != nil {
+				st = "end status " + run.End.Status
+			}
+			incomplete = append(incomplete, fmt.Sprintf("%s run %s (%s)", role, run.Start.RunID, st))
+			continue
+		}
+		complete[role] = true
+		var rep *evidenceFile
+		for i := range reps {
+			if reps[i].Ref.SHA256 == run.End.SHA256 {
+				rep = &reps[i]
+			}
+		}
+		if rep == nil {
+			r.add("%s: the ledger shows %s run %s complete with report sha256 %q, which is not among the report evidence", where, role, run.Start.RunID, run.End.SHA256)
+			continue
+		}
+		used[rep.Ref.Path] = true
+		if role == roleLossRun {
+			continue // rate-sweep reports are not analyzed here
+		}
+		in, err := parseOverheadBytes(rep.Ref.Path, rep.Raw)
+		if err != nil {
+			r.add("%s: %v", where, err)
+			continue
+		}
+		h := in.Rep.Provenance.Host
+		switch {
+		case in.Rep.LedgerRef.RunID != run.Start.RunID:
+			r.add("%s: report %s has run_id %q, the ledger's end line is for %q", where, rep.Ref.Path, in.Rep.LedgerRef.RunID, run.Start.RunID)
+		case h.MachineID != led.Header.MachineID:
+			r.add("%s: report %s is from machine %q, the ledger's is %q", where, rep.Ref.Path, h.MachineID, led.Header.MachineID)
+		case h.KernelRelease != host.KernelRelease || h.PreemptMode != host.PreemptMode:
+			r.add("%s: report %s ran kernel %q preempt %q, the setup's is %q preempt %q", where, rep.Ref.Path, h.KernelRelease, h.PreemptMode, host.KernelRelease, host.PreemptMode)
+		}
+		g := regateInput(in, role)
+		for _, f := range g.Refusals {
+			r.add("%s: %s", where, f)
+		}
+		for _, p := range blockFailureProblems(rep.Ref.Path, g.Failures) {
+			r.add("%s: %s", where, p)
+		}
+		if role == roleFixedOnOff || role == roleClosedOnOff {
+			m := memoryVerdictFor([]roleInput{{role, g.Input}})
+			ce.OnArms += len(m.Arms)
+			ce.MaxVmHWMBytes = max(ce.MaxVmHWMBytes, m.MaxVmHWMBytes)
+		}
+	}
+	for _, f := range reps {
+		if !used[f.Ref.Path] {
+			r.add("%s: report %s is not the report of a complete claim run in the ledger", where, f.Ref.Path)
+		}
+	}
+	r = append(r, incompleteRunProblems(where, incomplete)...)
+
+	needVerdict := complete[roleFixedOnOff] && complete[roleFixedAA]
+	switch {
+	case needVerdict && len(vs) != 1:
+		r.add("%s: the fixed on-off and A/A runs are both complete, so their verdict is required evidence; the entry has %d verdict files", where, len(vs))
+	case !needVerdict && len(vs) != 0:
+		r.add("%s: a verdict is evidence only when the fixed on-off and A/A runs are both complete", where)
+	case needVerdict:
+		v, rs := evidenceVerdictChecks(where, e, vs[0], host, ctx)
+		r = append(r, rs...)
+		if len(rs) == 0 || v.SchemaVersion != 0 {
+			cv := carryVerdict(e.InstanceID, v, ctx)
+			ce.CPU, ce.CPUNote = cv.CPU, cv.CPUNote
+			ce.OnArms = max(ce.OnArms, cv.OnArms)
+			ce.MaxVmHWMBytes = max(ce.MaxVmHWMBytes, cv.MaxVmHWMBytes)
+		}
+	}
+	ce.MemoryOverBudget = memoryOverBudget(ce.MaxVmHWMBytes, ctx.BudgetBytes)
+	return &ce, r
+}
+
+// cpuUnconfirmedCodes decides whether an unpublishable used verdict is a
+// cpu_unconfirmed row and returns its F codes. It qualifies only if:
+//   - every reason is an F code, or too_few_valid_blocks of a fixed on-off or
+//     A/A input (one from a closed input does not qualify), with at least one F;
+//   - the memory, loss and throughput sections are each publishable;
+//   - the CPU verdict is favorable, recomputed from its numbers, whichever F
+//     code fired.
+func cpuUnconfirmedCodes(v overheadVerdict, budget float64) ([]string, bool) {
+	c := v.CPUDelta
+	if v.Publishable || !v.Memory.Publishable || !v.Loss.Publishable || (v.Throughput != nil && !v.Throughput.Publishable) {
+		return nil, false
+	}
+	if c.AdjustedCIHigh == nil || !isFinite(*c.AdjustedCIHigh) || !favorableCPU(c.VerdictCode, *c.AdjustedCIHigh, budget) {
+		return nil, false
+	}
+	var fCodes []string
+	for _, l := range []struct {
+		texts []string
+		coded []codedReason
+	}{{v.Unpublishable, v.UnpublishableCoded}, {c.Unpublishable, c.UnpublishableCoded}} {
+		if checkReasonList("cpu_unconfirmed", l.texts, l.coded) != nil {
+			return nil, false
+		}
+		for i, t := range l.texts {
+			code, _ := parseReasonCode(t)
+			role := l.coded[i].Role
+			switch {
+			case verdictReasons[code].Class == classF:
+				if !slices.Contains(fCodes, code) {
+					fCodes = append(fCodes, code)
+				}
+			case code == codeTooFewValidBlocks && (role == roleFixedOnOff || role == roleFixedAA):
+			default:
+				return nil, false
+			}
+		}
+	}
+	return fCodes, len(fCodes) > 0
+}

@@ -20,6 +20,7 @@ type sumFixture struct {
 	labels  []string
 	entries []instanceLogEntry
 	logPath string
+	files   map[string][]byte // evidence files by path relative to the log
 }
 
 // sumBase builds one publishable verdict through the real builder.
@@ -44,7 +45,7 @@ func newSumFixture(t *testing.T, closed bool) *sumFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &sumFixture{t: t, labels: []string{"A", "B"}}
+	f := &sumFixture{t: t, labels: []string{"A", "B"}, files: map[string][]byte{}}
 	dir := t.TempDir()
 	n := 0
 	for si, label := range f.labels {
@@ -87,7 +88,7 @@ func (f *sumFixture) log() instanceLogInput {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return instanceLogInput{Path: f.logPath, Raw: raw, Entries: f.entries}
+	return instanceLogInput{Path: f.logPath, Raw: raw, Entries: f.entries, Files: f.files}
 }
 
 func (f *sumFixture) refusals() []string { return summaryChecks(f.ins, f.labels, f.log()) }
@@ -142,10 +143,7 @@ func TestProtocolInstancesPerSetup(t *testing.T) {
 
 func TestSummaryHappyPath(t *testing.T) {
 	f := newSumFixture(t, true)
-	f.entries = append(f.entries, instanceLogEntry{
-		InstanceID: "i-0aaaaaaaaaaaaaaaa", Setup: "A", LaunchedAt: "2026-11-19T09:00:00Z", Outcome: outcomeReplaced,
-		Reasons: []string{"settle_limit: host never settled", "listener"}, line: 99,
-	})
+	f.addReplacedByVerdict("A", 0, nil)
 	if rs := f.refusals(); len(rs) != 0 {
 		t.Fatalf("refusals on a clean fixture: %q", rs)
 	}
@@ -164,11 +162,11 @@ func TestSummaryHappyPath(t *testing.T) {
 	if s.Setups[0].Headline.VerdictCode != verdictWithin || s.Setups[0].Throughput == nil || s.Setups[0].Throughput.Pooled == nil {
 		t.Errorf("setup A: %+v", s.Setups[0])
 	}
-	if len(s.Replaced) != 1 || s.Replaced[0].InstanceID != "i-0aaaaaaaaaaaaaaaa" || len(s.Replaced[0].Reasons) != 2 {
+	if len(s.Replaced) != 1 || s.Replaced[0].InstanceID != "i-0aaaaaaaaaaaaaaaa" || len(s.Replaced[0].Reasons) != 1 || s.Replaced[0].Carried == nil {
 		t.Errorf("replaced = %+v", s.Replaced)
 	}
 	text := s.summary()
-	for _, want := range []string{summaryNote, "i-0aaaaaaaaaaaaaaaa", "settle_limit", secondaryLabel, "HEADLINE"} {
+	for _, want := range []string{summaryNote, "i-0aaaaaaaaaaaaaaaa", "too_few_valid_blocks", "carried forward", secondaryLabel, "HEADLINE"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("summary text lacks %q", want)
 		}
@@ -437,7 +435,7 @@ func TestReplacedReasonProblem(t *testing.T) {
 func TestLoadInstanceLog(t *testing.T) {
 	f := newSumFixture(t, false)
 	f.entries = append(f.entries, instanceLogEntry{
-		InstanceID: "i-0bbbbbbbbbbbbbbbb", Setup: "A", LaunchedAt: "2026-11-19T09:00:00Z", Outcome: outcomeReplaced, Reasons: []string{"listener"},
+		InstanceID: "i-0bbbbbbbbbbbbbbbb", Setup: "A", LaunchedAt: "2026-11-19T09:00:00Z", Outcome: outcomeReplaced, Reasons: []string{codeInstanceLaunchFailed},
 	})
 	l := f.writeLog()
 	if len(l.Entries) != 7 || l.Entries[6].line != 7 || len(l.Raw) == 0 {
@@ -467,11 +465,23 @@ func TestLoadInstanceLog(t *testing.T) {
 
 // setCPU gives instance i its headline numbers.
 func (f *sumFixture) setCPU(i int, mean, lo, hi, adjHi float64) {
-	st := &f.ins[i].V.CPUDelta.OnOff.Headline.Stats
+	setVerdictCPU(&f.ins[i].V, mean, lo, hi, adjHi)
+}
+
+// setVerdictCPU gives a verdict CPU numbers that are consistent with each
+// other: the crossover bound equals the t bound, and so does the quoted one.
+func setVerdictCPU(v *overheadVerdict, mean, lo, hi, adjHi float64) {
+	c := &v.CPUDelta
+	st := &c.OnOff.Headline.Stats
 	st.Mean, st.CILow, st.CIHigh = mean, lo, hi
-	f.ins[i].V.CPUDelta.CIHigh = ptr(hi)
-	f.ins[i].V.CPUDelta.RateShortfallAdjustmentPct = ptr(adjHi - hi)
-	f.ins[i].V.CPUDelta.AdjustedCIHigh = ptr(adjHi)
+	c.CIHigh = ptr(hi)
+	c.RateShortfallAdjustmentPct = ptr(adjHi - hi)
+	c.AdjustedCIHigh = ptr(adjHi)
+	c.QuotedAdjustedHigh = ptr(adjHi)
+	if xo := c.CrossoverCI; xo != nil {
+		xo.High, xo.RateAdjustment, xo.AdjustedHigh = hi, adjHi-hi, adjHi
+		xo.MeanTestFirst, xo.MeanTestSecond, xo.Estimate = mean, mean, mean
+	}
 }
 
 func TestIntersectionUnion(t *testing.T) {

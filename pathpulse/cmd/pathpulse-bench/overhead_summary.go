@@ -33,7 +33,7 @@ import (
 const protocolInstancesPerSetup = 3
 
 // summarySchemaVersion is the schema of the summary JSON.
-const summarySchemaVersion = 1
+const summarySchemaVersion = 2
 
 // summaryNote is printed with every summary and recorded in it.
 const summaryNote = "four setups are four headlines, all published; apply Bonferroni if one is singled out."
@@ -70,7 +70,10 @@ const anomalyReasonPrefix = "anomaly_"
 // closed set: instance_launch_failed, instance_lost, or a run reason code whose
 // cause is always environment or harness. Unknown, agent-caused,
 // side-dependent and anomaly codes are refused. A replaced instance has no
-// verdict in the summary.
+// verdict in the summary. evidence is a list of {"role":"verdict|ledger|report|
+// aws_record","path":"...","sha256":"<64 hex>"}; each path is relative to the
+// log's directory and may not leave it, and every file's hash must equal its
+// sha256. ledger_ids must be distinct across all entries.
 // Unknown fields are refused, so a typo is not silently ignored.
 type instanceLogEntry struct {
 	InstanceID string   `json:"instance_id"`
@@ -79,6 +82,9 @@ type instanceLogEntry struct {
 	LedgerID   string   `json:"ledger_id,omitempty"`
 	Outcome    string   `json:"outcome"`
 	Reasons    []string `json:"reasons,omitempty"`
+	// Evidence supports a replacement; see overhead_summary_evidence.go. A used
+	// entry carries none.
+	Evidence []evidenceRef `json:"evidence,omitempty"`
 
 	line int // 1-based line in the file, for messages
 }
@@ -88,6 +94,9 @@ type instanceLogInput struct {
 	Path    string
 	Raw     []byte
 	Entries []instanceLogEntry
+	// Files holds the evidence files read, by cleaned path relative to the log's
+	// directory (see loadEvidenceFiles).
+	Files map[string][]byte
 }
 
 func loadInstanceLog(path string) (instanceLogInput, error) {
@@ -296,21 +305,29 @@ func replacedReasonProblem(reason string) string {
 	if code == "" {
 		return "is empty"
 	}
-	if strings.HasPrefix(code, anomalyReasonPrefix) {
-		return fmt.Sprintf("%q is an anomaly code: an anomaly is a finding and cannot justify a replacement", code)
-	}
 	if code == codeInstanceLaunchFailed || code == codeInstanceLost {
 		return ""
 	}
+	if strings.HasPrefix(code, anomalyReasonPrefix) {
+		return fmt.Sprintf("%q is an anomaly code: never acceptable, an anomaly is a finding and cannot justify a replacement", code)
+	}
+	if info, ok := verdictReasons[code]; ok {
+		switch info.Class {
+		case classF, classAnomaly, classAgentResult, classBlockFailure, classProtocol:
+			return fmt.Sprintf("%q is a %s code: never acceptable as a replacement reason", code, info.Class)
+		case classE:
+			return ""
+		}
+	}
 	if sideDependentReasonCauses[code] {
-		return fmt.Sprintf("%q depends on whether the agent was present: only environment and harness reasons allow a replacement", code)
+		return fmt.Sprintf("%q depends on whether the agent was present: never acceptable, only environment and harness reasons allow a replacement", code)
 	}
 	cause, known := fixedReasonCauses[code]
 	switch {
 	case !known:
 		return fmt.Sprintf("%q is not a known reason code: a replacement needs %s, %s, or a run reason code caused by the environment or harness", code, codeInstanceLaunchFailed, codeInstanceLost)
 	case cause == causeAgent:
-		return fmt.Sprintf("%q is agent-caused: only environment and harness reasons allow a replacement", code)
+		return fmt.Sprintf("%q is agent-caused: never acceptable, only environment and harness reasons allow a replacement", code)
 	}
 	return ""
 }
@@ -331,8 +348,22 @@ func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []
 
 	for _, in := range ins {
 		v := in.V
+		_, unconfirmed := cpuUnconfirmedCodes(v, v.Host.BudgetPct)
 		if !v.Publishable {
-			r.add("%s: publishable is false (%d unpublishable reasons); only publishable verdicts are summarized", in.Path, len(v.Unpublishable))
+			if !unconfirmed {
+				r.add("%s: publishable is false (%d unpublishable reasons); only publishable verdicts, or ones whose only fault is an unconfirmed favorable CPU result, are summarized", in.Path, len(v.Unpublishable))
+			}
+		}
+		for _, p := range verdictDerivationChecks(in.Path, v) {
+			r.add("%s", p)
+		}
+		if err := checkVerdictReasons(v); err != nil {
+			r.add("%s: %v", in.Path, err)
+		}
+		if !unconfirmed {
+			for _, p := range withinRowChecks(in.Path, v, v.Host.BudgetPct) {
+				r.add("%s", p)
+			}
 		}
 		c := v.CPUDelta
 		if c.CIHigh == nil || c.RateShortfallAdjustmentPct == nil || c.AdjustedCIHigh == nil || c.AAPrecision == nil {
@@ -449,7 +480,27 @@ func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []
 	}
 
 	r = append(r, instanceLogChecks(ins, labels, log)...)
+	if len(ins) > 0 {
+		_, rs := replacementChecks(log, replacementContextFor(ins))
+		r = append(r, rs...)
+	}
 	return r
+}
+
+// replacementContextFor is what replacement evidence is checked against: the
+// summary's budget and analyzer, and each setup's host (kernel and preempt
+// mode), taken from its first verdict.
+func replacementContextFor(ins []summaryInput) replacementContext {
+	ctx := replacementContext{
+		Own: analyzerBinary(), Budget: ins[0].V.Host.BudgetPct, BudgetBytes: ins[0].V.Memory.BudgetBytes,
+		SetupHosts: map[string]verdictHost{}, ClosedPresent: ins[0].V.Host.Closed != nil,
+	}
+	for _, in := range ins {
+		if _, ok := ctx.SetupHosts[in.Setup]; !ok {
+			ctx.SetupHosts[in.Setup] = in.V.Host
+		}
+	}
+	return ctx
 }
 
 // instanceLogChecks cross-checks the log against the verdicts.
@@ -457,6 +508,7 @@ func instanceLogChecks(ins []summaryInput, labels []string, log instanceLogInput
 	var r refusalList
 	where := func(e instanceLogEntry) string { return fmt.Sprintf("%s line %d", log.Path, e.line) }
 	byID := map[string]instanceLogEntry{}
+	ledgerSeen := map[string]int{}
 	for _, e := range log.Entries {
 		switch {
 		case !instanceIDPattern.MatchString(e.InstanceID):
@@ -471,8 +523,17 @@ func instanceLogChecks(ins []summaryInput, labels []string, log instanceLogInput
 		if e.LedgerID != "" && !ledgerIDPattern.MatchString(e.LedgerID) {
 			r.add("%s: ledger_id %q is not 32 hex characters", where(e), e.LedgerID)
 		}
+		if e.LedgerID != "" {
+			if prev, dup := ledgerSeen[e.LedgerID]; dup {
+				r.add("%s: ledger_id %s is already logged at line %d: every instance has its own ledger", where(e), e.LedgerID, prev)
+			}
+			ledgerSeen[e.LedgerID] = e.line
+		}
 		switch e.Outcome {
 		case outcomeUsed:
+			if len(e.Evidence) != 0 {
+				r.add("%s: instance %s is used and carries evidence; only a replacement does", where(e), e.InstanceID)
+			}
 		case outcomeReplaced:
 			if len(e.Reasons) == 0 {
 				r.add("%s: instance %s is replaced but has no reasons", where(e), e.InstanceID)
@@ -542,6 +603,15 @@ type instanceRow struct {
 	AdjustedCIHigh             float64 `json:"adjusted_ci_high"`
 	VerdictCode                string  `json:"verdict_code"`
 	AAHalfWidth                float64 `json:"aa_half_width"`
+	// QuotedAdjustedHigh is the upper bound to quote: the larger of the t and
+	// crossover adjusted bounds. The decision uses AdjustedCIHigh.
+	QuotedAdjustedHigh float64 `json:"quoted_adjusted_high"`
+	// Status is publishable, or cpu_unconfirmed for a favorable CPU result that a
+	// cross-check or the A/A precision gate did not confirm; such a row is never
+	// below budget and never counts toward exceeds. UnconfirmedCodes are the
+	// codes that made it so.
+	Status           string   `json:"status"`
+	UnconfirmedCodes []string `json:"unconfirmed_codes,omitempty"`
 }
 
 // setupHeadline is the intersection-union result for one setup.
@@ -551,6 +621,8 @@ type setupHeadline struct {
 	BudgetPct         float64 `json:"budget_pct"`
 	MaxAdjustedCIHigh float64 `json:"max_adjusted_ci_high"`
 	MaxFromInstance   string  `json:"max_from_instance"`
+	// MaxQuotedAdjustedHigh is the largest quoted bound over the same rows.
+	MaxQuotedAdjustedHigh float64 `json:"max_quoted_adjusted_high"`
 }
 
 // randomEffects is the two-stage estimate from the instance means.
@@ -578,14 +650,27 @@ func secondaryEstimate(means []float64) (randomEffects, error) {
 
 // intersectionUnion judges one setup from its instances: within budget only if
 // every adjusted upper bound is below it; exceeds if any lower bound is above
-// it; otherwise inconclusive.
-func intersectionUnion(rows []instanceRow, lowers []float64, budget float64) setupHeadline {
-	h := setupHeadline{BudgetPct: budget, MaxAdjustedCIHigh: math.Inf(-1)}
+// it; otherwise inconclusive. A cpu_unconfirmed row is never below budget and
+// never counts toward exceeds: it makes the headline inconclusive, naming the
+// instance and its codes. A replaced instance's carried CPU result (valid and
+// not favorable) counts toward exceeds by its lower bound and blocks within.
+func intersectionUnion(rows []instanceRow, lowers []float64, carried []carriedCPU, budget float64) setupHeadline {
+	h := setupHeadline{BudgetPct: budget, MaxAdjustedCIHigh: math.Inf(-1), MaxQuotedAdjustedHigh: math.Inf(-1)}
 	allBelow, anyAbove := true, false
-	for i, row := range rows {
-		if row.AdjustedCIHigh > h.MaxAdjustedCIHigh {
-			h.MaxAdjustedCIHigh, h.MaxFromInstance = row.AdjustedCIHigh, row.InstanceID
+	var notes []string
+	bound := func(id string, adj, quoted float64) {
+		if adj > h.MaxAdjustedCIHigh {
+			h.MaxAdjustedCIHigh, h.MaxFromInstance = adj, id
 		}
+		h.MaxQuotedAdjustedHigh = math.Max(h.MaxQuotedAdjustedHigh, quoted)
+	}
+	for i, row := range rows {
+		if row.Status == rowStatusCPUUnconfirmed {
+			allBelow = false
+			notes = append(notes, fmt.Sprintf("instance %s is cpu_unconfirmed (%s)", row.InstanceID, strings.Join(row.UnconfirmedCodes, ", ")))
+			continue
+		}
+		bound(row.InstanceID, row.AdjustedCIHigh, row.QuotedAdjustedHigh)
 		if !(row.AdjustedCIHigh < budget) {
 			allBelow = false
 		}
@@ -593,16 +678,31 @@ func intersectionUnion(rows []instanceRow, lowers []float64, budget float64) set
 			anyAbove = true
 		}
 	}
+	for _, c := range carried {
+		bound(c.InstanceID, c.AdjustedCIHigh, c.QuotedAdjustedHigh)
+		allBelow = false
+		notes = append(notes, fmt.Sprintf("replaced instance %s has a valid CPU result that is not favorable (%s, lower bound %+.4f)", c.InstanceID, c.VerdictCode, c.CILow))
+		if c.CILow > budget {
+			anyAbove = true
+		}
+	}
+	if math.IsInf(h.MaxAdjustedCIHigh, -1) {
+		h.MaxAdjustedCIHigh, h.MaxQuotedAdjustedHigh = 0, 0
+	}
+	suffix := ""
+	if len(notes) > 0 {
+		suffix = " [" + strings.Join(notes, "; ") + "]"
+	}
 	switch {
 	case anyAbove:
 		h.VerdictCode = verdictExceeds
-		h.Verdict = fmt.Sprintf("exceeds budget of %g%% of one CPU: at least one instance's 95%% lower bound is above it", budget)
+		h.Verdict = fmt.Sprintf("exceeds budget of %g%% of one CPU: at least one result's 95%% lower bound is above it%s", budget, suffix)
 	case allBelow:
 		h.VerdictCode = verdictWithin
-		h.Verdict = fmt.Sprintf("within budget of %g%% of one CPU: every instance's rate-adjusted upper bound is below it (max %+.4f, instance %s)", budget, h.MaxAdjustedCIHigh, h.MaxFromInstance)
+		h.Verdict = fmt.Sprintf("within budget of %g%% of one CPU: every instance's rate-adjusted upper bound is below it (max %+.4f, quoted %+.4f, instance %s)", budget, h.MaxAdjustedCIHigh, h.MaxQuotedAdjustedHigh, h.MaxFromInstance)
 	default:
 		h.VerdictCode = verdictInconclusive
-		h.Verdict = fmt.Sprintf("inconclusive: an instance's rate-adjusted upper bound is not below the budget of %g%% of one CPU (max %+.4f, instance %s), and no lower bound is above it", budget, h.MaxAdjustedCIHigh, h.MaxFromInstance)
+		h.Verdict = fmt.Sprintf("inconclusive: not every instance's rate-adjusted upper bound is shown below the budget of %g%% of one CPU (max %+.4f, quoted %+.4f, instance %s), and no lower bound is above it%s", budget, h.MaxAdjustedCIHigh, h.MaxQuotedAdjustedHigh, h.MaxFromInstance, suffix)
 	}
 	return h
 }
@@ -629,6 +729,8 @@ type setupThroughput struct {
 type memoryRow struct {
 	InstanceID string `json:"instance_id"`
 	VmHWMBytes uint64 `json:"max_vm_hwm_bytes"`
+	// Carried marks a replaced instance's evidence, which counts toward the max.
+	Carried bool `json:"carried_from_replaced,omitempty"`
 }
 
 type setupMemory struct {
@@ -655,7 +757,10 @@ type setupSummary struct {
 	PreemptMode   string        `json:"preempt_mode"`
 	Instances     []instanceRow `json:"instances"`
 	Headline      setupHeadline `json:"headline"`
-	Secondary     randomEffects `json:"secondary_cpu_estimate"`
+	// Secondary is absent when a row is cpu_unconfirmed; SecondaryOmittedReason
+	// says so.
+	Secondary              *randomEffects `json:"secondary_cpu_estimate,omitempty"`
+	SecondaryOmittedReason string         `json:"secondary_cpu_omitted_reason,omitempty"`
 	// SecondaryMeanRateAdjustmentPct is the mean over the instances of their rate
 	// shortfall adjustment: the secondary estimate is not rate-adjusted, so this
 	// is how much the headline bounds moved up from the raw intervals.
@@ -665,11 +770,18 @@ type setupSummary struct {
 	Loss                           []lossRow        `json:"loss_at_fixed_load"`
 }
 
+// replacedRecord is one replaced instance and what its evidence contributes.
 type replacedRecord struct {
-	InstanceID string   `json:"instance_id"`
-	Setup      string   `json:"setup"`
-	LaunchedAt string   `json:"launched_at"`
-	Reasons    []string `json:"reasons"`
+	InstanceID   string        `json:"instance_id"`
+	Setup        string        `json:"setup"`
+	LaunchedAt   string        `json:"launched_at"`
+	Reasons      []string      `json:"reasons"`
+	LedgerID     string        `json:"ledger_id,omitempty"`
+	EvidencePath string        `json:"evidence_path,omitempty"`
+	Evidence     []evidenceRef `json:"evidence"`
+	// Carried is the evidence against the claim that the replacement does not
+	// remove; nil for a replacement with no evidence to carry.
+	Carried *carriedEvidence `json:"carried_forward,omitempty"`
 }
 
 // summaryCommon is what was checked identical across every verdict.
@@ -715,6 +827,7 @@ func buildOverheadSummary(ins []summaryInput, labels []string, log instanceLogIn
 	if refusals := summaryChecks(ins, labels, log); len(refusals) > 0 {
 		return overheadSummary{}, fmt.Errorf("refusing to summarize:\n  %s", strings.Join(refusals, "\n  "))
 	}
+	replaced, _ := replacementChecks(log, replacementContextFor(ins))
 	h0 := ins[0].V.Host
 	budget := h0.BudgetPct
 	s := overheadSummary{
@@ -736,7 +849,13 @@ func buildOverheadSummary(ins []summaryInput, labels []string, log instanceLogIn
 				g = append(g, in)
 			}
 		}
-		ss, err := summarizeSetup(l, g, budget)
+		var carried []replacedRecord
+		for _, rr := range replaced {
+			if rr.Setup == l && rr.Carried != nil {
+				carried = append(carried, rr)
+			}
+		}
+		ss, err := summarizeSetup(l, g, budget, carried)
 		if err != nil {
 			return overheadSummary{}, err
 		}
@@ -751,40 +870,59 @@ func buildOverheadSummary(ins []summaryInput, labels []string, log instanceLogIn
 	if s.Memory.MaxVmHWMBytes >= s.Memory.BudgetBytes {
 		s.Memory.VerdictCode = verdictExceeds
 	}
-	for _, e := range log.Entries {
-		if e.Outcome == outcomeReplaced {
-			s.Replaced = append(s.Replaced, replacedRecord{InstanceID: e.InstanceID, Setup: e.Setup, LaunchedAt: e.LaunchedAt, Reasons: e.Reasons})
-		}
-	}
+	s.Replaced = replaced
 	return s, nil
 }
 
-func summarizeSetup(label string, g []summaryInput, budget float64) (setupSummary, error) {
+func summarizeSetup(label string, g []summaryInput, budget float64, replaced []replacedRecord) (setupSummary, error) {
 	h := g[0].V.Host
 	ss := setupSummary{Label: label, KernelRelease: h.KernelRelease, PreemptMode: h.PreemptMode, Loss: []lossRow{}}
 	var lowers, means []float64
 	var adjSum float64
+	var carriedCPUs []carriedCPU
+	for _, rr := range replaced {
+		if rr.Carried != nil && rr.Carried.CPU != nil {
+			carriedCPUs = append(carriedCPUs, *rr.Carried.CPU)
+		}
+	}
+	var unconfirmed []string
 	for _, in := range g {
 		c := in.V.CPUDelta
 		st := c.OnOff.Headline.Stats
-		ss.Instances = append(ss.Instances, instanceRow{
+		row := instanceRow{
 			InstanceID: in.V.Host.InstanceID, VerdictFile: in.Path, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh,
-			RateShortfallAdjustmentPct: *c.RateShortfallAdjustmentPct, AdjustedCIHigh: *c.AdjustedCIHigh,
-			VerdictCode: c.VerdictCode, AAHalfWidth: c.AAPrecision.HalfWidth,
-		})
+			RateShortfallAdjustmentPct: *c.RateShortfallAdjustmentPct, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh,
+			VerdictCode: c.VerdictCode, AAHalfWidth: c.AAPrecision.HalfWidth, Status: rowStatusPublishable,
+		}
+		if codes, ok := cpuUnconfirmedCodes(in.V, budget); ok {
+			row.Status, row.UnconfirmedCodes = rowStatusCPUUnconfirmed, codes
+			unconfirmed = append(unconfirmed, in.V.Host.InstanceID)
+		}
+		ss.Instances = append(ss.Instances, row)
 		lowers = append(lowers, st.CILow)
 		adjSum += *c.RateShortfallAdjustmentPct
 		means = append(means, st.Mean)
 	}
-	ss.Headline = intersectionUnion(ss.Instances, lowers, budget)
-	sec, err := secondaryEstimate(means)
-	if err != nil {
-		return setupSummary{}, fmt.Errorf("setup %s secondary estimate: %w", label, err)
+	ss.Headline = intersectionUnion(ss.Instances, lowers, carriedCPUs, budget)
+	if len(unconfirmed) == 0 {
+		sec, err := secondaryEstimate(means)
+		if err != nil {
+			return setupSummary{}, fmt.Errorf("setup %s secondary estimate: %w", label, err)
+		}
+		ss.Secondary = &sec
+		ss.SecondaryMeanRateAdjustmentPct = adjSum / float64(len(g))
+	} else {
+		ss.SecondaryOmittedReason = fmt.Sprintf("instance(s) %s are cpu_unconfirmed, so their CPU results are not estimates of the agent's cost", strings.Join(unconfirmed, ", "))
 	}
-	ss.Secondary = sec
-	ss.SecondaryMeanRateAdjustmentPct = adjSum / float64(len(g))
 
 	ss.Memory = setupMemory{BudgetByte: g[0].V.Memory.BudgetBytes}
+	for _, rr := range replaced {
+		if rr.Carried == nil || rr.Carried.OnArms == 0 {
+			continue
+		}
+		ss.Memory.Instances = append(ss.Memory.Instances, memoryRow{InstanceID: rr.InstanceID, VmHWMBytes: rr.Carried.MaxVmHWMBytes, Carried: true})
+		ss.Memory.MaxVmHWM = max(ss.Memory.MaxVmHWM, rr.Carried.MaxVmHWMBytes)
+	}
 	for _, in := range g {
 		m := in.V.Memory.MaxVmHWMBytes
 		ss.Memory.Instances = append(ss.Memory.Instances, memoryRow{InstanceID: in.V.Host.InstanceID, VmHWMBytes: m})
@@ -825,6 +963,8 @@ func summarizeSetup(label string, g []summaryInput, budget float64) (setupSummar
 			}
 		}
 		switch {
+		case len(unconfirmed) > 0:
+			tp.OmittedReason = fmt.Sprintf("instance(s) %s are cpu_unconfirmed, so the setup's throughput is not pooled", strings.Join(unconfirmed, ", "))
 		case missingW:
 			tp.OmittedReason = "closed W is missing (0) for at least one instance, so the instances cannot be shown to be the same load"
 		case !sameW:
@@ -851,13 +991,20 @@ func (s overheadSummary) summary() string {
 		p("\n== Setup %s: kernel %s, preempt %s ==\n", ss.Label, ss.KernelRelease, ss.PreemptMode)
 		p("HEADLINE (intersection-union over instances, rate-adjusted upper bounds): %s\n  %s\n", ss.Headline.VerdictCode, ss.Headline.Verdict)
 		for _, r := range ss.Instances {
-			p("  instance %s: mean %+.4f, 95%% CI %+.4f to %+.4f, adjusted upper bound %+.4f, n %d, %s, A/A half-width %.4f\n",
-				r.InstanceID, r.Mean, r.CILow, r.CIHigh, r.AdjustedCIHigh, r.N, r.VerdictCode, r.AAHalfWidth)
+			p("  instance %s: mean %+.4f, 95%% CI %+.4f to %+.4f, adjusted upper bound %+.4f, quoted upper bound %+.4f, n %d, %s, A/A half-width %.4f, %s",
+				r.InstanceID, r.Mean, r.CILow, r.CIHigh, r.AdjustedCIHigh, r.QuotedAdjustedHigh, r.N, r.VerdictCode, r.AAHalfWidth, r.Status)
+			if len(r.UnconfirmedCodes) > 0 {
+				p(" (%s)", strings.Join(r.UnconfirmedCodes, ", "))
+			}
+			p("\n")
 		}
-		e := ss.Secondary
-		p("  CPU random-effects estimate (%s): mean %+.4f, SD %.4f, SE %.4f, 95%% CI %+.4f to %+.4f (t %.4f, df %d, k %d)\n",
-			e.Label, e.Mean, e.SD, e.SE, e.CILow, e.CIHigh, e.TCrit, e.DF, e.K)
-		p("    not rate-adjusted: the instances' mean rate shortfall adjustment is %.4f (the headline bounds include it)\n", ss.SecondaryMeanRateAdjustmentPct)
+		if e := ss.Secondary; e != nil {
+			p("  CPU random-effects estimate (%s): mean %+.4f, SD %.4f, SE %.4f, 95%% CI %+.4f to %+.4f (t %.4f, df %d, k %d)\n",
+				e.Label, e.Mean, e.SD, e.SE, e.CILow, e.CIHigh, e.TCrit, e.DF, e.K)
+			p("    not rate-adjusted: the instances' mean rate shortfall adjustment is %.4f (the headline bounds include it)\n", ss.SecondaryMeanRateAdjustmentPct)
+		} else {
+			p("  CPU random-effects estimate omitted: %s\n", ss.SecondaryOmittedReason)
+		}
 		if tp := ss.Throughput; tp != nil {
 			for _, r := range tp.Instances {
 				p("  throughput, instance %s: W %d, mean %+.3f%%, 95%% CI %+.3f%% to %+.3f%%, n %d, %s\n", r.InstanceID, r.ClosedW, r.Mean, r.CILow, r.CIHigh, r.N, r.VerdictCode)
@@ -881,6 +1028,12 @@ func (s overheadSummary) summary() string {
 		p("Replaced instances:\n")
 		for _, r := range s.Replaced {
 			p("  %s (setup %s, launched %s): %s\n", r.InstanceID, r.Setup, r.LaunchedAt, strings.Join(r.Reasons, "; "))
+			if c := r.Carried; c != nil {
+				p("    carried forward: %s; %d on arms with a VmHWM, max %.2f MiB (over budget: %v)\n", c.CPUNote, c.OnArms, mib(c.MaxVmHWMBytes), c.MemoryOverBudget)
+				if c.CPU != nil {
+					p("    CPU %s: mean %+.4f, 95%% CI %+.4f to %+.4f, adjusted upper bound %+.4f, n %d\n", c.CPU.VerdictCode, c.CPU.Mean, c.CPU.CILow, c.CPU.CIHigh, c.CPU.AdjustedCIHigh, c.CPU.N)
+				}
+			}
 		}
 	}
 	for _, in := range s.Inputs {
@@ -924,6 +1077,9 @@ func runOverheadSummaryCmd(args []string) error {
 	}
 	log, err := loadInstanceLog(*logPath)
 	if err != nil {
+		return err
+	}
+	if err := loadEvidenceFiles(&log); err != nil {
 		return err
 	}
 	s, err := buildOverheadSummary(ins, labels, log)
