@@ -12,6 +12,7 @@ package main
 // bisection outward from the sample mean.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -193,6 +194,21 @@ type signFlipCI struct {
 	GateApplied  bool    `json:"gate_applied"`
 	Error        string  `json:"error,omitempty"`
 	Note         string  `json:"note,omitempty"`
+}
+
+// MarshalJSON leaves the bounds out when the interval could not be computed: a
+// written 0 next to the error would read as a bound.
+func (s signFlipCI) MarshalJSON() ([]byte, error) {
+	type plain signFlipCI
+	if s.Error == "" {
+		return json.Marshal(plain(s))
+	}
+	return json.Marshal(struct {
+		Method      string `json:"method"`
+		GateApplied bool   `json:"gate_applied"`
+		Error       string `json:"error"`
+		Note        string `json:"note,omitempty"`
+	}{s.Method, s.GateApplied, s.Error, s.Note})
 }
 
 // evaluateSignFlip computes the cross-check for the CPU headline and the

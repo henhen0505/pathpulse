@@ -68,6 +68,7 @@ type lossRepeatFields struct {
 	DialErrors       *uint64  `json:"generator_dial_errors"`
 	PreconnectErrors *uint64  `json:"generator_preconnect_errors"`
 	Seconds          *float64 `json:"steady_measured_seconds"`
+	TopPolls         *int     `json:"top_polls"`
 }
 
 // loadLossRunInput reads a complete rate-sweep report of the current schema. A
@@ -157,8 +158,12 @@ type lossRepeat struct {
 	PreconnectErrors *uint64 `json:"repeat_preconnect_errors"`
 	TWOverflowDelta  *uint64 `json:"tcp_tw_overflow_delta"`
 	PacerDropped     uint64  `json:"window_pacer_dropped"`
-	OnTarget         bool    `json:"on_target"`
-	NoUnexplained    bool    `json:"no_unexplained_loss_supported"`
+	// TopPollsPerSec is the observer's /top polls per steady second: a stalled
+	// observer shows as a rate well under 1000 / top_poll_interval_ms. A diagnostic,
+	// never a gate; nil for a report that did not record the poll count.
+	TopPollsPerSec *float64 `json:"top_polls_per_steady_second"`
+	OnTarget       bool     `json:"on_target"`
+	NoUnexplained  bool     `json:"no_unexplained_loss_supported"`
 }
 
 // lossAtFixedLoad is the verdict's loss section.
@@ -262,6 +267,10 @@ func lossAtFixedLoadFor(l *lossRunInput, rate int, protoTol int64) lossAtFixedLo
 			TWOverflowDelta: r.TWOverflowDelta, PacerDropped: r.WindowDropped,
 			OnTarget: r.OnTarget, NoUnexplained: r.NoUnexplainedLossSupported,
 		}
+		if f.TopPolls != nil && f.Seconds != nil && *f.Seconds > 0 && !math.IsInf(*f.Seconds, 0) {
+			per := float64(*f.TopPolls) / *f.Seconds
+			rep.TopPollsPerSec = &per
+		}
 		out.NoUnexplainedLossSupported = out.NoUnexplainedLossSupported && r.NoUnexplainedLossSupported
 		out.OnTarget = out.OnTarget && r.OnTarget
 
@@ -312,4 +321,12 @@ func lossAtFixedLoadFor(l *lossRunInput, rate int, protoTol int64) lossAtFixedLo
 		fail(codeLossRunTWOverflow, "%s", capped(twBad))
 	}
 	return finish()
+}
+
+// polledText formats a repeat's /top polls per steady second for the summary.
+func polledText(p *float64) string {
+	if p == nil {
+		return "not recorded"
+	}
+	return fmt.Sprintf("%.2f", *p)
 }

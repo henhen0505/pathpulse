@@ -167,8 +167,8 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 	}
 	for i := range b.Arms {
 		a := &b.Arms[i]
-		if a.System != nil && a.WindowSeconds > 0 && i < len(fields) {
-			for _, name := range missingGateFields(fields[i]) {
+		if a.WindowSeconds > 0 && i < len(fields) {
+			for _, name := range missingGateFields(fields[i], a.System != nil) {
 				add(newInvalidReason(codeGateInputsMissing, a, "arm %s record lacks %s, so the gates cannot be applied", a.Label, name))
 			}
 		}
@@ -216,12 +216,14 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 		if !g.ExitClean && !hasCode(a, codeDaemonUncleanExit) {
 			add(newInvalidReason(codeDaemonUncleanExit, a, "arm %s records exit_clean false", a.Label))
 		}
+		// Recursion misses on an on arm: the agent skipped work.
+		fails := recursionFailures("", g.Recursion)
 		// A missing loss record always comes with an earlier agent reason; with
 		// none it is an edit.
-		if g.Loss == nil && hasAgentCause(a) {
-			continue
+		if g.Loss != nil || !hasAgentCause(a) {
+			fails = append(fails, lossRecordFailures("", g.Loss)...)
 		}
-		if fails := lossRecordFailures("", g.Loss); len(fails) > 0 {
+		if len(fails) > 0 {
 			add(newInvalidReason(codeLossGateFailed, a, "arm %s: %v", a.Label, fails))
 		}
 	}
@@ -233,7 +235,7 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 }
 
 // missingGateFields names the gate inputs an arm's record does not carry.
-func missingGateFields(f armGateFields) []string {
+func missingGateFields(f armGateFields, hasSystem bool) []string {
 	var out []string
 	if f.AttemptsPerSec == nil {
 		out = append(out, "attempts_per_sec")
@@ -247,8 +249,25 @@ func missingGateFields(f armGateFields) []string {
 	if f.TotalPreconnectErrors == nil {
 		out = append(out, "arm_total_preconnect_errors")
 	}
-	if f.System == nil || f.System.IdlePctOfTotal == nil {
-		out = append(out, "system_cpu.idle_pct_of_total")
+	if !hasSystem {
+		// The arm recorded no system record, and says why; its own keys are not
+		// expected.
+		return out
+	}
+	if f.System == nil {
+		return append(out, "system_cpu")
+	}
+	for _, k := range []struct {
+		name string
+		v    *float64
+	}{
+		{"system_cpu.idle_pct_of_total", f.System.IdlePctOfTotal},
+		{"system_cpu.steal_pct_of_total", f.System.StealPctOfTotal},
+		{"system_cpu.busy_pct_of_one_cpu", f.System.BusyPct},
+	} {
+		if k.v == nil {
+			out = append(out, k.name)
+		}
 	}
 	return out
 }

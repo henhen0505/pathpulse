@@ -38,6 +38,9 @@ const (
 	verdictNoDiff       = "no_difference_resolved"
 	verdictInconclusive = "inconclusive"
 	verdictResolved     = "difference_resolved"
+	// verdictInsufficient is a headline with fewer than 2 valid blocks: there is
+	// no interval to judge. It is never publishable.
+	verdictInsufficient = "insufficient_valid_blocks"
 	// Anomalies: a resolved result in the direction no cost of the agent can
 	// produce. They point at a harness or accounting problem and are never
 	// publishable.
@@ -194,6 +197,8 @@ type overheadVerdict struct {
 	Inputs []inputRecord `json:"inputs"`
 	Ledger *inputRecord  `json:"ledger,omitempty"`
 	Host   verdictHost   `json:"host"`
+	// AnalyzerBinary is the build of the overhead-report that wrote this verdict.
+	AnalyzerBinary binaryInfo `json:"analyzer_binary"`
 	// Calibration is the recomputed closed-W recommendation; set with closed reports.
 	Calibration   *calibrationVerdict `json:"calibration,omitempty"`
 	Memory        memoryVerdict       `json:"memory"`
@@ -210,10 +215,18 @@ type overheadVerdict struct {
 // A/A analyses. The refusal checks have already passed.
 func gateReasons(onoff, aa reportAnalysis) []string {
 	var out []string
-	if onoff.Valid < minPublishBlocks {
+	switch {
+	case !onoff.hasStats():
+		out = append(out, onoff.tooFewValidReason())
+	case onoff.Valid < minPublishBlocks:
 		out = append(out, fmt.Sprintf("only %d valid on-off blocks, need at least %d", onoff.Valid, minPublishBlocks))
 	}
-	if !aa.Headline.Stats.includesZero() {
+	// An A/A with no interval says nothing about the harness, so its CI is not
+	// read as "includes 0".
+	switch {
+	case !aa.hasStats():
+		out = append(out, aa.tooFewValidReason())
+	case !aa.Headline.Stats.includesZero():
 		out = append(out, fmt.Sprintf("A/A control CI %+.3f to %+.3f excludes 0: the harness shows a difference between identical arms", aa.Headline.Stats.CILow, aa.Headline.Stats.CIHigh))
 	}
 	out = append(out, onoff.LossFailures...)
@@ -305,6 +318,12 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 
 	refusals, dirty := regateRefusals, []string(nil)
+	// This binary re-derives every gate, so its own build is checked like the
+	// collectors': a modified or unknown build is dirty.
+	analyzer := analyzerBinary()
+	for _, r := range analyzerProblems(analyzer) {
+		dirty = append(dirty, "overhead-report: "+r)
+	}
 	fixedRate, err := parseLoadSpec(fixedOnOff.Rep.Load)
 	if err != nil {
 		refusals = append(refusals, fixedOnOff.Path+": "+err.Error())
@@ -376,6 +395,11 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		Unpublishable: append(append(machineIDUnpublishable(all), regateUnpublishable...), scopeUnpublishable(fixedOnOff.Rep.Load, budget)...),
 		Host:          buildHost(fixedOnOff, closedOnOff, budget),
 	}
+	v.AnalyzerBinary = analyzer
+	if r := analyzerMismatchReason(analyzer, v.Host.BenchRevision); r != "" {
+		v.Unpublishable = append(v.Unpublishable, r)
+	}
+	v.Unpublishable = append(v.Unpublishable, protocolNotPinnedReasons()...)
 	v.Unpublishable = append(v.Unpublishable, seedUnpublishable...)
 	if led != nil {
 		rec := ledgerRecord(*led)
@@ -414,24 +438,33 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		Name: fmt.Sprintf("CPU delta at %s (fixed load)", on.Load), Unit: "% of one CPU, agent-on minus agent-off, system-wide",
 		Load: on.Load, BudgetPct: &budget, OnOff: on, AA: aa,
 	}
-	cpu.VerdictCode, cpu.VerdictText = cpuVerdict(on.Headline.Stats, rate.ShortfallPct, budget)
-	rawHigh := on.Headline.Stats.CIHigh
-	adjHigh := rawHigh + rate.ShortfallPct
-	cpu.CIHigh, cpu.RateShortfallAdjustmentPct, cpu.AdjustedCIHigh = &rawHigh, &rate.ShortfallPct, &adjHigh
+	cpu.RateShortfallAdjustmentPct = &rate.ShortfallPct
 	cpu.PacerDiagnostic = &rate.Pacer
-	below := adjHigh < budget
-	cpu.WithinBudget = &below
-	fillHeadline(&cpu)
-	prec, precReason := aaPrecisionFor(cpu.VerdictCode, aa.Headline.Stats.HalfWidth, adjHigh, budget)
-	cpu.AAPrecision = &prec
 	var extra []string
-	if cpu.VerdictCode == verdictAnomalyNegative {
-		extra = append(extra, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
+	if on.hasStats() {
+		cpu.VerdictCode, cpu.VerdictText = cpuVerdict(on.Headline.Stats, rate.ShortfallPct, budget)
+		rawHigh := on.Headline.Stats.CIHigh
+		adjHigh := rawHigh + rate.ShortfallPct
+		cpu.CIHigh, cpu.AdjustedCIHigh = &rawHigh, &adjHigh
+		below := adjHigh < budget
+		cpu.WithinBudget = &below
+		if aa.hasStats() {
+			prec, precReason := aaPrecisionFor(cpu.VerdictCode, aa.Headline.Stats.HalfWidth, adjHigh, budget)
+			cpu.AAPrecision = &prec
+			extra = append(extra, precReason)
+		}
+		if cpu.VerdictCode == verdictAnomalyNegative {
+			extra = append(extra, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
+		}
+		sum := sha256.Sum256(fixedOnOff.Raw)
+		sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, budget, binary.BigEndian.Uint64(sum[:8]))
+		cpu.SignFlipCI = sf
+		extra = append(extra, systemBelowAgentReason(rawHigh, meanAgentPct(on)), sfReason)
+	} else {
+		cpu.VerdictCode = verdictInsufficient
+		cpu.VerdictText = "no verdict: " + on.StatsUnavailable
 	}
-	sum := sha256.Sum256(fixedOnOff.Raw)
-	sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, budget, binary.BigEndian.Uint64(sum[:8]))
-	cpu.SignFlipCI = sf
-	extra = append(extra, systemBelowAgentReason(rawHigh, meanAgentPct(on)), precReason, sfReason)
+	fillHeadline(&cpu)
 	for _, r := range extra {
 		if r != "" {
 			cpu.Unpublishable = append(cpu.Unpublishable, r)
@@ -449,7 +482,11 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 			Name: "Throughput delta at saturation (closed load)", Unit: "% change in successes per second, agent-on vs agent-off",
 			Load: on.Load, OnOff: on, AA: aa,
 		}
-		tp.VerdictCode, tp.VerdictText = throughputVerdict(on.Headline.Stats)
+		if on.hasStats() {
+			tp.VerdictCode, tp.VerdictText = throughputVerdict(on.Headline.Stats)
+		} else {
+			tp.VerdictCode, tp.VerdictText = verdictInsufficient, "no verdict: "+on.StatsUnavailable
+		}
 		fillHeadline(&tp)
 		closedW := v.Host.Closed.ClosedW
 		if cal != nil {
@@ -471,7 +508,7 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 }
 
 func fillHeadline(h *headlineResult) {
-	h.AAIncludesZero = h.AA.Headline.Stats.includesZero()
+	h.AAIncludesZero = h.AA.hasStats() && h.AA.Headline.Stats.includesZero()
 	h.NoiseFloorHalfWidth = h.AA.Headline.Stats.HalfWidth
 	h.Unpublishable = gateReasons(h.OnOff, h.AA)
 	h.Publishable = len(h.Unpublishable) == 0
@@ -483,7 +520,7 @@ func (v overheadVerdict) summary() string {
 
 	p("OVERHEAD VERDICT\n\n")
 	p("%s\n  %s\n", v.CPUDelta.Name, v.CPUDelta.VerdictText)
-	p("  n=%d valid blocks, p=%.4g (sign-flip)\n", v.CPUDelta.OnOff.Headline.Stats.N, *v.CPUDelta.OnOff.Headline.Stats.PValue)
+	p("  n=%d valid blocks, p=%s (sign-flip)\n", v.CPUDelta.OnOff.Headline.Stats.N, pValueText(v.CPUDelta.OnOff.Headline.Stats.PValue))
 	if c := v.CPUDelta; c.CIHigh != nil && c.RateShortfallAdjustmentPct != nil && c.AdjustedCIHigh != nil {
 		p("  upper bound: raw %+.4f + rate shortfall adjustment %.4f = adjusted %+.4f (the budget decision uses the adjusted bound)\n", *c.CIHigh, *c.RateShortfallAdjustmentPct, *c.AdjustedCIHigh)
 	}
@@ -514,7 +551,7 @@ func (v overheadVerdict) summary() string {
 	}
 	if v.Throughput != nil {
 		s := v.Throughput.OnOff.Headline.Stats
-		p("\n%s\n  %s\n  n=%d valid blocks, p=%.4g (sign-flip)\n", v.Throughput.Name, v.Throughput.VerdictText, s.N, *s.PValue)
+		p("\n%s\n  %s\n  n=%d valid blocks, p=%s (sign-flip)\n", v.Throughput.Name, v.Throughput.VerdictText, s.N, pValueText(s.PValue))
 	} else {
 		p("\n%s: not analyzed (no closed-load reports given)\n", "Throughput delta at saturation (closed load)")
 	}
@@ -538,6 +575,10 @@ func (v overheadVerdict) summary() string {
 	if len(l.Blockers) > 0 {
 		p("  blockers: %s\n", strings.Join(l.Blockers, ", "))
 	}
+	for _, r := range l.Repeats {
+		p("  repeat %d: /top polls per steady second %s (diagnostic; the observer polls every %d ms, so about %d)\n",
+			r.RunIndex, polledText(r.TopPollsPerSec), topSamplerPollInterval.Milliseconds(), time.Second/topSamplerPollInterval)
+	}
 
 	p("\nPUBLISHABLE: %v\n", v.Publishable)
 	if !v.Publishable {
@@ -559,6 +600,7 @@ func (v overheadVerdict) summary() string {
 	}
 	p("\nHost: boot %s machine %s instance %s (%s), kernel %s, preempt %s\n",
 		v.Host.BootID, v.Host.MachineID, v.Host.InstanceID, v.Host.InstanceType, v.Host.KernelRelease, v.Host.PreemptMode)
+	p("Analyzer: overhead-report build %s\n", analyzerLabel(v.AnalyzerBinary))
 	for _, in := range v.Inputs {
 		p("Input %s: %s sha256 %s (%d bytes)\n", in.Role, in.Path, in.SHA256, in.Bytes)
 	}
@@ -572,8 +614,12 @@ func (v overheadVerdict) summary() string {
 	for _, h := range v.headlines() {
 		p("\n== %s (%s) ==\n", h.Name, h.Load)
 		a := h.AA.Headline.Stats
-		p("A/A control: mean %+.4f, 95%% CI %+.4f to %+.4f, includes 0: %v\n", a.Mean, a.CILow, a.CIHigh, h.AAIncludesZero)
-		if !h.AAIncludesZero {
+		if h.AA.hasStats() {
+			p("A/A control: mean %+.4f, 95%% CI %+.4f to %+.4f, includes 0: %v\n", a.Mean, a.CILow, a.CIHigh, h.AAIncludesZero)
+		} else {
+			p("A/A control: no interval (%s)\n", h.AA.StatsUnavailable)
+		}
+		if h.AA.hasStats() && !h.AAIncludesZero {
 			p("*** A/A CI EXCLUDES 0: THE HARNESS FINDS A DIFFERENCE BETWEEN IDENTICAL ARMS; NOT PUBLISHABLE ***\n")
 		}
 		p("A/A noise floor (CI half-width): %.4f %s\n", h.NoiseFloorHalfWidth, h.OnOff.Headline.Unit)
@@ -603,8 +649,12 @@ func writeAnalysis(b *strings.Builder, role string, a reportAnalysis) {
 		p("  excluded block %d (%s): %s\n", e.Block, e.Status, e.Reason)
 	}
 	s := a.Headline.Stats
-	p("  %s [%s]: mean %+.4f, sd %.4f, n %d, 95%% CI %+.4f to %+.4f (t %.4f, df %d), sign-flip p %.4g\n",
-		a.Headline.Name, a.Headline.Unit, s.Mean, s.SD, s.N, s.CILow, s.CIHigh, s.TCrit, s.DF, *s.PValue)
+	if !a.hasStats() {
+		p("  %s [%s]: no statistics (%s)\n", a.Headline.Name, a.Headline.Unit, a.StatsUnavailable)
+	} else {
+		p("  %s [%s]: mean %+.4f, sd %.4f, n %d, 95%% CI %+.4f to %+.4f (t %.4f, df %d), sign-flip p %s\n",
+			a.Headline.Name, a.Headline.Unit, s.Mean, s.SD, s.N, s.CILow, s.CIHigh, s.TCrit, s.DF, pValueText(s.PValue))
+	}
 	for _, c := range a.Components {
 		cs := c.Stats
 		p("  component %s [%s]: mean %+.4f, sd %.4f, 95%% CI %+.4f to %+.4f\n", c.Name, c.Unit, cs.Mean, cs.SD, cs.CILow, cs.CIHigh)

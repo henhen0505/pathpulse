@@ -518,6 +518,7 @@ func TestPublishabilityGatesEachAlone(t *testing.T) {
 		eight(r)
 		ohrArmByLabel(r, 0, "off").AttemptsPerSec = 500
 	}
+	eightAA := func(r *overheadReport) { *r = ohrAAReport(8) }
 	onArm := func(r *overheadReport) *onArmResult { return ohrOnArm(r, 3) }
 	cases := []struct {
 		name   string
@@ -525,9 +526,9 @@ func TestPublishabilityGatesEachAlone(t *testing.T) {
 		mutAA  func(*overheadReport)
 		reason string
 	}{
-		{"n=7", seven, nil, "only 7 valid on-off blocks"},
+		{"n=7", seven, eightAA, "only 7 valid on-off blocks"},
 		{"aa excludes 0", nil, func(r *overheadReport) {
-			*r = ohrReport(overheadAA, "fixed:1000", []float64{1.0, 1.1, 0.9, 1.05, 0.95, 1.0, 1.02, 0.98}, nil)
+			*r = ohrReport(overheadAA, "fixed:1000", []float64{1.0, 1.1, 0.9, 1.05, 0.95, 1.0, 1.02, 0.98, 1.0, 1.0}, nil)
 		}, "A/A control CI"},
 		{"aa half-width, favorable verdict", nil, func(r *overheadReport) {
 			*r = ohrReport(overheadAA, "fixed:1000", ohrWideAA, nil)
@@ -561,7 +562,7 @@ func TestPublishabilityGatesEachAlone(t *testing.T) {
 		t.Errorf("negative hook gap should pass: %v %v", err, v.CPUDelta.Unpublishable)
 	}
 	// n=8 passes.
-	v, err = ohrVerdict(t, eight, nil, false)
+	v, err = ohrVerdict(t, eight, eightAA, false)
 	if err != nil || !v.Publishable {
 		t.Errorf("n=8 should pass: %v %v", err, v.CPUDelta.Unpublishable)
 	}

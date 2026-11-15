@@ -43,6 +43,7 @@ const (
 	codeRunWithoutEnd          = "run_without_end"
 	codeOverlappingRuns        = "overlapping_runs"
 	codeCalibrationOrder       = "calibration_order"
+	codeRoleNotReported        = "role_not_reported"
 )
 
 // maxListedLedgerFindings bounds how many findings of one kind are listed.
@@ -53,6 +54,13 @@ const maxListedLedgerFindings = 5
 type ledgerLine struct {
 	Pos  int
 	Time time.Time
+}
+
+// ledgerLineInfo is what the overlap checks need of one line: when it was written
+// and on which boot (the header has none).
+type ledgerLineInfo struct {
+	Time   time.Time
+	BootID string
 }
 
 // ledgerRunRecord is one run: its start line and, when it has one, its end.
@@ -71,8 +79,8 @@ type ledgerInput struct {
 	Header ledgerHeader
 	// Runs are in start-line order.
 	Runs []*ledgerRunRecord
-	// LineTimes holds the time of the line at each position, header first.
-	LineTimes []time.Time
+	// Lines describes the line at each position, header first.
+	Lines []ledgerLineInfo
 }
 
 func (l ledgerInput) run(id string) *ledgerRunRecord {
@@ -121,7 +129,7 @@ func parseLedger(raw []byte) (ledgerInput, error) {
 			if err != nil {
 				return l, fmt.Errorf("header created_at: %w", err)
 			}
-			l.LineTimes = append(l.LineTimes, t)
+			l.Lines = append(l.Lines, ledgerLineInfo{Time: t})
 			continue
 		}
 		var probe struct {
@@ -144,7 +152,7 @@ func parseLedger(raw []byte) (ledgerInput, error) {
 				return l, fmt.Errorf("line %d: a second start line for run %s", pos, s.RunID)
 			}
 			l.Runs = append(l.Runs, &ledgerRunRecord{Start: &s, StartLine: ledgerLine{pos, t}})
-			l.LineTimes = append(l.LineTimes, t)
+			l.Lines = append(l.Lines, ledgerLineInfo{Time: t, BootID: s.BootID})
 		case ledgerTypeEnd:
 			var e ledgerEnd
 			if err := json.Unmarshal(line, &e); err != nil {
@@ -162,7 +170,7 @@ func parseLedger(raw []byte) (ledgerInput, error) {
 				return l, fmt.Errorf("line %d: a second end line for run %s", pos, e.RunID)
 			}
 			r.End, r.EndLine = &e, ledgerLine{pos, t}
-			l.LineTimes = append(l.LineTimes, t)
+			l.Lines = append(l.Lines, ledgerLineInfo{Time: t, BootID: e.BootID})
 		default:
 			return l, fmt.Errorf("line %d has type %q, want %q or %q", pos, probe.Type, ledgerTypeStart, ledgerTypeEnd)
 		}
@@ -196,15 +204,24 @@ type ledgerSubject struct {
 	MachineID string
 
 	Subcommand, Mode, Load string
+	// Blocks and Seed, when set, are the requested block count and seed the
+	// report records; the start line must say the same.
+	Blocks *int
+	Seed   *uint64
 }
 
 // ledgerSubjectFor describes an overhead (or calibrate) input.
 func ledgerSubjectFor(role string, in overheadInput) ledgerSubject {
-	return ledgerSubject{
+	s := ledgerSubject{
 		Role: role, Path: in.Path, Raw: in.Raw, Ref: in.Rep.LedgerRef,
 		MachineID:  in.Rep.Provenance.Host.MachineID,
 		Subcommand: "overhead", Mode: in.Rep.OverheadMode, Load: in.Rep.Load,
 	}
+	if m := in.Rep.OverheadMode; m == overheadOnOff || m == overheadAA {
+		blocks, seed := in.Rep.Requested, in.Rep.Seed
+		s.Blocks, s.Seed = &blocks, &seed
+	}
+	return s
 }
 
 func isCalibrateStart(s *ledgerStart) bool {
@@ -242,6 +259,13 @@ func ledgerProgress(s *ledgerStart, e *ledgerEnd) bool {
 		return atLeastOne(e.RunsCompleted) || atLeastOne(e.PointsCompleted)
 	}
 	return atLeastOne(e.BlocksCompleted)
+}
+
+func intPtrText(n *int) string {
+	if n == nil {
+		return "none"
+	}
+	return fmt.Sprint(*n)
 }
 
 // capped joins findings, listing at most maxListedLedgerFindings.
@@ -302,6 +326,7 @@ func checkLedger(l ledgerInput, subjects []ledgerSubject) ledgerFindings {
 			checkLedgerRole(&f, l, s, rec)
 		}
 	}
+	checkRolesReported(&f, l, matched)
 	checkLedgerOverlap(&f, l)
 	checkCalibrationOrder(&f, l, subjects, matched)
 	return f
@@ -366,47 +391,122 @@ func matchLedgerRun(f *ledgerFindings, l ledgerInput, s ledgerSubject, byRun map
 			return notFound("run %s started with %s %q, the report says %q", s.Ref.RunID, c.name, c.got, c.want)
 		}
 	}
+	if s.Blocks != nil && (st.Blocks == nil || *st.Blocks != *s.Blocks) {
+		return notFound("run %s started with blocks %s, the report requested %d", s.Ref.RunID, intPtrText(st.Blocks), *s.Blocks)
+	}
+	if s.Seed != nil && (st.Seed == nil || *st.Seed != *s.Seed) {
+		got := "none"
+		if st.Seed != nil {
+			got = fmt.Sprint(*st.Seed)
+		}
+		return notFound("run %s started with seed %s, the report's seed is %d", s.Ref.RunID, got, *s.Seed)
+	}
 	return rec
 }
 
 // checkLedgerRole applies the spent and hidden-run rules to subject s, whose
 // own run is rec, over every run on the ledger. A calibrate run is exempt from
-// the spent rule: it runs off arms only, so a rerun cannot select on the agent's
-// effect.
+// both: it runs off arms only, so a rerun cannot select on the agent's effect
+// and a killed one hides nothing. Calibrate runs still count for overlap.
 func checkLedgerRole(f *ledgerFindings, l ledgerInput, s ledgerSubject, rec *ledgerRunRecord) {
-	calibrate := isCalibrateStart(rec.Start)
 	role := ledgerRoleKey(rec.Start)
 	for _, o := range l.Runs {
-		if o == rec || !sameLedgerRole(rec.Start, o.Start) {
+		if o == rec || !sameLedgerRole(rec.Start, o.Start) || isCalibrateStart(o.Start) {
 			continue
 		}
 		switch {
 		case o.End == nil:
 			f.unpublishable(codeRunWithoutEnd, "%s (%s): run %s of the same role started at line %d and never ended; a run that was killed or lost is a hidden run", s.Path, role, o.Start.RunID, o.StartLine.Pos)
-		case !calibrate && ledgerProgress(o.Start, o.End):
+		case ledgerProgress(o.Start, o.End):
 			f.unpublishable(codeRoleSpent, "%s (%s): the role was already spent by run %s (line %d, ended %q after recording progress); reruns of a role that recorded a block are not allowed", s.Path, role, o.Start.RunID, o.StartLine.Pos, o.End.Status)
 		}
 	}
 }
 
+// reportedRole is the optional claim role family of a run: the closed-load
+// on-off and A/A runs and the loss run, or "" for any other run (calibrate,
+// reconcile and the like). The family ignores the worker count: a run at another
+// W is as much a result as the given one. The fixed-load on-off and A/A roles are
+// required inputs, so a second progress-bearing run of one is a spent role
+// (role_spent), never an unreported one.
+func reportedRole(s *ledgerStart) string {
+	if s.Subcommand == "rate-sweep" && s.LossTolerance != nil {
+		return roleLossRun
+	}
+	if s.Subcommand != "overhead" {
+		return ""
+	}
+	closed := strings.HasPrefix(s.Load, loadClosed+":")
+	switch {
+	case s.Mode == overheadOnOff && closed:
+		return roleClosedOnOff
+	case s.Mode == overheadAA && closed:
+		return roleClosedAA
+	}
+	return ""
+}
+
+// checkRolesReported flags a run of a claim role that ended with progress and
+// is not one of the verdict's inputs: its result exists and the verdict leaves
+// it out, so the reported results could have been picked. A run in the role of
+// a given input is the spent-role finding's, not repeated here.
+func checkRolesReported(f *ledgerFindings, l ledgerInput, matched map[string]*ledgerRunRecord) {
+	given := map[string]bool{}
+	givenRole := map[string]bool{}
+	for _, rec := range matched {
+		given[rec.Start.RunID] = true
+		givenRole[ledgerRoleKey(rec.Start)] = true
+	}
+	var found []string
+	for _, r := range l.Runs {
+		role := reportedRole(r.Start)
+		if role == "" || given[r.Start.RunID] || givenRole[ledgerRoleKey(r.Start)] || r.End == nil || !ledgerProgress(r.Start, r.End) {
+			continue
+		}
+		found = append(found, fmt.Sprintf("run %s (%s, load %q, line %d, ended %q)", r.Start.RunID, role, r.Start.Load, r.StartLine.Pos, r.End.Status))
+	}
+	if len(found) > 0 {
+		f.unpublishable(codeRoleNotReported, "%d run(s) of a claim role recorded progress and are not among the verdict's inputs: %s", len(found), capped(found))
+	}
+}
+
+// ledgerForever is the end of a run's interval when nothing shows it stopped.
+var ledgerForever = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
+
 // ledgerInterval is a run's [start, end] on the wall clock. A run with no end
-// line is open until the next line's time.
+// line is open until the first later line written on a different boot, which
+// proves it died, and forever if there is none.
 type ledgerInterval struct {
 	run        *ledgerRunRecord
 	start, end time.Time
+	// endPos is the line position after the run's last line: its end line, or for
+	// an unended run the first later line of another boot (len(Lines) if none).
+	endPos int
+}
+
+// ledgerOpenUntil is the position of the first line after run r's start that was
+// written on another boot, or len(Lines).
+func ledgerOpenUntil(l ledgerInput, r *ledgerRunRecord) int {
+	for pos := r.StartLine.Pos + 1; pos < len(l.Lines); pos++ {
+		if l.Lines[pos].BootID != r.Start.BootID {
+			return pos
+		}
+	}
+	return len(l.Lines)
 }
 
 func ledgerIntervals(f *ledgerFindings, l ledgerInput) []ledgerInterval {
 	var out []ledgerInterval
 	for _, r := range l.Runs {
 		iv := ledgerInterval{run: r, start: r.StartLine.Time}
-		switch {
-		case r.End != nil:
-			iv.end = r.EndLine.Time
-		case r.StartLine.Pos+1 < len(l.LineTimes):
-			iv.end = l.LineTimes[r.StartLine.Pos+1]
-		default:
-			iv.end = iv.start
+		if r.End != nil {
+			iv.end, iv.endPos = r.EndLine.Time, r.EndLine.Pos
+		} else {
+			iv.endPos = ledgerOpenUntil(l, r)
+			iv.end = ledgerForever
+			if iv.endPos < len(l.Lines) {
+				iv.end = l.Lines[iv.endPos].Time
+			}
 		}
 		if iv.end.Before(iv.start) {
 			f.refuse("run %s ends at %s, before it starts at %s: the ledger clock stepped back, so run overlap cannot be judged", r.Start.RunID, iv.end.Format(time.RFC3339Nano), iv.start.Format(time.RFC3339Nano))
@@ -417,23 +517,32 @@ func ledgerIntervals(f *ledgerFindings, l ledgerInput) []ledgerInterval {
 	return out
 }
 
-// checkLedgerOverlap flags any two runs whose intervals overlap: a concurrent
-// run contaminates the CPU numbers. Touching endpoints do not overlap.
+// checkLedgerOverlap flags any two runs that overlap: a concurrent run
+// contaminates the CPU numbers. Two tests, either of which counts:
+//   - line position: a start line positioned inside another run's lines (after
+//     its start and before its end, or after an unended run on the same boot).
+//     The ledger is append-only, so position is real-time order and needs no
+//     clock;
+//   - wall clock: the intervals overlap. Touching endpoints do not overlap.
 func checkLedgerOverlap(f *ledgerFindings, l ledgerInput) {
 	ivs := ledgerIntervals(f, l)
+	span := func(iv ledgerInterval) string {
+		if iv.run.End == nil {
+			return fmt.Sprintf("from line %d, no end line", iv.run.StartLine.Pos)
+		}
+		return fmt.Sprintf("lines %d to %d", iv.run.StartLine.Pos, iv.run.EndLine.Pos)
+	}
 	var found []string
 	for i := range ivs {
 		for j := i + 1; j < len(ivs); j++ {
 			a, b := ivs[i], ivs[j]
-			if a.start.Before(b.end) && b.start.Before(a.end) {
-				open := ""
-				if a.run.End == nil || b.run.End == nil {
-					open = ", one with no end line"
-				}
-				found = append(found, fmt.Sprintf("run %s [%s, %s] and run %s [%s, %s]%s",
-					a.run.Start.RunID, a.start.Format(time.RFC3339Nano), a.end.Format(time.RFC3339Nano),
-					b.run.Start.RunID, b.start.Format(time.RFC3339Nano), b.end.Format(time.RFC3339Nano), open))
+			byLine := (b.run.StartLine.Pos > a.run.StartLine.Pos && b.run.StartLine.Pos < a.endPos) ||
+				(a.run.StartLine.Pos > b.run.StartLine.Pos && a.run.StartLine.Pos < b.endPos)
+			byClock := a.start.Before(b.end) && b.start.Before(a.end)
+			if !byLine && !byClock {
+				continue
 			}
+			found = append(found, fmt.Sprintf("run %s (%s) and run %s (%s)", a.run.Start.RunID, span(a), b.run.Start.RunID, span(b)))
 		}
 	}
 	if len(found) > 0 {

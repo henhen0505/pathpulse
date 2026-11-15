@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -432,7 +433,7 @@ func TestRoleSpentByLaterRerun(t *testing.T) {
 func TestOtherRolesDoNotSpendTheRole(t *testing.T) {
 	s := newOhrScenario(t, false)
 	s.book.ended(ohrRoleStart(overheadOnOff, "fixed:200"), endComplete, 10)
-	s.book.ended(ohrRoleStart(overheadOnOff, "closed:64"), endComplete, 10)
+	s.book.ended(ohrRoleStart(overheadAA, "fixed:300"), endComplete, 10)
 	s.recordAll()
 	if rs := s.reasons(); len(rs) != 0 {
 		t.Errorf("runs of other roles: %v", rs)
@@ -462,20 +463,41 @@ func TestRunWithoutEnd(t *testing.T) {
 		}
 		ohrNoReasonWith(t, rs, codeRoleSpent)
 	})
-	t.Run("killed calibrate of another worker list", func(t *testing.T) {
+	t.Run("killed calibrate is not a hidden run", func(t *testing.T) {
+		// A calibrate run cannot select on the agent's effect, so a killed one hides
+		// nothing: not run_without_end, and no dead end for the instance. A run on
+		// an earlier boot is not open past the reboot.
 		s := newOhrScenario(t, true)
 		start := ohrCalStartFor(s.cal.Rep)
 		start.Load = "closed:1,2,3"
+		start.BootID = ohrOtherBoot
 		s.book.crashed(start)
 		s.recordAll()
-		ohrWantReason(t, s.reasons(), codeRunWithoutEnd)
+		if rs := s.reasons(); len(rs) != 0 {
+			t.Errorf("a killed calibrate of another worker list: %v", rs)
+		}
+	})
+	t.Run("killed calibrate still counts for overlap", func(t *testing.T) {
+		s := newOhrScenario(t, true)
+		start := ohrCalStartFor(s.cal.Rep)
+		start.Load = "closed:1,2,3"
+		killed := s.book.crashed(start)
+		s.recordAll()
+		rs := s.reasons()
+		ohrWantReason(t, rs, codeOverlappingRuns)
+		ohrNoReasonWith(t, rs, codeRunWithoutEnd)
+		if !hasReason(rs, killed.runID) {
+			t.Errorf("the overlap does not name the killed calibrate %s: %v", killed.runID, rs)
+		}
 	})
 	t.Run("unrelated role", func(t *testing.T) {
 		s := newOhrScenario(t, false)
-		s.book.crashed(ohrRoleStart(overheadOnOff, "fixed:200"))
+		killed := ohrRoleStart(overheadOnOff, "fixed:200")
+		killed.BootID = ohrOtherBoot
+		s.book.crashed(killed)
 		s.recordAll()
 		if rs := s.reasons(); len(rs) != 0 {
-			t.Errorf("a killed run of another role: %v", rs)
+			t.Errorf("a killed run of another role, on an earlier boot: %v", rs)
 		}
 	})
 }
@@ -500,8 +522,7 @@ func TestOverlappingRuns(t *testing.T) {
 	t.Run("open-ended start", func(t *testing.T) {
 		s := newOhrScenario(t, false)
 		s.recordAll()
-		// B starts, A starts and is never ended, B ends: A is open until the next
-		// line (B's end), which is inside B.
+		// B starts, A starts and is never ended, B ends: A starts inside B.
 		b := s.book.begin(ohrRoleStart(overheadAA, "fixed:300"))
 		open := s.book.crashed(ohrRoleStart(overheadAA, "fixed:200"))
 		if err := b.finish(endError, "", ledgerCounts{Blocks: intPtr(0)}, errors.New("stopped")); err != nil {
@@ -518,15 +539,63 @@ func TestOverlappingRuns(t *testing.T) {
 		s.recordAll()
 		ohrNoReasonWith(t, s.reasons(), codeOverlappingRuns)
 	})
-	t.Run("a later start inside an earlier run's gap", func(t *testing.T) {
+	t.Run("an unended run is open until a later boot", func(t *testing.T) {
+		// X is killed and never ended, then the claim run C starts and ends while X
+		// could still be running: the later lines are on X's boot, so it counts as
+		// overlapping C, by line position and by the clock.
 		s := newOhrScenario(t, false)
+		killed := s.book.crashed(ohrRoleStart(overheadAA, "fixed:200"))
 		s.recordAll()
-		// The open run's next line is a start, so it is open for zero time.
-		s.book.crashed(ohrRoleStart(overheadAA, "fixed:200"))
-		s.book.ended(ohrRoleStart(overheadAA, "fixed:300"), endError, 0)
+		rs := s.reasons()
+		ohrWantReason(t, rs, codeOverlappingRuns)
+		if !hasReason(rs, killed.runID) || !hasReason(rs, "no end line") {
+			t.Errorf("the reason does not name the unended run %s: %v", killed.runID, rs)
+		}
+	})
+	t.Run("an unended run is not open past a line of another boot", func(t *testing.T) {
+		// A reboot proves X died. The first later line is on another boot, so X is
+		// open for zero lines and the runs after it do not overlap it.
+		s := newOhrScenario(t, false)
+		killed := ohrRoleStart(overheadAA, "fixed:200")
+		killed.BootID = ohrOtherBoot
+		s.book.crashed(killed)
+		s.recordAll()
 		ohrNoReasonWith(t, s.reasons(), codeOverlappingRuns)
 	})
+	t.Run("a later start inside an earlier run's lines overlaps whatever the clock says", func(t *testing.T) {
+		// Line position needs no clock: a start line between another run's start
+		// and end lines is a concurrent run even if the timestamps do not show it.
+		s := newOhrScenario(t, false)
+		s.recordAll()
+		b := s.book.begin(ohrRoleStart(overheadAA, "fixed:300"))
+		a := s.book.begin(ohrRoleStart(overheadAA, "fixed:200"))
+		for _, r := range []*ledgerRun{a, b} {
+			if err := r.finish(endError, "", ledgerCounts{Blocks: intPtr(0)}, errors.New("stopped")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw, err := os.ReadFile(s.book.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Give every line the same instant: intervals then only touch.
+		lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+		for i, line := range lines {
+			lines[i] = ohrTimeRE.ReplaceAllString(line, `"time":"2026-01-02T00:00:00Z"`)
+		}
+		led, err := parseLedger([]byte(strings.Join(lines, "\n") + "\n"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := checkLedger(led, []ledgerSubject{ledgerSubjectFor(roleFixedOnOff, s.fo), ledgerSubjectFor(roleFixedAA, s.fa)})
+		ohrWantReason(t, f.Unpublishable, codeOverlappingRuns)
+		if !hasReason(f.Unpublishable, a.runID) || !hasReason(f.Unpublishable, b.runID) {
+			t.Errorf("the reason does not name both runs: %v", f.Unpublishable)
+		}
+	})
 }
+
+var ohrTimeRE = regexp.MustCompile(`"time":"[^"]*"`)
 
 func TestCalibrationOrder(t *testing.T) {
 	t.Run("closed input started before the calibration ended", func(t *testing.T) {

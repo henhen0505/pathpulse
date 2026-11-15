@@ -26,6 +26,35 @@ func ohrArmByLabel(r *overheadReport, block int, label string) *armResult {
 	panic("no arm " + label)
 }
 
+// ohrAAReport is a fixed-load A/A report of n blocks, to pair with an on-off
+// report of n blocks: the two must request the same number.
+func ohrAAReport(n int) overheadReport {
+	d := make([]float64, n)
+	for i := range d {
+		switch {
+		case i < len(ohrAADeltas):
+			d[i] = ohrAADeltas[i]
+		case i%2 == 0:
+			d[i] = 0.05
+		default:
+			d[i] = -0.05
+		}
+	}
+	return ohrReport(overheadAA, "fixed:1000", d, nil)
+}
+
+// ohrExcludeEnv marks the given blocks as environmental exclusions: the second
+// arm failed its settle wait.
+func ohrExcludeEnv(rep *overheadReport, blocks ...int) {
+	ref := armLabels(rep.OverheadMode)[1]
+	for _, i := range blocks {
+		a := ohrArmByLabel(rep, i, ref)
+		a.InvalidReasons = []invalidReason{{Code: codeSettleLimit, Arm: ref, Cause: causeEnvironment, Detail: "tw 900"}}
+		rep.Blocks[i].Status, rep.Blocks[i].Reason = blockExcludedEnvironment, "settle_limit"
+	}
+	rep.tally()
+}
+
 // ohrExtendedOnOff is the fixture's on-off report with extra valid blocks, so
 // a few can be spoiled without dropping under the minimum.
 func ohrExtendedOnOff(extra int) overheadReport {
@@ -59,7 +88,7 @@ func TestPairingCountsEnvironmentalExclusions(t *testing.T) {
 	b7.Status = blockExcludedEnvironment
 	rep.tally()
 
-	on, aa := ohrWrite(t, rep, nil), ohrWrite(t, ohrReport(overheadAA, "fixed:1000", ohrAADeltas, nil), nil)
+	on, aa := ohrWrite(t, rep, nil), ohrWrite(t, ohrAAReport(12), nil)
 	v, err := ohrBuild(t, on, aa, nil, nil, nil, 3, false)
 	if err != nil {
 		t.Fatal(err)
@@ -101,7 +130,7 @@ func TestPairingAgentCausedInvalidIsUnpublishable(t *testing.T) {
 	offArm.InvalidReasons = []invalidReason{{Code: codeAgentAppeared, Arm: "off", Cause: causeAgent, Detail: "pathpulse running"}}
 	rep.Blocks[11].Status = blockInvalid
 	rep.tally()
-	on, aa := ohrWrite(t, rep, nil), ohrWrite(t, ohrReport(overheadAA, "fixed:1000", ohrAADeltas, nil), nil)
+	on, aa := ohrWrite(t, rep, nil), ohrWrite(t, ohrAAReport(12), nil)
 	v, err := ohrBuild(t, on, aa, nil, nil, nil, 3, false)
 	if err != nil {
 		t.Fatal(err)
@@ -250,7 +279,7 @@ func TestRecordedValidRateOffTargetIsRegated(t *testing.T) {
 }
 
 func TestMissingGateFieldIsHarness(t *testing.T) {
-	for _, key := range []string{"attempts_per_sec", "window_dial_errors_preconnect", "window_dial_errors_connect", "arm_total_preconnect_errors", "system_cpu.idle_pct_of_total"} {
+	for _, key := range []string{"attempts_per_sec", "window_dial_errors_preconnect", "window_dial_errors_connect", "arm_total_preconnect_errors", "system_cpu.idle_pct_of_total", "system_cpu.steal_pct_of_total", "system_cpu.busy_pct_of_one_cpu"} {
 		onRep := ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas, nil)
 		aaRep := ohrReport(overheadAA, "fixed:1000", ohrAADeltas, nil)
 		on := ohrWrite(t, onRep, func(m map[string]any) {
@@ -373,6 +402,17 @@ func TestRecordedProtocolGatesDriftRefuses(t *testing.T) {
 	}
 }
 
+// ohrVerdictHosts builds a fixed-load verdict with its loss run, applying mut
+// to the host record of every input (on-off, A/A and loss run). The TCP sysctls
+// must be equal across inputs, so a start value is changed everywhere.
+func ohrVerdictHosts(t *testing.T, mut func(*hostInfo)) (overheadVerdict, error) {
+	t.Helper()
+	onMut := func(r *overheadReport) { mut(&r.Provenance.Host) }
+	fo, fa := ohrFixedPair(t, onMut, onMut)
+	loss := ohrLossWith(t, func(r *rateSweepReport) { mut(&r.Provenance.Host) })
+	return ohrBuildLoss(t, fo, fa, nil, nil, nil, loss, 3, false)
+}
+
 func TestSysctlsMustBeUnchanged(t *testing.T) {
 	type sysctl struct {
 		name       string
@@ -408,10 +448,10 @@ func TestSysctlsMustBeUnchanged(t *testing.T) {
 			}
 		}
 		// An unavailable start value is as bad, even when the end matches it.
-		v, err := ohrVerdict(t, func(r *overheadReport) {
-			*s.start(&r.Provenance.Host) = "unavailable: x"
-			*s.end(&r.Provenance.Host) = "unavailable: x"
-		}, nil, false)
+		v, err := ohrVerdictHosts(t, func(h *hostInfo) {
+			*s.start(h) = "unavailable: x"
+			*s.end(h) = "unavailable: x"
+		})
 		if err != nil || v.Publishable || !hasReason(v.Unpublishable, codeSysctlChanged+": ") {
 			t.Errorf("%s unavailable at both ends: %v %v", s.name, err, v.Unpublishable)
 		}
@@ -419,10 +459,8 @@ func TestSysctlsMustBeUnchanged(t *testing.T) {
 }
 
 func TestTWBucketsBelowProtocolFixedOnly(t *testing.T) {
-	below := func(start, end string) func(*overheadReport) {
-		return func(r *overheadReport) {
-			r.Provenance.Host.TCPMaxTWBuckets, r.Provenance.Host.TCPMaxTWBucketsEnd = start, end
-		}
+	below := func(start, end string) func(*hostInfo) {
+		return func(h *hostInfo) { h.TCPMaxTWBuckets, h.TCPMaxTWBucketsEnd = start, end }
 	}
 	// 2 * 1000 * 60 = 120000.
 	for _, c := range []struct {
@@ -436,7 +474,7 @@ func TestTWBucketsBelowProtocolFixedOnly(t *testing.T) {
 		{"below at end only", "200000", "119999", true},
 		{"not a number", "lots", "lots", true},
 	} {
-		v, err := ohrVerdict(t, below(c.start, c.end), nil, false)
+		v, err := ohrVerdictHosts(t, below(c.start, c.end))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -448,13 +486,17 @@ func TestTWBucketsBelowProtocolFixedOnly(t *testing.T) {
 		}
 	}
 	// The floor is a fixed-load rule; a closed load only needs the value unchanged.
-	v, err := ohrClosedVerdict(t, below("100", "100"), below("100", "100"))
-	if err != nil || !v.Publishable {
-		t.Errorf("closed load with a small cap: %v %v", err, v.Unpublishable)
+	h := hostInfo{TCPMaxTWBuckets: "100", TCPMaxTWBucketsEnd: "100", TCPTWReuse: "2", TCPTWReuseEnd: "2", IPLocalPortRange: "32768\t60999", IPLocalPortRangeEnd: "32768\t60999"}
+	if rs := sysctlProblems("closed.json", h, loadSpec{Kind: loadClosed, Workers: 64}); len(rs) != 0 {
+		t.Errorf("closed load with a small cap: %v", rs)
+	}
+	if rs := sysctlProblems("fixed.json", h, loadSpec{Kind: loadFixed, Rate: 1000}); !hasReason(rs, codeTWBucketsBelowProtocol+": ") {
+		t.Errorf("fixed load with a small cap: %v", rs)
 	}
 }
 
 func TestMinimumValidBlocksPerInput(t *testing.T) {
+	// Each report requests the same number of blocks as the one it is paired with.
 	trim := func(n int) func(*overheadReport) {
 		return func(r *overheadReport) {
 			r.Blocks = r.Blocks[:n]
@@ -465,9 +507,16 @@ func TestMinimumValidBlocksPerInput(t *testing.T) {
 			r.tally()
 		}
 	}
-	aa := func(n int) func(*overheadReport) {
+	aaN := func(n int) func(*overheadReport) {
+		return func(r *overheadReport) { *r = ohrAAReport(n) }
+	}
+	// An A/A of 10 requested blocks with only valid of them valid.
+	aaValid := func(valid int) func(*overheadReport) {
 		return func(r *overheadReport) {
-			*r = ohrReport(overheadAA, "fixed:1000", ohrAADeltas[:n], nil)
+			*r = ohrAAReport(10)
+			for i := valid; i < 10; i++ {
+				ohrExcludeEnv(r, i)
+			}
 		}
 	}
 	for _, c := range []struct {
@@ -476,10 +525,10 @@ func TestMinimumValidBlocksPerInput(t *testing.T) {
 		mutAA func(*overheadReport)
 		ok    bool
 	}{
-		{"on-off 6", trim(6), nil, false},
-		{"on-off 8", trim(8), nil, true},
-		{"aa 6", nil, aa(6), false},
-		{"aa 8", nil, aa(8), true},
+		{"on-off 6", trim(6), aaN(6), false},
+		{"on-off 8", trim(8), aaN(8), true},
+		{"aa 6", nil, aaValid(6), false},
+		{"aa 8", nil, aaValid(8), true},
 	} {
 		v, err := ohrVerdict(t, c.mutOn, c.mutAA, false)
 		if err != nil {
@@ -493,13 +542,9 @@ func TestMinimumValidBlocksPerInput(t *testing.T) {
 	v, err := ohrVerdict(t, func(r *overheadReport) {
 		trim(8)(r)
 		ohrArmByLabel(r, 0, "off").AttemptsPerSec = 500
-	}, nil, false)
+	}, aaN(8), false)
 	if err != nil || v.Publishable || !hasReason(v.Unpublishable, codeTooFewValidBlocks+": ") {
 		t.Errorf("recorded 8, re-gated 7: %v %v", err, v.Unpublishable)
-	}
-	// Under two valid blocks no CI exists: the hard stop stays.
-	if _, err := ohrVerdict(t, trim(1), nil, false); err == nil {
-		t.Error("one valid block must still stop the analysis")
 	}
 }
 

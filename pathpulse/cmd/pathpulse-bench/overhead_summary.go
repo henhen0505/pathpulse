@@ -315,9 +315,15 @@ func replacedReasonProblem(reason string) string {
 	return ""
 }
 
+// adjustedBoundTolerance is how far a verdict's adjusted upper bound may be from
+// ci_high plus the rate adjustment, which float64 writing and reading preserve
+// exactly; the slack is for hand-rounded files only.
+const adjustedBoundTolerance = 1e-9
+
 // summaryChecks runs every refusal over the loaded verdicts and the log.
 func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []string {
 	var r refusalList
+	own := analyzerBinary()
 	bySetup := map[string][]summaryInput{}
 	for _, in := range ins {
 		bySetup[in.Setup] = append(bySetup[in.Setup], in)
@@ -328,14 +334,43 @@ func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []
 		if !v.Publishable {
 			r.add("%s: publishable is false (%d unpublishable reasons); only publishable verdicts are summarized", in.Path, len(v.Unpublishable))
 		}
-		if v.CPUDelta.AdjustedCIHigh == nil || v.CPUDelta.AAPrecision == nil {
-			r.add("%s: cpu_delta_at_fixed_load.adjusted_ci_high or aa_precision is missing", in.Path)
-		} else if !isFinite(*v.CPUDelta.AdjustedCIHigh) || !isFinite(v.CPUDelta.OnOff.Headline.Stats.Mean) ||
-			!isFinite(v.CPUDelta.OnOff.Headline.Stats.CILow) || !isFinite(v.CPUDelta.OnOff.Headline.Stats.CIHigh) || !isFinite(v.CPUDelta.AAPrecision.HalfWidth) {
+		c := v.CPUDelta
+		if c.CIHigh == nil || c.RateShortfallAdjustmentPct == nil || c.AdjustedCIHigh == nil || c.AAPrecision == nil {
+			r.add("%s: cpu_delta_at_fixed_load.ci_high, rate_shortfall_adjustment_pct, adjusted_ci_high or aa_precision is missing", in.Path)
+		} else if !isFinite(*c.CIHigh) || !isFinite(*c.RateShortfallAdjustmentPct) || !isFinite(*c.AdjustedCIHigh) || !isFinite(c.OnOff.Headline.Stats.Mean) ||
+			!isFinite(c.OnOff.Headline.Stats.CILow) || !isFinite(c.OnOff.Headline.Stats.CIHigh) || !isFinite(c.AAPrecision.HalfWidth) {
 			r.add("%s: a CPU headline value is not finite", in.Path)
+		} else {
+			// The budget decision rests on the adjusted bound, so it is re-derived
+			// from the two numbers it is made of: a verdict file edited to lower the
+			// adjusted bound does not summarize.
+			if *c.RateShortfallAdjustmentPct < 0 {
+				r.add("%s: rate_shortfall_adjustment_pct %v is negative; the adjustment can only raise the bound", in.Path, *c.RateShortfallAdjustmentPct)
+			}
+			if want := *c.CIHigh + *c.RateShortfallAdjustmentPct; !(math.Abs(*c.AdjustedCIHigh-want) <= adjustedBoundTolerance) {
+				r.add("%s: adjusted_ci_high %v is not ci_high %v plus rate_shortfall_adjustment_pct %v (%v)", in.Path, *c.AdjustedCIHigh, *c.CIHigh, *c.RateShortfallAdjustmentPct, want)
+			}
+			if !(math.Abs(*c.CIHigh-c.OnOff.Headline.Stats.CIHigh) <= adjustedBoundTolerance) {
+				r.add("%s: ci_high %v differs from the on-off headline's ci95_high %v", in.Path, *c.CIHigh, c.OnOff.Headline.Stats.CIHigh)
+			}
 		}
-		if v.Publishable && (!v.CPUDelta.Publishable || !v.Memory.Publishable || !v.Loss.Publishable) {
-			r.add("%s: publishable is true but a section says otherwise (cpu %v, memory %v, loss %v)", in.Path, v.CPUDelta.Publishable, v.Memory.Publishable, v.Loss.Publishable)
+		if v.Publishable {
+			if !v.CPUDelta.Publishable || !v.Memory.Publishable || !v.Loss.Publishable || (v.Throughput != nil && !v.Throughput.Publishable) {
+				tp := "absent"
+				if v.Throughput != nil {
+					tp = fmt.Sprint(v.Throughput.Publishable)
+				}
+				r.add("%s: publishable is true but a section says otherwise (cpu %v, memory %v, loss %v, throughput %s)", in.Path, v.CPUDelta.Publishable, v.Memory.Publishable, v.Loss.Publishable, tp)
+			}
+			if len(v.Unpublishable) > 0 {
+				r.add("%s: publishable is true but the verdict lists %d unpublishable reasons", in.Path, len(v.Unpublishable))
+			}
+		}
+		for _, p := range analyzerProblems(v.AnalyzerBinary) {
+			r.add("%s: %s", in.Path, p)
+		}
+		if d := binaryDiffers(own, v.AnalyzerBinary); len(d) > 0 {
+			r.add("%s: the verdict's analyzer differs from this overhead-summary build (%s): %s", in.Path, analyzerLabel(own), strings.Join(d, "; "))
 		}
 		if (v.Host.Closed != nil) != (v.Throughput != nil) {
 			r.add("%s: host.closed and throughput_delta_at_saturation disagree about whether closed reports were given", in.Path)
@@ -384,6 +419,9 @@ func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []
 		for _, in := range ins[1:] {
 			for _, d := range hostDiffs(first.V.Host, in.V.Host) {
 				r.add("%s: %s (%s's value is the first)", in.Path, d, first.Path)
+			}
+			if d := binaryDiffers(first.V.AnalyzerBinary, in.V.AnalyzerBinary); len(d) > 0 {
+				r.add("%s: analyzer_binary differs from %s's: %s", in.Path, first.Path, strings.Join(d, "; "))
 			}
 			if first.V.Memory.BudgetBytes != in.V.Memory.BudgetBytes {
 				r.add("%s: memory.budget_bytes %d vs %d (%s's)", in.Path, in.V.Memory.BudgetBytes, first.V.Memory.BudgetBytes, first.Path)
@@ -612,15 +650,19 @@ type lossRow struct {
 
 // setupSummary is everything reported for one kernel setup.
 type setupSummary struct {
-	Label         string           `json:"label"`
-	KernelRelease string           `json:"kernel_release"`
-	PreemptMode   string           `json:"preempt_mode"`
-	Instances     []instanceRow    `json:"instances"`
-	Headline      setupHeadline    `json:"headline"`
-	Secondary     randomEffects    `json:"secondary_cpu_estimate"`
-	Throughput    *setupThroughput `json:"throughput_at_saturation,omitempty"`
-	Memory        setupMemory      `json:"memory"`
-	Loss          []lossRow        `json:"loss_at_fixed_load"`
+	Label         string        `json:"label"`
+	KernelRelease string        `json:"kernel_release"`
+	PreemptMode   string        `json:"preempt_mode"`
+	Instances     []instanceRow `json:"instances"`
+	Headline      setupHeadline `json:"headline"`
+	Secondary     randomEffects `json:"secondary_cpu_estimate"`
+	// SecondaryMeanRateAdjustmentPct is the mean over the instances of their rate
+	// shortfall adjustment: the secondary estimate is not rate-adjusted, so this
+	// is how much the headline bounds moved up from the raw intervals.
+	SecondaryMeanRateAdjustmentPct float64          `json:"secondary_mean_rate_shortfall_adjustment_pct"`
+	Throughput                     *setupThroughput `json:"throughput_at_saturation,omitempty"`
+	Memory                         setupMemory      `json:"memory"`
+	Loss                           []lossRow        `json:"loss_at_fixed_load"`
 }
 
 type replacedRecord struct {
@@ -649,8 +691,11 @@ type summaryMemory struct {
 }
 
 type overheadSummary struct {
-	SchemaVersion     int              `json:"schema_version"`
-	GeneratedAt       string           `json:"generated_at"`
+	SchemaVersion int    `json:"schema_version"`
+	GeneratedAt   string `json:"generated_at"`
+	// AnalyzerBinary is this overhead-summary's own build; every verdict was
+	// checked to carry the same analyzer build.
+	AnalyzerBinary    binaryInfo       `json:"analyzer_binary"`
 	Note              string           `json:"note"`
 	InstancesPerSetup int              `json:"instances_per_setup"`
 	BudgetPct         float64          `json:"budget_pct"`
@@ -673,7 +718,7 @@ func buildOverheadSummary(ins []summaryInput, labels []string, log instanceLogIn
 	h0 := ins[0].V.Host
 	budget := h0.BudgetPct
 	s := overheadSummary{
-		SchemaVersion: summarySchemaVersion, GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		SchemaVersion: summarySchemaVersion, GeneratedAt: time.Now().UTC().Format(time.RFC3339), AnalyzerBinary: analyzerBinary(),
 		Note: summaryNote, InstancesPerSetup: protocolInstancesPerSetup, BudgetPct: budget,
 		Common: summaryCommon{
 			BenchRevision: h0.BenchRevision, BenchGoVersion: h0.BenchGoVersion,
@@ -718,6 +763,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64) (setupSummar
 	h := g[0].V.Host
 	ss := setupSummary{Label: label, KernelRelease: h.KernelRelease, PreemptMode: h.PreemptMode, Loss: []lossRow{}}
 	var lowers, means []float64
+	var adjSum float64
 	for _, in := range g {
 		c := in.V.CPUDelta
 		st := c.OnOff.Headline.Stats
@@ -727,6 +773,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64) (setupSummar
 			VerdictCode: c.VerdictCode, AAHalfWidth: c.AAPrecision.HalfWidth,
 		})
 		lowers = append(lowers, st.CILow)
+		adjSum += *c.RateShortfallAdjustmentPct
 		means = append(means, st.Mean)
 	}
 	ss.Headline = intersectionUnion(ss.Instances, lowers, budget)
@@ -735,6 +782,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64) (setupSummar
 		return setupSummary{}, fmt.Errorf("setup %s secondary estimate: %w", label, err)
 	}
 	ss.Secondary = sec
+	ss.SecondaryMeanRateAdjustmentPct = adjSum / float64(len(g))
 
 	ss.Memory = setupMemory{BudgetByte: g[0].V.Memory.BudgetBytes}
 	for _, in := range g {
@@ -798,6 +846,7 @@ func (s overheadSummary) summary() string {
 	p := func(format string, args ...any) { fmt.Fprintf(&b, format, args...) }
 	p("OVERHEAD SUMMARY (%d instances per setup, budget %g%% of one CPU, fixed load %s)\n", s.InstancesPerSetup, s.BudgetPct, s.Common.FixedLoad)
 	p("%s\n", s.Note)
+	p("Analyzer: overhead-summary build %s\n", analyzerLabel(s.AnalyzerBinary))
 	for _, ss := range s.Setups {
 		p("\n== Setup %s: kernel %s, preempt %s ==\n", ss.Label, ss.KernelRelease, ss.PreemptMode)
 		p("HEADLINE (intersection-union over instances, rate-adjusted upper bounds): %s\n  %s\n", ss.Headline.VerdictCode, ss.Headline.Verdict)
@@ -808,6 +857,7 @@ func (s overheadSummary) summary() string {
 		e := ss.Secondary
 		p("  CPU random-effects estimate (%s): mean %+.4f, SD %.4f, SE %.4f, 95%% CI %+.4f to %+.4f (t %.4f, df %d, k %d)\n",
 			e.Label, e.Mean, e.SD, e.SE, e.CILow, e.CIHigh, e.TCrit, e.DF, e.K)
+		p("    not rate-adjusted: the instances' mean rate shortfall adjustment is %.4f (the headline bounds include it)\n", ss.SecondaryMeanRateAdjustmentPct)
 		if tp := ss.Throughput; tp != nil {
 			for _, r := range tp.Instances {
 				p("  throughput, instance %s: W %d, mean %+.3f%%, 95%% CI %+.3f%% to %+.3f%%, n %d, %s\n", r.InstanceID, r.ClosedW, r.Mean, r.CILow, r.CIHigh, r.N, r.VerdictCode)

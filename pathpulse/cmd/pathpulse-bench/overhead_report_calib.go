@@ -144,12 +144,12 @@ func calibrationRuns(c calibrationInput) []calibrateRun {
 			reasons = append(reasons, rr)
 		}
 		reasons = append(reasons, blockGates(arms, loadSpec{Kind: loadClosed, Workers: r.Workers, NumIPs: c.Rep.NumIPs}, relaxed)...)
-		if arm.System != nil && arm.WindowSeconds > 0 {
+		if arm.WindowSeconds > 0 {
 			var fields armGateFields
 			if i < len(c.Extra.Runs) {
 				fields = c.Extra.Runs[i].Arm
 			}
-			for _, name := range missingGateFields(fields) {
+			for _, name := range missingGateFields(fields, arm.System != nil) {
 				reasons = append(reasons, newInvalidReason(codeGateInputsMissing, &arm, "arm %s record lacks %s, so the gates cannot be applied", arm.Label, name))
 			}
 		}

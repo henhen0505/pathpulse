@@ -45,6 +45,31 @@ const (
 	timeWaitSeconds = 60
 )
 
+// protocolStealLimitPinned is false while protocolStealLimitPct is a
+// placeholder: 0 excludes a block on any steal tick, which is a rule with no
+// slack, not a pilot result. The bench protocol sets the value and flips this
+// to true; until then no verdict is publishable (protocol_not_pinned), so
+// pinning one placeholder cannot release the other. It is a variable only so
+// tests can stand in for the pinned protocol; nothing else assigns it.
+var protocolStealLimitPinned = false
+
+// codeProtocolNotPinned is the unpublishable reason while a protocol constant
+// is still a placeholder.
+const codeProtocolNotPinned = "protocol_not_pinned"
+
+// protocolNotPinnedReasons lists the protocol constants that are still
+// placeholders, one reason each.
+func protocolNotPinnedReasons() []string {
+	var out []string
+	if !protocolStealLimitPinned {
+		out = append(out, fmt.Sprintf("%s: protocolStealLimitPct (%v) is a placeholder: the bench protocol has not pinned it from the VM pilot", codeProtocolNotPinned, protocolStealLimitPct))
+	}
+	if protocolLossTolerance <= 0 {
+		out = append(out, fmt.Sprintf("%s: protocolLossTolerance (%d) is a placeholder: the bench protocol has not pinned it from the VM loss pilot", codeProtocolNotPinned, protocolLossTolerance))
+	}
+	return out
+}
+
 // protocolMinTWBuckets is the smallest net.ipv4.tcp_max_tw_buckets a fixed
 // load of rate connections per second may run under: two TIME_WAIT lengths of
 // connections, so an arm that starts with a full settle and runs for a window
@@ -143,11 +168,16 @@ func blockGates(arms []armResult, load loadSpec, g gateConstants) []invalidReaso
 	var out []invalidReason
 	for i := range arms {
 		a := &arms[i]
-		if a.System == nil || a.WindowSeconds <= 0 {
+		if a.WindowSeconds <= 0 {
 			if len(a.InvalidReasons) == 0 {
 				out = append(out, newInvalidReason(codeGateInputsMissing, a, "arm %s has no measured window to gate", a.Label))
 			}
 			continue
+		}
+		// The rate, dial-error and TIME_WAIT gates do not read the system record,
+		// so an arm that lost it is still gated on them.
+		if a.System == nil && len(a.InvalidReasons) == 0 {
+			out = append(out, newInvalidReason(codeGateInputsMissing, a, "arm %s has a measured window but no system CPU record", a.Label))
 		}
 		if load.Kind == loadClosed {
 			out = append(out, closedGates(a, g)...)
@@ -193,7 +223,7 @@ func fixedGates(a *armResult, load loadSpec, g gateConstants) []invalidReason {
 // as the treatment check subtracts them.
 func closedGates(a *armResult, g gateConstants) []invalidReason {
 	var out []invalidReason
-	if !a.AgentPresent && a.System.IdlePctOfTotal >= g.ClosedMaxIdlePct {
+	if !a.AgentPresent && a.System != nil && a.System.IdlePctOfTotal >= g.ClosedMaxIdlePct {
 		out = append(out, newInvalidReason(codeNotSaturated, a, "%s-arm idle %.1f%% is not below the limit %v", a.Label, a.System.IdlePctOfTotal, g.ClosedMaxIdlePct))
 	}
 	if f := a.errorFraction(); f > g.ClosedMaxConnectErrFrac {

@@ -239,7 +239,7 @@ func TestEvaluateSignFlipGate(t *testing.T) {
 
 func TestSignFlipGateInVerdict(t *testing.T) {
 	// A heavy outlier: the t bound is below the budget, the sign-flip bound is not.
-	v := ohrVerdictFor(t, []float64{0.1, 0.2, 0.15, 0.1, 0.2, 0.15, 0.1, 6.2}, ohrAADeltas)
+	v := ohrVerdictFor(t, []float64{0.1, 0.2, 0.15, 0.1, 0.2, 0.15, 0.1, 6.2}, ohrAADeltas[:8])
 	h := v.CPUDelta
 	if h.VerdictCode != verdictNoDiff || h.WithinBudget == nil || !*h.WithinBudget {
 		t.Fatalf("t verdict %s %v", h.VerdictCode, h.VerdictText)
@@ -260,7 +260,7 @@ func TestSignFlipGateInVerdict(t *testing.T) {
 
 	// An exceeds verdict stays publishable when the intervals disagree, with a note.
 	mirrored := []float64{5.9, 5.8, 5.85, 5.9, 5.8, 5.85, 5.9, -0.2}
-	v = ohrVerdictFor(t, mirrored, ohrAADeltas)
+	v = ohrVerdictFor(t, mirrored, ohrAADeltas[:8])
 	h = v.CPUDelta
 	if h.VerdictCode != verdictExceeds || !v.Publishable || h.SignFlipCI == nil || h.SignFlipCI.GateApplied ||
 		!strings.Contains(h.SignFlipCI.Note, "disagree about the budget") || hasReason(h.Unpublishable, reasonSignFlip) {

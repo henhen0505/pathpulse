@@ -166,6 +166,19 @@ func identityRefusals(ins []roleInput) []string {
 		if x, y := first.In.Rep.Provenance.Host.MachineID, r.In.Rep.Provenance.Host.MachineID; x != y {
 			out = append(out, fmt.Sprintf("%s: provenance.host.machine_id %q differs from %s's %q: inputs are from different machines", r.In.Path, y, first.In.Path, x))
 		}
+		// The TCP sysctls decide the TIME_WAIT and port regime. An A/A that ran
+		// under another one does not control the on-off, and a loss run or a
+		// calibration under another one does not describe the same host.
+		a, b := first.In.Rep.Provenance.Host, r.In.Rep.Provenance.Host
+		for _, s := range []struct{ name, x, y string }{
+			{"tcp_max_tw_buckets", a.TCPMaxTWBuckets, b.TCPMaxTWBuckets},
+			{"tcp_tw_reuse", a.TCPTWReuse, b.TCPTWReuse},
+			{"ip_local_port_range", a.IPLocalPortRange, b.IPLocalPortRange},
+		} {
+			if s.x != s.y {
+				out = append(out, fmt.Sprintf("%s: provenance.host.%s %q differs from %s's %q: the inputs ran under different TCP settings", r.In.Path, s.name, s.y, first.In.Path, s.x))
+			}
+		}
 	}
 	return out
 }

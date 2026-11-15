@@ -25,7 +25,9 @@ type overheadInput struct {
 // key reads as 0 in armResult, which would pass a gate; here it is nil.
 type armGateFields struct {
 	System *struct {
-		IdlePctOfTotal *float64 `json:"idle_pct_of_total"`
+		IdlePctOfTotal  *float64 `json:"idle_pct_of_total"`
+		StealPctOfTotal *float64 `json:"steal_pct_of_total"`
+		BusyPct         *float64 `json:"busy_pct_of_one_cpu"`
 	} `json:"system_cpu"`
 	AttemptsPerSec        *float64 `json:"attempts_per_sec"`
 	PreconnectErrors      *uint64  `json:"window_dial_errors_preconnect"`
@@ -89,6 +91,8 @@ func inputRefusals(in overheadInput) (hard, dirty []string) {
 	rep := in.Rep
 	if !rep.Complete {
 		hard = append(hard, "report is not complete")
+	} else {
+		hard = append(hard, blockIndexProblems(rep)...)
 	}
 	if in.Extra.StealLimitPct == nil || math.IsNaN(*in.Extra.StealLimitPct) {
 		hard = append(hard, "no steal_limit_pct is set")
@@ -124,6 +128,46 @@ func inputRefusals(in overheadInput) (hard, dirty []string) {
 	return hard, dirty
 }
 
+// blockIndexProblems checks that a complete report has exactly one block per
+// requested index: as many blocks as requested, with the indices 0 to
+// requested-1 each once. A duplicated block would be paired twice and a missing
+// one dropped without being counted as excluded.
+func blockIndexProblems(rep overheadReport) []string {
+	var out []string
+	if len(rep.Blocks) != rep.Requested {
+		out = append(out, fmt.Sprintf("report has %d blocks, %d were requested", len(rep.Blocks), rep.Requested))
+	}
+	count := make(map[int]int, len(rep.Blocks))
+	for _, b := range rep.Blocks {
+		count[b.Index]++
+	}
+	var dup, outside, missing []string
+	for i := 0; i < rep.Requested; i++ {
+		switch count[i] {
+		case 0:
+			missing = append(missing, fmt.Sprint(i))
+		case 1:
+		default:
+			dup = append(dup, fmt.Sprint(i))
+		}
+	}
+	for _, b := range rep.Blocks {
+		if b.Index < 0 || b.Index >= rep.Requested {
+			outside = append(outside, fmt.Sprint(b.Index))
+		}
+	}
+	if len(dup) > 0 {
+		out = append(out, "block index "+strings.Join(dup, ", ")+" appears more than once")
+	}
+	if len(outside) > 0 {
+		out = append(out, fmt.Sprintf("block index %s is outside 0 to %d", strings.Join(outside, ", "), rep.Requested-1))
+	}
+	if len(missing) > 0 {
+		out = append(out, "block index "+strings.Join(missing, ", ")+" is missing")
+	}
+	return out
+}
+
 // pairMismatches lists the parameters on which an on-off report and its
 // A/A report differ, which would make the A/A no control for the on-off.
 func pairMismatches(a, b overheadInput) []string {
@@ -139,6 +183,9 @@ func pairMismatches(a, b overheadInput) []string {
 	diff("instance type", a.Rep.Provenance.InstanceType, b.Rep.Provenance.InstanceType)
 	if a.Rep.Provenance.Host.VCPUs != b.Rep.Provenance.Host.VCPUs {
 		out = append(out, fmt.Sprintf("vCPUs differ: %d vs %d", a.Rep.Provenance.Host.VCPUs, b.Rep.Provenance.Host.VCPUs))
+	}
+	if a.Rep.Requested != b.Rep.Requested {
+		out = append(out, fmt.Sprintf("blocks requested differs: %d vs %d", a.Rep.Requested, b.Rep.Requested))
 	}
 	if a.Rep.NumIPs != b.Rep.NumIPs {
 		out = append(out, fmt.Sprintf("num_ips differs: %d vs %d", a.Rep.NumIPs, b.Rep.NumIPs))
@@ -312,6 +359,34 @@ type reportAnalysis struct {
 	StealLimitPct   float64          `json:"steal_limit_pct"`
 	// Position is a diagnostic only; see positionDiagnostic.
 	Position *positionDiagnostic `json:"position_diagnostic"`
+	// StatsUnavailable is set when fewer than 2 blocks were valid: there is no
+	// interval, so Headline carries a name and unit and zero statistics, and the
+	// section is unpublishable (too_few_valid_blocks). Everything that reads the
+	// statistics checks hasStats first.
+	StatsUnavailable string `json:"stats_unavailable,omitempty"`
+}
+
+// minStatsBlocks is the fewest valid blocks an interval can be computed from.
+const minStatsBlocks = 2
+
+// hasStats reports whether the headline and component statistics were computed.
+func (a reportAnalysis) hasStats() bool { return a.StatsUnavailable == "" }
+
+// tooFewValidReason is the unpublishable reason of an analysis without
+// statistics, or "" when it has them.
+func (a reportAnalysis) tooFewValidReason() string {
+	if a.hasStats() {
+		return ""
+	}
+	return fmt.Sprintf("%s: %s: %s", codeTooFewValidBlocks, a.Path, a.StatsUnavailable)
+}
+
+// pValueText formats a sign-flip p-value, or says there is none.
+func pValueText(p *float64) string {
+	if p == nil {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.4g", *p)
 }
 
 // Headline series keys.
@@ -404,7 +479,31 @@ func lossGateFailures(b overheadBlock) []string {
 	if !a.DrainStable {
 		out = append(out, pre+"drain not stable")
 	}
+	out = append(out, recursionFailures(pre, a.Recursion)...)
 	return append(out, lossRecordFailures(pre, a.Loss)...)
+}
+
+// recursionFailures lists the BPF recursion-guard misses an on arm recorded.
+// A missed run means the agent did less work than it would have, which flatters
+// its CPU cost, so any miss on an on arm fails the loss gate. An arm whose
+// counters were not available has no misses to list.
+func recursionFailures(pre string, r recursionResult) []string {
+	if !r.Available {
+		return nil
+	}
+	var out []string
+	for _, m := range []struct {
+		name string
+		n    int64
+	}{
+		{"connect_entry", r.MissesConnectEntry}, {"connect_exit", r.MissesConnectExit},
+		{"state_change", r.MissesStateChange}, {"retransmit", r.MissesRetransmit},
+	} {
+		if m.n != 0 {
+			out = append(out, fmt.Sprintf("%srecursion_misses_%s %d != 0", pre, m.name, m.n))
+		}
+	}
+	return out
 }
 
 // lossRecordFailures lists the loss-record gates an on arm fails; a missing
@@ -538,6 +637,17 @@ func analyzeOverheadReport(in overheadInput, headline string) (reportAnalysis, e
 		if rep.OverheadMode == overheadOnOff {
 			specs = append(specs, spec{"attempts", "attempts/s, " + tl + " minus " + rl + " (rate parity)", "attempts/s", "difference", func(p pairRow) float64 { return p.AttemptsDelta }})
 		}
+	}
+	if len(a.Pairs) < minStatsBlocks {
+		// No interval can be computed. The analysis still counts the blocks and
+		// reports memory and loss, and the report says why it has no statistics.
+		a.StatsUnavailable = fmt.Sprintf("%d valid blocks, need at least %d to compute an interval", len(a.Pairs), minStatsBlocks)
+		for _, s := range specs {
+			if s.key == headline {
+				a.Headline = namedStats{Name: s.name, Unit: s.unit, Kind: s.kind, Stats: pairedStats{N: len(a.Pairs), Differences: []float64{}}}
+			}
+		}
+		specs = nil
 	}
 	for _, s := range specs {
 		var st pairedStats

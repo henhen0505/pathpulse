@@ -469,6 +469,8 @@ func TestLoadInstanceLog(t *testing.T) {
 func (f *sumFixture) setCPU(i int, mean, lo, hi, adjHi float64) {
 	st := &f.ins[i].V.CPUDelta.OnOff.Headline.Stats
 	st.Mean, st.CILow, st.CIHigh = mean, lo, hi
+	f.ins[i].V.CPUDelta.CIHigh = ptr(hi)
+	f.ins[i].V.CPUDelta.RateShortfallAdjustmentPct = ptr(adjHi - hi)
 	f.ins[i].V.CPUDelta.AdjustedCIHigh = ptr(adjHi)
 }
 
@@ -543,9 +545,9 @@ func TestSecondaryEstimateHandExample(t *testing.T) {
 	}
 	// Through the summary: the estimate is over the instance means.
 	f := newSumFixture(t, false)
-	f.setCPU(0, 1, 0, 2, 2)
-	f.setCPU(1, 2, 1, 3, 2.5)
-	f.setCPU(2, 3, 2, 4, 2.9)
+	f.setCPU(0, 1, 0, 2, 2.5)
+	f.setCPU(1, 2, 1, 3, 3.5)
+	f.setCPU(2, 3, 2, 4, 4.5)
 	s, err := f.build()
 	if err != nil {
 		t.Fatal(err)

@@ -19,19 +19,28 @@ import (
 const ohrLossTol = 3
 
 // ohrPreregisterLossTolerance stands in for the value the bench protocol will
-// pre-register, for the rest of the test.
+// pre-register, for the rest of the test. It also stands in a pinned steal
+// limit, so the loss tolerance is the only placeholder left (at v <= 0).
 func ohrPreregisterLossTolerance(t *testing.T, v int64) {
 	t.Helper()
-	old := protocolLossTolerance
-	protocolLossTolerance = v
-	t.Cleanup(func() { protocolLossTolerance = old })
+	ohrPinProtocol(t, v, true)
+}
+
+// ohrPinProtocol sets the two protocol placeholders for the rest of the test:
+// the loss tolerance (<= 0 is the placeholder) and whether the steal limit is
+// pinned.
+func ohrPinProtocol(t *testing.T, tol int64, stealPinned bool) {
+	t.Helper()
+	oldTol, oldPinned := protocolLossTolerance, protocolStealLimitPinned
+	protocolLossTolerance, protocolStealLimitPinned = tol, stealPinned
+	t.Cleanup(func() { protocolLossTolerance, protocolStealLimitPinned = oldTol, oldPinned })
 }
 
 // ohrLossRepeat is one repeat at 1000/s: 30,000 dials over 30 s, no errors, no
 // TIME_WAIT overflow, no loss.
 func ohrLossRepeat(i int) runResult {
 	return runResult{
-		RunIndex: i, GeneratorN: 30000, GeneratorDrained: true,
+		RunIndex: i, GeneratorN: 30000, GeneratorDrained: true, TopPolls: 300,
 		throughput:                 throughput{SteadyMeasuredSeconds: 30, AchievedAttemptsPerSec: 1000, AchievedSuccessfulPerSec: 1000, OnTarget: true, TopPollIntervalMS: 100},
 		twDeltas:                   twDeltas{TWOverflowDelta: ptr(uint64(0)), TWRecycledDelta: ptr(uint64(0)), TWKilledDelta: ptr(uint64(0))},
 		cleanResult:                cleanResult{LossStatus: lossNone},
@@ -247,9 +256,12 @@ func TestLossToleranceIsAPlaceholder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantLossCodes(t, "placeholder", v, codeLossToleranceNotSet)
-	if !v.CPUDelta.Publishable || !v.Memory.Publishable || len(v.Unpublishable) != 0 {
-		t.Errorf("only the loss section should block: cpu %v memory %v reasons %v", v.CPUDelta.Publishable, v.Memory.Publishable, v.Unpublishable)
+	if got := lossCodes(v); len(got) != 1 || got[0] != codeLossToleranceNotSet || v.Loss.Publishable || v.Publishable {
+		t.Errorf("placeholder: loss reasons %v, loss publishable %v, verdict publishable %v", v.Loss.Unpublishable, v.Loss.Publishable, v.Publishable)
+	}
+	// The placeholder also blocks at the top level, as protocol_not_pinned.
+	if !v.CPUDelta.Publishable || !v.Memory.Publishable || len(v.Unpublishable) != 1 || !strings.HasPrefix(v.Unpublishable[0], codeProtocolNotPinned+": protocolLossTolerance") {
+		t.Errorf("only the loss placeholder should block: cpu %v memory %v reasons %v", v.CPUDelta.Publishable, v.Memory.Publishable, v.Unpublishable)
 	}
 	if !strings.Contains(v.Loss.Unpublishable[0], "not yet pre-registered") {
 		t.Errorf("reason %q", v.Loss.Unpublishable[0])
