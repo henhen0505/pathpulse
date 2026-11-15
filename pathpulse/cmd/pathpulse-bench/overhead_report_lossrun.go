@@ -182,6 +182,8 @@ type lossAtFixedLoad struct {
 	TWOverflowScope            string   `json:"tcp_tw_overflow_scope"`
 	Publishable                bool     `json:"publishable"`
 	Unpublishable              []string `json:"unpublishable_reasons"`
+	// UnpublishableCoded is Unpublishable as structured records, in the same order.
+	UnpublishableCoded []codedReason `json:"unpublishable_coded"`
 }
 
 // lossToleranceReason checks the recorded loss tolerance against the
@@ -212,6 +214,7 @@ func lossAtFixedLoadFor(l *lossRunInput, rate int, protoTol int64) lossAtFixedLo
 		if out.Unpublishable == nil {
 			out.Unpublishable = []string{}
 		}
+		out.UnpublishableCoded = codedFor(roleLossRun, out.Unpublishable)
 		out.Publishable = len(out.Unpublishable) == 0
 		return out
 	}

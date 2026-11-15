@@ -75,15 +75,25 @@ const aaMaxHalfWidthFrac = 1.0 / 3
 //   - adjusted hi < budget (the CI excludes 0): within budget.
 //   - otherwise the CI straddles the budget: inconclusive.
 func cpuVerdict(s pairedStats, adj, budget float64) (code, text string) {
+	return cpuVerdictQuoted(s, adj, budget, s.CIHigh+adj)
+}
+
+// cpuVerdictQuoted is cpuVerdict with the upper bound the text quotes given
+// separately: the decisions use the t bound CIHigh + adj, the text quotes
+// quoted (the larger of the t and crossover adjusted bounds).
+func cpuVerdictQuoted(s pairedStats, adj, budget, quoted float64) (code, text string) {
 	adjHigh := s.CIHigh + adj
-	ci := fmt.Sprintf("mean %+.3f%% of one CPU, 95%% CI %+.3f to %+.3f, rate-adjusted upper bound %+.3f", s.Mean, s.CILow, s.CIHigh, adjHigh)
+	ci := fmt.Sprintf("mean %+.3f%% of one CPU, 95%% CI %+.3f to %+.3f, rate-adjusted upper bound %+.3f", s.Mean, s.CILow, s.CIHigh, quoted)
+	if quoted != adjHigh {
+		ci += fmt.Sprintf(" (the crossover bound, larger than the t bound %+.3f)", adjHigh)
+	}
 	switch {
 	case s.CILow > budget:
 		return verdictExceeds, fmt.Sprintf("exceeds budget of %g%% of one CPU: %s", budget, ci)
 	case s.CIHigh < 0:
 		return verdictAnomalyNegative, fmt.Sprintf("anomaly: the agent-on arm used less CPU than the agent-off arm, resolved (upper bound %+.3f%% < 0); the accounting or harness is suspect: %s", s.CIHigh, ci)
 	case s.includesZero():
-		t := fmt.Sprintf("no difference resolved, at most %.3f%% of one CPU (upper 95%% bound, rate-adjusted %.3f%%; %s)", s.CIHigh, adjHigh, ci)
+		t := fmt.Sprintf("no difference resolved, at most %.3f%% of one CPU (upper 95%% bound, rate-adjusted %.3f%%; %s)", s.CIHigh, quoted, ci)
 		if adjHigh < budget {
 			t += fmt.Sprintf("; within budget of %g%%", budget)
 		} else {
@@ -126,14 +136,21 @@ type headlineResult struct {
 	PacerDiagnostic            *pacerDiagnostic `json:"pacer_histogram_diagnostic,omitempty"`
 	// SignFlipCI is the distribution-free cross-check on the t bound (CPU only).
 	SignFlipCI *signFlipCI `json:"signflip_ci,omitempty"`
+	// CrossoverCI is the period-adjusted 2x2 crossover cross-check (CPU only).
+	// QuotedAdjustedHigh is the upper bound the verdict text quotes: the larger of
+	// the t and crossover adjusted bounds. The decision uses AdjustedCIHigh.
+	CrossoverCI        *crossoverCI `json:"crossover_ci,omitempty"`
+	QuotedAdjustedHigh *float64     `json:"quoted_adjusted_high,omitempty"`
 	// AAPrecision is set for the CPU headline.
-	AAPrecision         *aaPrecision   `json:"aa_precision,omitempty"`
-	AAIncludesZero      bool           `json:"aa_ci_includes_zero"`
-	NoiseFloorHalfWidth float64        `json:"aa_noise_floor_ci95_half_width"`
-	Publishable         bool           `json:"publishable"`
-	Unpublishable       []string       `json:"unpublishable_reasons"`
-	OnOff               reportAnalysis `json:"on_off"`
-	AA                  reportAnalysis `json:"aa"`
+	AAPrecision         *aaPrecision `json:"aa_precision,omitempty"`
+	AAIncludesZero      bool         `json:"aa_ci_includes_zero"`
+	NoiseFloorHalfWidth float64      `json:"aa_noise_floor_ci95_half_width"`
+	Publishable         bool         `json:"publishable"`
+	Unpublishable       []string     `json:"unpublishable_reasons"`
+	// UnpublishableCoded is Unpublishable as structured records, in the same order.
+	UnpublishableCoded []codedReason  `json:"unpublishable_coded"`
+	OnOff              reportAnalysis `json:"on_off"`
+	AA                 reportAnalysis `json:"aa"`
 }
 
 // aaPrecision records the A/A precision gate: the A/A CPU half-width, its cap
@@ -192,6 +209,13 @@ type overheadVerdict struct {
 	GeneratedAt   string   `json:"generated_at"`
 	Publishable   bool     `json:"publishable"`
 	Unpublishable []string `json:"unpublishable_reasons"`
+	// UnpublishableCoded is Unpublishable as structured records, in the same
+	// order; every section's reasons have one.
+	UnpublishableCoded []codedReason `json:"unpublishable_coded"`
+	// BlockFailures lists every agent- or harness-caused reason in a block of the
+	// on-off and A/A inputs, with the input's role. It is always present, [] when
+	// there is none.
+	BlockFailures []blockFailure `json:"block_failures"`
 	// Inputs hash exactly the bytes parsed; Ledger is the run ledger's record,
 	// absent only when no ledger was given (which makes the result unpublishable).
 	Inputs []inputRecord `json:"inputs"`
@@ -213,23 +237,25 @@ type overheadVerdict struct {
 
 // gateReasons lists why a headline is not publishable, given the on-off and
 // A/A analyses. The refusal checks have already passed.
-func gateReasons(onoff, aa reportAnalysis) []string {
-	var out []string
+func gateReasons(onoff, aa reportAnalysis, onoffRole, aaRole string) reasonList {
+	var out reasonList
 	switch {
 	case !onoff.hasStats():
-		out = append(out, onoff.tooFewValidReason())
+		out.add(onoffRole, onoff.tooFewValidReason())
 	case onoff.Valid < minPublishBlocks:
-		out = append(out, fmt.Sprintf("only %d valid on-off blocks, need at least %d", onoff.Valid, minPublishBlocks))
+		out.add(onoffRole, fmt.Sprintf("%s: only %d valid on-off blocks, need at least %d", codeTooFewValidBlocks, onoff.Valid, minPublishBlocks))
 	}
 	// An A/A with no interval says nothing about the harness, so its CI is not
 	// read as "includes 0".
 	switch {
 	case !aa.hasStats():
-		out = append(out, aa.tooFewValidReason())
+		out.add(aaRole, aa.tooFewValidReason())
 	case !aa.Headline.Stats.includesZero():
-		out = append(out, fmt.Sprintf("A/A control CI %+.3f to %+.3f excludes 0: the harness shows a difference between identical arms", aa.Headline.Stats.CILow, aa.Headline.Stats.CIHigh))
+		out.add(aaRole, fmt.Sprintf("%s: A/A control CI %+.3f to %+.3f excludes 0: the harness shows a difference between identical arms", codeAAExcludesZero, aa.Headline.Stats.CILow, aa.Headline.Stats.CIHigh))
 	}
-	out = append(out, onoff.LossFailures...)
+	for _, f := range onoff.LossFailures {
+		out.add(onoffRole, codeOnArmGateFailed+": "+f)
+	}
 	return out
 }
 
@@ -284,16 +310,19 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 
 	// Every block is gated again here, so the analysis pairs the recomputed
 	// statuses and never the recorded ones.
-	var regateRefusals, regateUnpublishable []string
-	regate := func(in overheadInput) overheadInput {
-		r := regateInput(in)
+	var regateRefusals []string
+	var regateReasons reasonList
+	blockFailures := []blockFailure{}
+	regate := func(role string, in overheadInput) overheadInput {
+		r := regateInput(in, role)
 		regateRefusals = append(regateRefusals, r.Refusals...)
-		regateUnpublishable = append(regateUnpublishable, r.Unpublishable...)
+		regateReasons.addAll(role, r.Unpublishable)
+		blockFailures = append(blockFailures, r.Failures...)
 		return r.Input
 	}
-	fixedOnOff, fixedAA = regate(fixedOnOff), regate(fixedAA)
+	fixedOnOff, fixedAA = regate(roleFixedOnOff, fixedOnOff), regate(roleFixedAA, fixedAA)
 	if closedOnOff != nil {
-		co, ca := regate(*closedOnOff), regate(*closedAA)
+		co, ca := regate(roleClosedOnOff, *closedOnOff), regate(roleClosedAA, *closedAA)
 		closedOnOff, closedAA = &co, &ca
 	}
 
@@ -354,11 +383,11 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 	rate, rateRefusals := rateAdjustmentFor(fixedOnOff)
 	refusals = append(refusals, rateRefusals...)
-	var seedUnpublishable []string
+	var seedReasons reasonList
 	for _, r := range ins {
 		sr, su := seedChecks(r.In)
 		refusals = append(refusals, sr...)
-		seedUnpublishable = append(seedUnpublishable, su...)
+		seedReasons.addAll(r.Role, su)
 	}
 	var ledgerFound ledgerFindings
 	if led != nil {
@@ -392,26 +421,29 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 			PValue:    fmt.Sprintf("exact two-sided sign-flip randomization test on |sum of differences|, all 2^n sign patterns, n <= %d (more valid blocks is an error)", maxSignFlipN),
 			Pairing:   "the two arms of each valid block; excluded and invalid blocks are counted and listed, never used",
 		},
-		Unpublishable: append(append(machineIDUnpublishable(all), regateUnpublishable...), scopeUnpublishable(fixedOnOff.Rep.Load, budget)...),
-		Host:          buildHost(fixedOnOff, closedOnOff, budget),
+		Host: buildHost(fixedOnOff, closedOnOff, budget),
 	}
+	var vr reasonList
+	for _, r := range all {
+		vr.addAll(r.Role, machineIDUnpublishable([]roleInput{r}))
+	}
+	vr.addList(regateReasons)
+	vr.addAll(roleVerdict, scopeUnpublishable(fixedOnOff.Rep.Load, budget))
 	v.AnalyzerBinary = analyzer
-	if r := analyzerMismatchReason(analyzer, v.Host.BenchRevision); r != "" {
-		v.Unpublishable = append(v.Unpublishable, r)
-	}
-	v.Unpublishable = append(v.Unpublishable, protocolNotPinnedReasons()...)
-	v.Unpublishable = append(v.Unpublishable, seedUnpublishable...)
+	vr.add(roleVerdict, analyzerMismatchReason(analyzer, v.Host.BenchRevision))
+	vr.addAll(roleVerdict, protocolNotPinnedReasons())
+	vr.addList(seedReasons)
 	if led != nil {
 		rec := ledgerRecord(*led)
 		v.Ledger = &rec
 		v.Host.LedgerID = led.Header.LedgerID
-		v.Unpublishable = append(v.Unpublishable, ledgerFound.Unpublishable...)
+		for i, t := range ledgerFound.Unpublishable {
+			vr.add(ledgerFound.Roles[i], t)
+		}
 	} else {
-		v.Unpublishable = append(v.Unpublishable, codeLedgerMissing+": no --ledger was given, so no input can be matched to a complete run and no other run of its role can be ruled out")
+		vr.add(roleVerdict, codeLedgerMissing+": no --ledger was given, so no input can be matched to a complete run and no other run of its role can be ruled out")
 	}
-	if v.Unpublishable == nil {
-		v.Unpublishable = []string{}
-	}
+	v.BlockFailures = blockFailures
 	for _, r := range all {
 		v.Inputs = append(v.Inputs, recordInput(r.Role, r.In))
 	}
@@ -427,8 +459,9 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 	if allowDirty {
 		v.DirtyFindings = dirty
-		v.Unpublishable = append(v.Unpublishable, "--allow-dirty was given: local testing only, never publishable")
+		vr.add(roleVerdict, codeAllowDirty+": --allow-dirty was given: local testing only, never publishable")
 	}
+	v.Unpublishable, v.UnpublishableCoded = vr.strs(), vr.codeds()
 
 	on, aa, err := analyzePair(fixedOnOff, fixedAA, seriesBusyDelta)
 	if err != nil {
@@ -440,36 +473,43 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 	cpu.RateShortfallAdjustmentPct = &rate.ShortfallPct
 	cpu.PacerDiagnostic = &rate.Pacer
-	var extra []string
+	var extra reasonList
 	if on.hasStats() {
-		cpu.VerdictCode, cpu.VerdictText = cpuVerdict(on.Headline.Stats, rate.ShortfallPct, budget)
+		tAdjHigh := on.Headline.Stats.CIHigh + rate.ShortfallPct
+		xo, err := crossoverFor(on.Pairs, rate)
+		if err != nil {
+			return overheadVerdict{}, err
+		}
+		quoted := quotedAdjustedHigh(tAdjHigh, &xo)
+		cpu.VerdictCode, cpu.VerdictText = cpuVerdictQuoted(on.Headline.Stats, rate.ShortfallPct, budget, quoted)
 		rawHigh := on.Headline.Stats.CIHigh
-		adjHigh := rawHigh + rate.ShortfallPct
-		cpu.CIHigh, cpu.AdjustedCIHigh = &rawHigh, &adjHigh
+		adjHigh := tAdjHigh
+		cpu.CIHigh, cpu.AdjustedCIHigh, cpu.QuotedAdjustedHigh = &rawHigh, &adjHigh, &quoted
 		below := adjHigh < budget
 		cpu.WithinBudget = &below
 		if aa.hasStats() {
 			prec, precReason := aaPrecisionFor(cpu.VerdictCode, aa.Headline.Stats.HalfWidth, adjHigh, budget)
 			cpu.AAPrecision = &prec
-			extra = append(extra, precReason)
+			extra.add(roleFixedAA, precReason)
 		}
 		if cpu.VerdictCode == verdictAnomalyNegative {
-			extra = append(extra, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
+			extra.add(roleFixedOnOff, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
 		}
 		sum := sha256.Sum256(fixedOnOff.Raw)
 		sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, budget, binary.BigEndian.Uint64(sum[:8]))
 		cpu.SignFlipCI = sf
-		extra = append(extra, systemBelowAgentReason(rawHigh, meanAgentPct(on)), sfReason)
+		xoReason := xo.applyGate(cpu.VerdictCode, on.Headline.Stats, adjHigh, budget)
+		cpu.CrossoverCI = &xo
+		extra.add(roleFixedOnOff, systemBelowAgentReason(rawHigh, meanAgentPct(on)))
+		extra.add(roleFixedOnOff, sfReason)
+		extra.add(roleFixedOnOff, xoReason)
 	} else {
 		cpu.VerdictCode = verdictInsufficient
 		cpu.VerdictText = "no verdict: " + on.StatsUnavailable
 	}
-	fillHeadline(&cpu)
-	for _, r := range extra {
-		if r != "" {
-			cpu.Unpublishable = append(cpu.Unpublishable, r)
-		}
-	}
+	gate := fillHeadline(&cpu, roleFixedOnOff, roleFixedAA)
+	gate.addList(extra)
+	cpu.Unpublishable, cpu.UnpublishableCoded = gate.strs(), gate.codeds()
 	cpu.Publishable = len(cpu.Unpublishable) == 0
 	v.CPUDelta = cpu
 
@@ -487,31 +527,39 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		} else {
 			tp.VerdictCode, tp.VerdictText = verdictInsufficient, "no verdict: "+on.StatsUnavailable
 		}
-		fillHeadline(&tp)
+		tpReasons := fillHeadline(&tp, roleClosedOnOff, roleClosedAA)
 		closedW := v.Host.Closed.ClosedW
 		if cal != nil {
 			cv := buildCalibrationVerdict(*cal, closedW)
 			v.Calibration = &cv
 		}
-		tp.Unpublishable = append(tp.Unpublishable, calibrationReasons(v.Calibration, closedW)...)
-		tp.Publishable = len(tp.Unpublishable) == 0
+		tpReasons.addAll(roleCalibration, calibrationReasons(v.Calibration, closedW))
 		if tp.VerdictCode == verdictAnomalyPositiveTput {
-			tp.Unpublishable = append(tp.Unpublishable, fmt.Sprintf("%s: %s", reasonAnomalyPositiveTP, tp.VerdictText))
-			tp.Publishable = false
+			tpReasons.add(roleClosedOnOff, fmt.Sprintf("%s: %s", reasonAnomalyPositiveTP, tp.VerdictText))
 		}
+		tp.Unpublishable, tp.UnpublishableCoded = tpReasons.strs(), tpReasons.codeds()
+		tp.Publishable = len(tp.Unpublishable) == 0
 		v.Throughput = &tp
 	}
 
 	v.Publishable = len(v.Unpublishable) == 0 && len(v.CPUDelta.Unpublishable) == 0 && v.Memory.Publishable && v.Loss.Publishable &&
 		(v.Throughput == nil || len(v.Throughput.Unpublishable) == 0)
+	// Every reason must be a registered code with a role, in every section.
+	if err := checkVerdictReasons(v); err != nil {
+		return overheadVerdict{}, err
+	}
 	return v, nil
 }
 
-func fillHeadline(h *headlineResult) {
+// fillHeadline sets the A/A fields and the gate reasons of a headline whose
+// on-off and A/A inputs have the given roles.
+func fillHeadline(h *headlineResult, onoffRole, aaRole string) reasonList {
 	h.AAIncludesZero = h.AA.hasStats() && h.AA.Headline.Stats.includesZero()
 	h.NoiseFloorHalfWidth = h.AA.Headline.Stats.HalfWidth
-	h.Unpublishable = gateReasons(h.OnOff, h.AA)
+	reasons := gateReasons(h.OnOff, h.AA, onoffRole, aaRole)
+	h.Unpublishable, h.UnpublishableCoded = reasons.strs(), reasons.codeds()
 	h.Publishable = len(h.Unpublishable) == 0
+	return reasons
 }
 
 func (v overheadVerdict) summary() string {
@@ -523,6 +571,21 @@ func (v overheadVerdict) summary() string {
 	p("  n=%d valid blocks, p=%s (sign-flip)\n", v.CPUDelta.OnOff.Headline.Stats.N, pValueText(v.CPUDelta.OnOff.Headline.Stats.PValue))
 	if c := v.CPUDelta; c.CIHigh != nil && c.RateShortfallAdjustmentPct != nil && c.AdjustedCIHigh != nil {
 		p("  upper bound: raw %+.4f + rate shortfall adjustment %.4f = adjusted %+.4f (the budget decision uses the adjusted bound)\n", *c.CIHigh, *c.RateShortfallAdjustmentPct, *c.AdjustedCIHigh)
+		if c.QuotedAdjustedHigh != nil {
+			p("  quoted upper bound: %+.4f (the larger of the t and crossover adjusted bounds)\n", *c.QuotedAdjustedHigh)
+		}
+	}
+	if xo := v.CPUDelta.CrossoverCI; xo != nil {
+		switch {
+		case xo.Error != "":
+			p("  crossover cross-check: not available (%s), gate applied %v\n", xo.Error, xo.GateApplied)
+		default:
+			p("  crossover 95%% CI (period-adjusted 2x2, %d test-first and %d test-second blocks): %+.4f to %+.4f, estimate %+.4f, position effect %+.4f, imbalance shift %+.4f, rate-adjusted upper bound %+.4f, gate applied %v\n",
+				xo.NTestFirst, xo.NTestSecond, xo.Low, xo.High, xo.Estimate, xo.PositionEffect, xo.ImbalanceShift, xo.AdjustedHigh, xo.GateApplied)
+		}
+		if xo.Note != "" {
+			p("  note: %s\n", xo.Note)
+		}
 	}
 	if sf := v.CPUDelta.SignFlipCI; sf != nil {
 		switch {

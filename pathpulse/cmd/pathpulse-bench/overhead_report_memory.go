@@ -45,6 +45,8 @@ type memoryVerdict struct {
 	Notes         []string           `json:"notes"`
 	Publishable   bool               `json:"publishable"`
 	Unpublishable []string           `json:"unpublishable_reasons"`
+	// UnpublishableCoded is Unpublishable as structured records, in the same order.
+	UnpublishableCoded []codedReason `json:"unpublishable_coded"`
 }
 
 // memoryVerdictFor judges the on-off inputs, which are re-gated: each block
@@ -53,7 +55,7 @@ type memoryVerdict struct {
 func memoryVerdictFor(onoffs []roleInput) memoryVerdict {
 	m := memoryVerdict{
 		BudgetBytes: memoryTargetBytes,
-		Arms:        []memoryArmRow{}, Missing: []memoryMissingRow{}, Notes: []string{}, Unpublishable: []string{},
+		Arms:        []memoryArmRow{}, Missing: []memoryMissingRow{}, Notes: []string{}, Unpublishable: []string{}, UnpublishableCoded: []codedReason{},
 	}
 	closed := false
 	for _, r := range onoffs {
@@ -79,11 +81,15 @@ func memoryVerdictFor(onoffs []roleInput) memoryVerdict {
 			}
 		}
 	}
+	add := func(role, text string) {
+		m.Unpublishable = append(m.Unpublishable, text)
+		m.UnpublishableCoded = append(m.UnpublishableCoded, newCodedReason(role, text))
+	}
 	for _, x := range m.Missing {
-		m.Unpublishable = append(m.Unpublishable, fmt.Sprintf("%s: %s block %d (%s): on arm reached its window but recorded no VmHWM (%s)", codeMemoryRecordMissing, x.Report, x.Block, x.Status, x.Detail))
+		add(x.Report, fmt.Sprintf("%s: %s block %d (%s): on arm reached its window but recorded no VmHWM (%s)", codeMemoryRecordMissing, x.Report, x.Block, x.Status, x.Detail))
 	}
 	if len(m.Arms) == 0 {
-		m.Unpublishable = append(m.Unpublishable, codeMemoryRecordMissing+": no on arm recorded a VmHWM")
+		add(roleVerdict, codeMemoryRecordMissing+": no on arm recorded a VmHWM")
 	}
 	if !closed {
 		m.Notes = append(m.Notes, memoryFixedOnlyNote)

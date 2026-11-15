@@ -192,7 +192,7 @@ func TestRawFieldDefenseOverridesRecordedValid(t *testing.T) {
 	on3.Agent.ExitClean = false
 	on3.InvalidReasons = []invalidReason{{Code: codeDaemonUncleanExit, Arm: "on", AgentPresent: true, Cause: causeAgent, Detail: "killed"}}
 	rep.Blocks[3].Status = blockInvalid
-	res := regateInput(ohrWrite(t, rep, nil))
+	res := regateInput(ohrWrite(t, rep, nil), roleFixedOnOff)
 	n := 0
 	for _, r := range res.Input.Rep.Blocks[3].InvalidReasons {
 		if r.Code == codeDaemonUncleanExit {

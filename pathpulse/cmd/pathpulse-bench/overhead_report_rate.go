@@ -70,6 +70,15 @@ type rateAdjustment struct {
 	// max(0, (off rate - on rate) / R) x the off arm's busy, in % of one CPU.
 	ShortfallPct float64
 	Pacer        pacerDiagnostic
+	// The per-order-group sums and counts of the same shortfall, over the valid
+	// blocks: test-first blocks have the on arm first. The crossover check
+	// weights the two groups equally. A valid block whose order is not the arms
+	// on and off is in neither group and is counted in BadOrders.
+	ShortfallSumTestFirst  float64
+	ShortfallSumTestSecond float64
+	NTestFirst             int
+	NTestSecond            int
+	BadOrders              int
 }
 
 // rateAdjustmentFor recomputes the rate parity of every valid block of a
@@ -107,6 +116,16 @@ func rateAdjustmentFor(in overheadInput) (rateAdjustment, []string) {
 		}
 		sum += short
 		n++
+		switch first, ok := orderTestFirst(b.Order); {
+		case !ok:
+			res.BadOrders++
+		case first:
+			res.ShortfallSumTestFirst += short
+			res.NTestFirst++
+		default:
+			res.ShortfallSumTestSecond += short
+			res.NTestSecond++
+		}
 		for i := range b.Arms {
 			switch b.Arms[i].Label {
 			case "on":

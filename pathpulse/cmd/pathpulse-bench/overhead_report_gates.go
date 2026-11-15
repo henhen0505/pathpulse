@@ -44,11 +44,15 @@ type regateResult struct {
 	Input         overheadInput
 	Refusals      []string
 	Unpublishable []string
+	// Failures lists each agent- or harness-caused reason once per block and arm,
+	// the ones behind the agent_or_harness_failure reasons.
+	Failures []blockFailure
 }
 
 // regateInput re-gates every block of an on-off or A/A input and checks its
-// gate constants and sysctls. It never modifies in.
-func regateInput(in overheadInput) regateResult {
+// gate constants and sysctls. role is the input's role, recorded on each
+// failure. It never modifies in.
+func regateInput(in overheadInput, role string) regateResult {
 	res := regateResult{Input: in}
 	rep := in.Rep
 	load, err := parseLoadSpec(rep.Load)
@@ -92,6 +96,7 @@ func regateInput(in overheadInput) regateResult {
 			if !seenFailure[msg] {
 				seenFailure[msg] = true
 				res.Unpublishable = append(res.Unpublishable, msg)
+				res.Failures = append(res.Failures, blockFailure{Role: role, Block: b.Index, Arm: r.Arm, AgentPresent: r.AgentPresent, Code: r.Code, Cause: r.Cause})
 			}
 		}
 	}
@@ -218,6 +223,12 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 		}
 		// Recursion misses on an on arm: the agent skipped work.
 		fails := recursionFailures("", g.Recursion)
+		// A gate that cannot see its input does not pass. An arm that already
+		// failed on the agent's side (the metrics read, say) has no counters for
+		// that reason, and says so.
+		if a.WindowSeconds > 0 && !g.Recursion.Available && !hasAgentCause(a) {
+			add(newInvalidReason(codeGateInputsMissing, a, "arm %s has no recursion counters (recursion_available is false), so the recursion gate cannot be applied", a.Label))
+		}
 		// A missing loss record always comes with an earlier agent reason; with
 		// none it is an edit.
 		if g.Loss != nil || !hasAgentCause(a) {

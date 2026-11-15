@@ -280,14 +280,24 @@ func capped(findings []string) string {
 type ledgerFindings struct {
 	Refusals      []string
 	Unpublishable []string
+	// Roles is the role of each Unpublishable reason, index for index: the
+	// subject's role when the finding is about one input, else roleVerdict.
+	Roles []string
 }
 
 func (f *ledgerFindings) refuse(format string, args ...any) {
 	f.Refusals = append(f.Refusals, fmt.Sprintf(format, args...))
 }
 
+// unpublishable records a finding about the ledger or the verdict as a whole.
 func (f *ledgerFindings) unpublishable(code, format string, args ...any) {
+	f.unpublishableFor(roleVerdict, code, format, args...)
+}
+
+// unpublishableFor records a finding about the input with the given role.
+func (f *ledgerFindings) unpublishableFor(role, code, format string, args ...any) {
 	f.Unpublishable = append(f.Unpublishable, code+": "+fmt.Sprintf(format, args...))
+	f.Roles = append(f.Roles, role)
 }
 
 // ledgerRecord is the ledger's entry in the verdict: the hash of its bytes.
@@ -308,7 +318,7 @@ func checkLedger(l ledgerInput, subjects []ledgerSubject) ledgerFindings {
 			f.refuse("%s: recorded ledger_id %q differs from the ledger's %q: this is not the ledger the run wrote to", s.Path, s.Ref.LedgerID, l.Header.LedgerID)
 		}
 		if s.Ref.LedgerPath != defaultLedgerPath {
-			f.unpublishable(codeLedgerPathNotDefault, "%s recorded ledger_path %q, not the default %q: a run elsewhere leaves no trace in the machine's ledger", s.Path, s.Ref.LedgerPath, defaultLedgerPath)
+			f.unpublishableFor(s.Role, codeLedgerPathNotDefault, "%s recorded ledger_path %q, not the default %q: a run elsewhere leaves no trace in the machine's ledger", s.Path, s.Ref.LedgerPath, defaultLedgerPath)
 		}
 	}
 	checkLedgerMachineIDs(&f, l, subjects[0].MachineID)
@@ -416,9 +426,9 @@ func checkLedgerRole(f *ledgerFindings, l ledgerInput, s ledgerSubject, rec *led
 		}
 		switch {
 		case o.End == nil:
-			f.unpublishable(codeRunWithoutEnd, "%s (%s): run %s of the same role started at line %d and never ended; a run that was killed or lost is a hidden run", s.Path, role, o.Start.RunID, o.StartLine.Pos)
+			f.unpublishableFor(s.Role, codeRunWithoutEnd, "%s (%s): run %s of the same role started at line %d and never ended; a run that was killed or lost is a hidden run", s.Path, role, o.Start.RunID, o.StartLine.Pos)
 		case ledgerProgress(o.Start, o.End):
-			f.unpublishable(codeRoleSpent, "%s (%s): the role was already spent by run %s (line %d, ended %q after recording progress); reruns of a role that recorded a block are not allowed", s.Path, role, o.Start.RunID, o.StartLine.Pos, o.End.Status)
+			f.unpublishableFor(s.Role, codeRoleSpent, "%s (%s): the role was already spent by run %s (line %d, ended %q after recording progress); reruns of a role that recorded a block are not allowed", s.Path, role, o.Start.RunID, o.StartLine.Pos, o.End.Status)
 		}
 	}
 }

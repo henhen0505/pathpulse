@@ -51,6 +51,7 @@ func ohrArm(label string, pos int, agent bool, busy, succ, remainder float64) ar
 				RingPollIntervalMS: ptr(uint64(shippedRingPollMS)),
 			},
 			Treatment:    &treatmentCheck{Pass: true},
+			Recursion:    recursionResult{Available: true},
 			Loss:         &armLoss{},
 			VmRSSBytes:   30 * mibBytes,
 			VmHWMBytes:   40 * mibBytes,
@@ -542,6 +543,10 @@ func TestPublishabilityGatesEachAlone(t *testing.T) {
 				}
 			}
 		}, nil, reasonSystemBelowAgent + ":"},
+		// Two test-second blocks excluded and the on arm short of the rate in the
+		// rest: the t bound's rate adjustment weights the blocks, the crossover's
+		// the two order groups, and only the crossover bound reaches the budget.
+		{"crossover disagrees", xoUnbalanced, func(r *overheadReport) { *r = ohrAAReport(12) }, codeCrossoverDisagrees + ":"},
 	}
 	for _, c := range cases {
 		v, err := ohrVerdict(t, c.mutOn, c.mutAA, false)
