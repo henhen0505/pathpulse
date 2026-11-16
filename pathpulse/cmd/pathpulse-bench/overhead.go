@@ -284,6 +284,31 @@ type armResult struct {
 
 	AgentAbsentVerified bool         `json:"agent_absent_verified"`
 	Agent               *onArmResult `json:"agent,omitempty"`
+
+	// Incomplete is set only on an arm a fatal error cut short: the phase it
+	// was in and the error. The arm keeps every reason and reading collected
+	// before it stopped.
+	Incomplete *armIncomplete `json:"incomplete,omitempty"`
+}
+
+// Arm phases, in the order an arm passes through them. An arm interrupted in
+// phasePrecheck had not yet shown that no agent was left from the arm before.
+const (
+	phasePrecheck    = "precheck"
+	phaseSettle      = "settle"
+	phaseDaemonStart = "daemon_start"
+	phaseLoadStart   = "load_start"
+	phaseWarmup      = "warmup"
+	phaseWindow      = "window"
+	phaseDrain       = "drain"
+	phasePost        = "post"
+	phaseAbsentCheck = "absent_check"
+)
+
+// armIncomplete says where a fatal error stopped an arm.
+type armIncomplete struct {
+	Phase string `json:"phase"`
+	Error string `json:"error"`
 }
 
 // pacerStats returns the arm's pacer record, creating it on first use.
@@ -314,7 +339,7 @@ func binaryInfoFor(read func(string) (*debug.BuildInfo, error), path string) bin
 // runArm runs one arm. A non-nil error is fatal to the run (the context
 // ended or a pre-check refused); anything that only invalidates the block
 // is recorded in InvalidReasons.
-func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx, position int, label string) (armResult, error) {
+func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx, position int, label string) (res armResult, err error) {
 	withAgent := label == "on"
 	arm := armResult{
 		Label:          label,
@@ -328,19 +353,28 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		arm.AgentProvenance = "agent absent"
 	}
 
+	phase := phasePrecheck
+	// An error return leaves the arm marked incomplete, in the phase it was in.
+	defer func() {
+		if err != nil {
+			res.Incomplete = &armIncomplete{Phase: phase, Error: err.Error()}
+		}
+	}()
 	if err := preCheck(ctx, env); err != nil {
 		return arm, err
 	}
-	// ctxFail turns a failure into the fatal context error when the run was
-	// canceled, and records it against the block otherwise.
+	// ctxFail records the arm's own failure against it, then ends the run if
+	// the run was canceled. The failure is kept either way: a canceled run must
+	// not turn the arm's reasons into the context error.
 	ctxFail := func(code, format string, args ...any) (armResult, error) {
+		arm.invalidate(code, format, args...)
 		if err := ctx.Err(); err != nil {
 			return arm, err
 		}
-		arm.invalidate(code, format, args...)
 		return arm, nil
 	}
 
+	phase = phaseSettle
 	settle, err := settleTW(ctx, env.readFile, cfg.SettleTW, cfg.SettleMax, env.sleep)
 	if err != nil {
 		return ctxFail(codeSettleRead, "%v", err)
@@ -360,6 +394,7 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		m0     map[string]uint64
 	)
 	if withAgent {
+		phase = phaseDaemonStart
 		dir, err := env.tempDir()
 		if err != nil {
 			return ctxFail(codeTempDir, "%v", err)
@@ -391,6 +426,7 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		}
 	}
 
+	phase = phaseLoadStart
 	target, stopTarget, err := startSelfTargetIPs(max(cfg.Load.NumIPs, 1))
 	if err != nil {
 		return ctxFail(codeListener, "self-target listener: %v", err)
@@ -403,9 +439,11 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	stopLoad := load.Start(ctx)
 	defer stopLoad()
 
+	phase = phaseWarmup
 	if err := env.sleep(ctx, cfg.Warmup); err != nil {
 		return arm, err
 	}
+	phase = phaseWindow
 
 	type edge struct {
 		at     time.Time
@@ -445,6 +483,7 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		return ctxFail(code, "window end: %v", err)
 	}
 
+	phase = phaseDrain
 	stopLoad()
 	arm.LoadDrained = load.Wait(dialWaitLimit)
 	if !arm.LoadDrained {
@@ -465,10 +504,12 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	arm.measure(env, cfg, e0.at, e1.at, e0.sys, e1.sys, e0.self, e1.self, e0.agent, e1.agent, e0.counts, e1.counts)
 
 	if withAgent {
+		phase = phasePost
 		if err := arm.finishOn(ctx, env, handle, base, spec, m0); err != nil {
 			return arm, err
 		}
 	} else {
+		phase = phaseAbsentCheck
 		if err := requireAgentAbsent(ctx, env); err != nil {
 			if ctx.Err() != nil {
 				return arm, ctx.Err()
@@ -618,6 +659,10 @@ type overheadBlock struct {
 	StealTriggeredBy []string `json:"steal_triggered_by,omitempty"`
 	rateParity
 	Arms []armResult `json:"arms"`
+
+	// inFlight is the arm a fatal error stopped; runBlock sets it with the
+	// error and it is never written as part of a block.
+	inFlight *armResult
 }
 
 // armLabels returns the two arm labels for a mode, in canonical order.
@@ -711,6 +756,7 @@ func runBlock(ctx context.Context, env *overheadEnv, cfg overheadConfig, idx int
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: overhead block %d/%d arm %s\n", idx+1, cfg.Blocks, label)
 		arm, err := runArm(ctx, env, cfg, idx, pos, label)
 		if err != nil {
+			b.inFlight = &arm
 			return b, err
 		}
 		b.Arms = append(b.Arms, arm)
@@ -825,6 +871,8 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 	}
 	report.NotableProcesses.Start = scanNotable(env.readDir, env.readFile)
 	fail := func(index int, cause error) (overheadReport, error) {
+		report.recordFail(ctx, cause)
+		report.FailAbsent = failPathAbsentCheck(env)
 		finishProvenance(&report.Provenance, env.provenanceSource())
 		report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
 		report.FailedAt = &failedAt{Mode: report.Mode, RepeatIndex: index}
@@ -838,7 +886,7 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 		}
 		block, err := runBlock(ctx, env, cfg, i, order)
 		if err != nil {
-			report.IncompleteBlock = &incompleteBlock{Index: i, Order: order[:], Arms: append([]armResult{}, block.Arms...)}
+			report.IncompleteBlock = &incompleteBlock{Index: i, Order: order[:], Arms: append([]armResult{}, block.Arms...), InFlight: block.inFlight}
 			return fail(i, fmt.Errorf("block %d: %w", i, err))
 		}
 		report.Blocks = append(report.Blocks, block)
@@ -860,9 +908,11 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 }
 
 // incompleteBlock is the block a fatal error interrupted: the arms that
-// completed before it, none of the interrupted arm.
+// completed before it, and the arm that was running, marked incomplete with its
+// phase and the reasons it had collected.
 type incompleteBlock struct {
-	Index int         `json:"index"`
-	Order []string    `json:"order"`
-	Arms  []armResult `json:"arms"`
+	Index    int         `json:"index"`
+	Order    []string    `json:"order"`
+	Arms     []armResult `json:"arms"`
+	InFlight *armResult  `json:"in_flight_arm,omitempty"`
 }

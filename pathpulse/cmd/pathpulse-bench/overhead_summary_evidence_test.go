@@ -209,22 +209,6 @@ func TestLostWithLedgerNeedsAWSRecord(t *testing.T) {
 	}
 }
 
-func TestLostWithIncompleteClaimRunIsNotSupportedYet(t *testing.T) {
-	f := newSumFixture(t, false)
-	b := newOhrBook(t)
-	on, _ := ohrFixedPair(t, nil, nil)
-	b.crashed(ohrStartFor(on.Rep))
-	led := b.load()
-	raw, err := os.ReadFile(b.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	awsRaw, _ := json.Marshal(goodAWS())
-	idx := f.addReplaced(instanceLogEntry{Reasons: []string{codeInstanceLost}, LedgerID: led.Header.LedgerID})
-	f.entries[idx].Evidence = []evidenceRef{f.writeEvidence(evidenceLedger, "ledger-copy.jsonl", raw), f.writeEvidence(evidenceAWSRecord, "aws.json", awsRaw)}
-	wantRefusal(t, "incomplete", f.refusals(), "replacing an instance for an incomplete run is not supported yet")
-}
-
 func TestLostWithCompleteRunNeedsItsReport(t *testing.T) {
 	f := newSumFixture(t, false)
 	b := newOhrBook(t)
@@ -241,7 +225,7 @@ func TestLostWithCompleteRunNeedsItsReport(t *testing.T) {
 	wantRefusal(t, "report missing", f.refusals(), "which is not among the report evidence")
 	// A report the ledger does not show as a complete run is refused too.
 	f.entries[idx].Evidence = append(f.entries[idx].Evidence, f.writeEvidence(evidenceReport, "stray.json", []byte(`{"x":1}`)))
-	wantRefusal(t, "stray report", f.refusals(), "is not the report of a complete claim run")
+	wantRefusal(t, "stray report", f.refusals(), "is not the report of a claim run")
 }
 
 func TestPathBAccepts(t *testing.T) {

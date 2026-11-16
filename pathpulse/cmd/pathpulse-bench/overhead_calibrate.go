@@ -234,13 +234,15 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 		Runs:            []calibrateRun{},
 	}
 	report.NotableProcesses.Start = scanNotable(env.readDir, env.readFile)
-	fail := func(block, w int, interrupted bool, cause error) (calibrateReport, error) {
+	fail := func(block, w int, inFlight *armResult, cause error) (calibrateReport, error) {
+		report.recordFail(ctx, cause)
+		report.FailAbsent = failPathAbsentCheck(env)
 		finishProvenance(&report.Provenance, env.provenanceSource())
 		report.NotableProcesses.End = scanNotable(env.readDir, env.readFile)
 		report.FailedAt = &failedAt{Mode: report.Mode, RepeatIndex: block}
 		report.Error = cause.Error()
-		if interrupted {
-			report.IncompleteRun = &calibrateRun{Block: block, Workers: w}
+		if inFlight != nil {
+			report.IncompleteRun = &calibrateRun{Block: block, Workers: w, Arm: *inFlight}
 		}
 		report.refresh()
 		return report, led.fail(cfg.Out, report, cause, calibrateCounts(report, cfg))
@@ -248,14 +250,14 @@ func runCalibrate(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ca
 	for block := 0; block < cfg.Blocks; block++ {
 		for _, w := range cfg.Workers {
 			if ctx.Err() != nil {
-				return fail(block, w, false, ctx.Err())
+				return fail(block, w, nil, ctx.Err())
 			}
 			runCfg := cfg
 			runCfg.Load = loadSpec{Kind: loadClosed, Workers: w, NumIPs: cfg.Load.NumIPs}
 			fmt.Fprintf(os.Stderr, "pathpulse-bench: calibrate pass %d/%d W=%d\n", block+1, cfg.Blocks, w)
 			arm, err := runArm(ctx, env, runCfg, block, 0, "off")
 			if err != nil {
-				return fail(block, w, true, fmt.Errorf("pass %d W=%d: %w", block, w, err))
+				return fail(block, w, &arm, fmt.Errorf("pass %d W=%d: %w", block, w, err))
 			}
 			run := calibrateRun{Block: block, Workers: w, Arm: arm}
 			g := cfg.calibrateGates()

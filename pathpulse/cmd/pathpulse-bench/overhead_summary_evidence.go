@@ -9,6 +9,9 @@ package main
 //
 // A replaced entry takes one of these paths:
 //
+//	incomplete run claim_run_incomplete alone: its last off-box ledger copy and
+//	               the reports that ledger hashes, for an instance whose claim
+//	               run did not complete (overhead_summary_incomplete.go).
 //	launch failed  instance_launch_failed alone, no ledger_id, no evidence.
 //	lost, bare     instance_lost alone for an instance that never recorded a run
 //	               (no ledger_id), no evidence.
@@ -53,6 +56,8 @@ const (
 	pathLostBare     = "lost_bare"
 	pathLostRecorded = "lost_recorded"
 	pathVerdict      = "verdict"
+
+	pathIncompleteRun = "incomplete_run"
 )
 
 // Row statuses of a used instance.
@@ -200,7 +205,7 @@ func reasonCodes(reasons []string) []string {
 func replacementPath(e instanceLogEntry) (path string, problems []string) {
 	codes := reasonCodes(e.Reasons)
 	for _, c := range codes {
-		if c != codeInstanceLaunchFailed && c != codeInstanceLost {
+		if c != codeInstanceLaunchFailed && c != codeInstanceLost && c != codeClaimRunIncomplete {
 			continue
 		}
 		if len(codes) != 1 {
@@ -209,6 +214,8 @@ func replacementPath(e instanceLogEntry) (path string, problems []string) {
 		switch {
 		case c == codeInstanceLaunchFailed:
 			return pathLaunchFailed, problems
+		case c == codeClaimRunIncomplete:
+			return pathIncompleteRun, problems
 		case e.LedgerID == "":
 			return pathLostBare, problems
 		}
@@ -257,11 +264,11 @@ func replacementChecks(log instanceLogInput, ctx replacementContext) ([]replaced
 				if len(e.Evidence) != 0 {
 					r.add("%s: %s without a ledger_id (no run recorded) takes no evidence", where, codeInstanceLost)
 				}
-			case pathLostRecorded:
+			case pathLostRecorded, pathIncompleteRun:
 				if haveHost {
-					c, rs := lostEvidenceChecks(where, e, files, host, ctx)
+					c, cr, rs := ledgerEvidenceChecks(where, e, files, host, ctx, path == pathLostRecorded)
 					r = append(r, rs...)
-					rec.Carried = c
+					rec.Carried, rec.ClaimRuns = c, cr
 				}
 			case pathVerdict:
 				if haveHost {
@@ -629,16 +636,6 @@ func claimRoleOf(s *ledgerStart, closedPresent bool) string {
 	return roleFixedAA
 }
 
-// incompleteRunProblems is the hook for instances whose ledger shows a claim
-// run that did not complete. Such runs are not supported yet, so each is a
-// refusal.
-func incompleteRunProblems(where string, incomplete []string) []string {
-	if len(incomplete) == 0 {
-		return nil
-	}
-	return []string{fmt.Sprintf("%s: the ledger shows claim runs that did not complete (%s); replacing an instance for an incomplete run is not supported yet", where, strings.Join(incomplete, "; "))}
-}
-
 // parseOverheadBytes parses an overhead report given as evidence.
 func parseOverheadBytes(path string, raw []byte) (overheadInput, error) {
 	if err := probeSchemaVersion(path, raw, overheadSchemaVersion); err != nil {
@@ -657,28 +654,35 @@ func parseOverheadBytes(path string, raw []byte) (overheadInput, error) {
 	return in, nil
 }
 
-// lostEvidenceChecks is the path for an instance that is lost after it
-// recorded a run: its last off-box ledger, the report of every run the ledger
-// shows complete, the verdict when both fixed-load runs are complete, and the
-// AWS-side record.
-func lostEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile, host verdictHost, ctx replacementContext) (*carriedEvidence, []string) {
+// ledgerEvidenceChecks is the path for an instance whose evidence is its last
+// off-box ledger: the report of every claim run the ledger shows complete or
+// hashes in a partial end line, and the verdict when both fixed-load runs are
+// complete. An instance that is lost (lost true) also supplies the AWS-side
+// record; an instance replaced for an incomplete claim run does not, and must
+// show at least one incomplete claim run. Incomplete runs follow the rules in
+// overhead_summary_incomplete.go on both paths.
+func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile, host verdictHost, ctx replacementContext, lost bool) (*carriedEvidence, *claimRunsRecord, []string) {
 	var r refusalList
 	if e.LedgerID == "" {
 		r.add("%s: needs the entry's ledger_id", where)
-		return nil, r
+		return nil, nil, r
 	}
 	leds, reps, vs, aws := filesOf(files, evidenceLedger), filesOf(files, evidenceReport), filesOf(files, evidenceVerdict), filesOf(files, evidenceAWSRecord)
-	if len(leds) != 1 || len(aws) != 1 {
+	switch {
+	case lost && (len(leds) != 1 || len(aws) != 1):
 		r.add("%s: %s with a ledger_id needs exactly one ledger and one aws_record file (and the reports of its complete runs); the entry has %d ledger, %d aws_record", where, codeInstanceLost, len(leds), len(aws))
-		return nil, r
+		return nil, nil, r
+	case !lost && (len(leds) != 1 || len(aws) != 0):
+		r.add("%s: %s needs exactly one ledger file and no aws_record (and the reports its end lines hash); the entry has %d ledger, %d aws_record", where, codeClaimRunIncomplete, len(leds), len(aws))
+		return nil, nil, r
 	}
-	if len(aws) == 1 {
+	if lost {
 		r = append(r, parseAWSRecord(where, e.InstanceID, aws[0].Raw)...)
 	}
 	led, err := parseLedger(leds[0].Raw)
 	if err != nil {
 		r.add("%s: ledger %s: %v", where, leds[0].Ref.Path, err)
-		return nil, r
+		return nil, nil, r
 	}
 	if led.Header.LedgerID != e.LedgerID {
 		r.add("%s: ledger %s has ledger_id %q, the log's is %q", where, leds[0].Ref.Path, led.Header.LedgerID, e.LedgerID)
@@ -690,18 +694,23 @@ func lostEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile, 
 	ce := carriedEvidence{CPUNote: "no verdict: the fixed on-off and A/A runs were not both complete"}
 	used := map[string]bool{}
 	complete := map[string]bool{}
-	var incomplete []string
+	var incomplete []incompleteRun
 	for _, run := range led.Runs {
 		role := claimRoleOf(run.Start, ctx.ClosedPresent)
 		if role == "" {
 			continue
 		}
 		if run.End == nil || run.End.Status != endComplete {
-			st := "no end line"
-			if run.End != nil {
-				st = "end status " + run.End.Status
+			ir := incompleteRun{Role: role, Run: run}
+			if run.End != nil && run.End.SHA256 != "" {
+				for i := range reps {
+					if reps[i].Ref.SHA256 == run.End.SHA256 {
+						ir.Report = &reps[i]
+						used[reps[i].Ref.Path] = true
+					}
+				}
 			}
-			incomplete = append(incomplete, fmt.Sprintf("%s run %s (%s)", role, run.Start.RunID, st))
+			incomplete = append(incomplete, ir)
 			continue
 		}
 		complete[role] = true
@@ -717,21 +726,26 @@ func lostEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile, 
 		}
 		used[rep.Ref.Path] = true
 		if role == roleLossRun {
-			continue // rate-sweep reports are not analyzed here
+			lr, err := parseRateSweepBytes(rep.Ref.Path, rep.Raw)
+			if err != nil {
+				r.add("%s: %v", where, err)
+				continue
+			}
+			for _, p := range reportIdentityProblems(rep.Ref.Path, lr.reportHeader, run, led, host) {
+				r.add("%s: %s", where, p)
+			}
+			for _, p := range lossRepeatProblems(rep.Ref.Path, lr) {
+				r.add("%s: %s", where, p)
+			}
+			continue
 		}
 		in, err := parseOverheadBytes(rep.Ref.Path, rep.Raw)
 		if err != nil {
 			r.add("%s: %v", where, err)
 			continue
 		}
-		h := in.Rep.Provenance.Host
-		switch {
-		case in.Rep.LedgerRef.RunID != run.Start.RunID:
-			r.add("%s: report %s has run_id %q, the ledger's end line is for %q", where, rep.Ref.Path, in.Rep.LedgerRef.RunID, run.Start.RunID)
-		case h.MachineID != led.Header.MachineID:
-			r.add("%s: report %s is from machine %q, the ledger's is %q", where, rep.Ref.Path, h.MachineID, led.Header.MachineID)
-		case h.KernelRelease != host.KernelRelease || h.PreemptMode != host.PreemptMode:
-			r.add("%s: report %s ran kernel %q preempt %q, the setup's is %q preempt %q", where, rep.Ref.Path, h.KernelRelease, h.PreemptMode, host.KernelRelease, host.PreemptMode)
+		for _, p := range reportIdentityProblems(rep.Ref.Path, in.Rep.reportHeader, run, led, host) {
+			r.add("%s: %s", where, p)
 		}
 		g := regateInput(in, role)
 		for _, f := range g.Refusals {
@@ -748,10 +762,28 @@ func lostEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile, 
 	}
 	for _, f := range reps {
 		if !used[f.Ref.Path] {
-			r.add("%s: report %s is not the report of a complete claim run in the ledger", where, f.Ref.Path)
+			r.add("%s: report %s is not the report of a claim run in the ledger (a complete run, or one hashed by a partial end line)", where, f.Ref.Path)
 		}
 	}
-	r = append(r, incompleteRunProblems(where, incomplete)...)
+	ip, recs := incompleteRunProblems(where, incomplete, led, host, &ce)
+	r = append(r, ip...)
+	if !lost {
+		switch {
+		case len(incomplete) == 0 && allRolesComplete(complete, ctx.ClosedPresent):
+			r.add("%s: every claim role has a complete run, so a result existed: %s does not apply, use the verdict path", where, codeClaimRunIncomplete)
+		case len(incomplete) == 0:
+			r.add("%s: the ledger shows no incomplete claim run for %s to rest on", where, codeClaimRunIncomplete)
+		}
+	}
+	claims := &claimRunsRecord{CompletedRoles: []string{}, IncompleteRuns: recs}
+	if claims.IncompleteRuns == nil {
+		claims.IncompleteRuns = []incompleteRunRecord{}
+	}
+	for _, role := range claimRolesRequired(ctx.ClosedPresent) {
+		if complete[role] {
+			claims.CompletedRoles = append(claims.CompletedRoles, role)
+		}
+	}
 
 	needVerdict := complete[roleFixedOnOff] && complete[roleFixedAA]
 	switch {
@@ -770,7 +802,18 @@ func lostEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile, 
 		}
 	}
 	ce.MemoryOverBudget = memoryOverBudget(ce.MaxVmHWMBytes, ctx.BudgetBytes)
-	return &ce, r
+	return &ce, claims, r
+}
+
+// allRolesComplete is whether every claim role the setup needs has a complete
+// run.
+func allRolesComplete(complete map[string]bool, closedPresent bool) bool {
+	for _, role := range claimRolesRequired(closedPresent) {
+		if !complete[role] {
+			return false
+		}
+	}
+	return true
 }
 
 // cpuUnconfirmedCodes decides whether an unpublishable used verdict is a

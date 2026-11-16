@@ -53,6 +53,35 @@ type rateSweepConfig struct {
 	readFile func(string) ([]byte, error)
 	// runPoint runs one repeat; nil means runRatePoint.
 	runPoint func(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, destKey string) (runResult, error)
+	// healthRead is the one-shot daemon read taken when the sweep fails; nil
+	// means a /metrics fetch from MetricsAddr.
+	healthRead func() error
+}
+
+// failHealthTimeout bounds the daemon read taken on the failure path.
+const failHealthTimeout = 5 * time.Second
+
+// daemonHealth is the one-shot read of the external daemon on the failure
+// path. The sweep does not stop the daemon, so this only shows whether it still
+// answers.
+type daemonHealth struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error,omitempty"`
+}
+
+func (cfg rateSweepConfig) readDaemonHealth() *daemonHealth {
+	read := cfg.healthRead
+	if read == nil {
+		client := &http.Client{Timeout: failHealthTimeout}
+		read = func() error {
+			_, err := fetchMetrics(client, cfg.MetricsAddr)
+			return err
+		}
+	}
+	if err := read(); err != nil {
+		return &daemonHealth{Error: err.Error()}
+	}
+	return &daemonHealth{OK: true}
 }
 
 func runRateSweepCmd(ctx context.Context, args []string) error {
@@ -364,6 +393,11 @@ type rateSweepReport struct {
 	reportHeader
 	SchemaVersion   int                  `json:"schema_version"`
 	IncompletePoint *incompleteRatePoint `json:"incomplete_point,omitempty"`
+	// FailRepeatInFlight is set on a failure: true when a repeat was running,
+	// false when the sweep stopped between repeats. FailDaemonHealth is the
+	// one-shot daemon read taken right after.
+	FailRepeatInFlight *bool         `json:"fail_repeat_in_flight,omitempty"`
+	FailDaemonHealth   *daemonHealth `json:"fail_daemon_health,omitempty"`
 
 	Mode           string            `json:"mode"`
 	Quick          bool              `json:"quick"`
@@ -438,7 +472,10 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 
 	// fail records where the sweep stopped and the finished repeats of the
 	// unfinished point, writes the partial and returns cause.
-	fail := func(rate, repeat int, runs []runResult, cause error) (rateSweepReport, error) {
+	fail := func(rate, repeat int, inFlight bool, runs []runResult, cause error) (rateSweepReport, error) {
+		report.recordFail(ctx, cause)
+		report.FailRepeatInFlight = &inFlight
+		report.FailDaemonHealth = cfg.readDaemonHealth()
 		report.FailedAt = &failedAt{Mode: report.Mode, Rate: &rate, RepeatIndex: repeat}
 		report.Error = cause.Error()
 		report.IncompletePoint = &incompleteRatePoint{TargetRatePerSec: rate, Runs: append([]runResult{}, runs...)}
@@ -451,12 +488,12 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 
 		for i := 0; i < cfg.Repeats; i++ {
 			if ctx.Err() != nil {
-				return fail(rate, i, point.Runs, ctx.Err())
+				return fail(rate, i, false, point.Runs, ctx.Err())
 			}
 			fmt.Fprintf(os.Stderr, "pathpulse-bench: rate=%d run=%d/%d\n", rate, i+1, cfg.Repeats)
 			result, err := runPoint(ctx, cfg, rate, i, destKey)
 			if err != nil {
-				return fail(rate, i, point.Runs, fmt.Errorf("rate=%d run=%d: %w", rate, i, err))
+				return fail(rate, i, true, point.Runs, fmt.Errorf("rate=%d run=%d: %w", rate, i, err))
 			}
 			if result.LossStatus == lossContaminated {
 				fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: loss_status is contaminated (foreign_attempts_clean %d, missing_attempts_clean %d) -- %s\n",

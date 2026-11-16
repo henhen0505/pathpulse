@@ -196,6 +196,13 @@ func requireAgentAbsent(ctx context.Context, env *overheadEnv) error {
 // preCheck runs the checks before an arm: root, bpf_stats_enabled off (it
 // adds cost to the on arm only), and no pathpulse process or program.
 func preCheck(ctx context.Context, env *overheadEnv) error {
+	if err := preCheckSteps(ctx, env); err != nil {
+		return &preCheckError{err}
+	}
+	return nil
+}
+
+func preCheckSteps(ctx context.Context, env *overheadEnv) error {
 	if !env.isRoot() {
 		return errors.New("pre-check: overhead needs root (BPF program enumeration and the daemon); run pathpulse-bench as root")
 	}
@@ -210,4 +217,54 @@ func preCheck(ctx context.Context, env *overheadEnv) error {
 		return fmt.Errorf("pre-check: %w", err)
 	}
 	return nil
+}
+
+// absentResult is the agent-absent check taken on a run's failure path: OK when
+// no pathpulse process or BPF program remained, otherwise what remained or why
+// the check could not tell.
+type absentResult struct {
+	OK        bool   `json:"ok"`
+	Remaining string `json:"remaining,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// failAbsentTimeout bounds the failure-path absent check, which runs on a fresh
+// context because the run's own is done.
+const failAbsentTimeout = 15 * time.Second
+
+// failPathAbsentCheck checks that no pathpulse process or program is left,
+// polling for preCheckGrace as the pre-check does. It never blocks longer than
+// failAbsentTimeout: the check runs on its own goroutine, which ends when its
+// reads return or its context expires.
+func failPathAbsentCheck(env *overheadEnv) *absentResult {
+	ctx, cancel := context.WithTimeout(context.Background(), failAbsentTimeout)
+	defer cancel()
+	done := make(chan absentResult, 1)
+	go func() {
+		deadline := time.Now().Add(preCheckGrace)
+		for {
+			state, err := absentState(env)
+			switch {
+			case err != nil:
+				done <- absentResult{Error: err.Error()}
+				return
+			case state == "":
+				done <- absentResult{OK: true}
+				return
+			case !time.Now().Before(deadline):
+				done <- absentResult{Remaining: state}
+				return
+			}
+			if err := env.sleep(ctx, preCheckPoll); err != nil {
+				done <- absentResult{Remaining: state, Error: err.Error()}
+				return
+			}
+		}
+	}()
+	select {
+	case r := <-done:
+		return &r
+	case <-ctx.Done():
+		return &absentResult{Error: fmt.Sprintf("the absent check did not finish within %v", failAbsentTimeout)}
+	}
 }

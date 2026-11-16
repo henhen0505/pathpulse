@@ -66,7 +66,7 @@ func TestEveryReasonCodeConstantIsRegistered(t *testing.T) {
 	// Codes that are not verdict reasons: the block-level run codes (their cause
 	// table is the registry for them), steal's exclusion label and the instance
 	// log's infrastructure codes.
-	notVerdictReasons := map[string]bool{codeStealOverLimit: true, codeInstanceLaunchFailed: true, codeInstanceLost: true}
+	notVerdictReasons := map[string]bool{codeStealOverLimit: true, codeInstanceLaunchFailed: true, codeInstanceLost: true, codeClaimRunIncomplete: true}
 	consts := sourceCodeConstants(t)
 	if len(consts) < 60 {
 		t.Fatalf("the scan found only %d code constants", len(consts))

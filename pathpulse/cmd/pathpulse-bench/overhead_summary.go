@@ -305,7 +305,7 @@ func replacedReasonProblem(reason string) string {
 	if code == "" {
 		return "is empty"
 	}
-	if code == codeInstanceLaunchFailed || code == codeInstanceLost {
+	if code == codeInstanceLaunchFailed || code == codeInstanceLost || code == codeClaimRunIncomplete {
 		return ""
 	}
 	if strings.HasPrefix(code, anomalyReasonPrefix) {
@@ -782,6 +782,9 @@ type replacedRecord struct {
 	// Carried is the evidence against the claim that the replacement does not
 	// remove; nil for a replacement with no evidence to carry.
 	Carried *carriedEvidence `json:"carried_forward,omitempty"`
+	// ClaimRuns lists the claim roles the instance completed and each incomplete
+	// run, for an instance whose evidence is its ledger; nil otherwise.
+	ClaimRuns *claimRunsRecord `json:"claim_runs,omitempty"`
 }
 
 // summaryCommon is what was checked identical across every verdict.
@@ -1028,6 +1031,12 @@ func (s overheadSummary) summary() string {
 		p("Replaced instances:\n")
 		for _, r := range s.Replaced {
 			p("  %s (setup %s, launched %s): %s\n", r.InstanceID, r.Setup, r.LaunchedAt, strings.Join(r.Reasons, "; "))
+			if cr := r.ClaimRuns; cr != nil {
+				p("    completed claim roles: %s\n", strings.Join(cr.CompletedRoles, ", "))
+				for _, ir := range cr.IncompleteRuns {
+					p("    incomplete %s run %s: end status %s, fail_code %q, signal %q, in flight %q, phase %q, absent check %q\n", ir.Role, ir.RunID, ir.EndStatus, ir.FailCode, ir.Signal, ir.InFlight, ir.Phase, ir.Absent)
+				}
+			}
 			if c := r.Carried; c != nil {
 				p("    carried forward: %s; %d on arms with a VmHWM, max %.2f MiB (over budget: %v)\n", c.CPUNote, c.OnArms, mib(c.MaxVmHWMBytes), c.MemoryOverBudget)
 				if c.CPU != nil {

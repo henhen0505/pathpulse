@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,19 @@ type reportHeader struct {
 	FailedAt   *failedAt  `json:"failed_at,omitempty"`
 	Error      string     `json:"error,omitempty"`
 	Provenance provenance `json:"provenance"`
+	// FailCode says why a run ended without a complete report (interrupted,
+	// precheck_failed or run_error), and FailSignal names the signal of an
+	// interrupt. FailAbsent is the agent-absent check taken on the failure path.
+	// The rate sweep, whose daemon is external, records its own health read.
+	FailCode   string        `json:"fail_code,omitempty"`
+	FailSignal string        `json:"fail_signal,omitempty"`
+	FailAbsent *absentResult `json:"fail_absent_check,omitempty"`
+}
+
+// recordFail classifies cause against the root context under ctx and records
+// the result in the header.
+func (h *reportHeader) recordFail(ctx context.Context, cause error) {
+	h.FailCode, h.FailSignal = failCodeFor(ctx, cause)
 }
 
 // failedAt names the sweep position that failed.
