@@ -511,6 +511,13 @@ func TestPathCCarriesForwardWhatTheEvidenceShows(t *testing.T) {
 	led := x.book.load()
 	v := x.f.evidenceVerdictFor(0, func(v *overheadVerdict) {
 		v.Host.LedgerID = led.Header.LedgerID
+		// The verdict is over the ledger's complete runs.
+		v.Inputs = nil
+		for _, r := range led.Runs {
+			if role := claimRoleOf(r.Start, false); r.End != nil && r.End.Status == endComplete && (role == roleFixedOnOff || role == roleFixedAA) {
+				v.Inputs = append(v.Inputs, inputRecord{Role: role, SHA256: r.End.SHA256})
+			}
+		}
 		setVerdictCPU(v, 4, 3.5, 4.5, 4.5)
 		v.CPUDelta.VerdictCode = verdictExceeds
 	})

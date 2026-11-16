@@ -240,10 +240,8 @@ func overheadPartialProblems(who string, ir incompleteRun, led ledgerInput, host
 	rec.InFlight = "none"
 	ib := rep.IncompleteBlock
 	if ib != nil {
-		for _, a := range ib.Arms {
-			for _, p := range blockFailureProblems(path, armFailuresFromReasons(ir.Role, ib.Index, a)) {
-				r.add("%s: %s", who, p)
-			}
+		for _, p := range incompleteBlockGateProblems(path, ir.Role, rep, ib) {
+			r.add("%s: %s", who, p)
 		}
 		n, m := onArmHWM(ib.Arms)
 		ce.OnArms += n
@@ -305,6 +303,9 @@ func lossPartialProblems(who string, ir incompleteRun, led ledgerInput, host ver
 	for _, p := range lossRepeatProblems(path, rep) {
 		r.add("%s: %s", who, p)
 	}
+	for _, p := range lossReportProblems(path, ir.Report.Raw, host) {
+		r.add("%s: %s", who, p)
+	}
 	switch f := rep.FailRepeatInFlight; {
 	case f == nil:
 		rec.InFlight = "unrecorded"
@@ -326,4 +327,33 @@ func lossPartialProblems(who string, ir incompleteRun, led ledgerInput, host ver
 		rec.Absent = "ok"
 	}
 	return r
+}
+
+// incompleteBlockGateProblems gates the arms of the interrupted block as a
+// recorded block is gated: the arms that completed, and the in-flight arm when
+// it reached a measured window. Collection stops a block on an arm's first
+// reason, so what these arms can show are the failures that only the report-side
+// gates see (the rate, TIME_WAIT overflow, the on-arm loss record). Every
+// reason that is not the environment's is a problem.
+func incompleteBlockGateProblems(path, role string, rep overheadReport, ib *incompleteBlock) []string {
+	load, err := parseLoadSpec(rep.Load)
+	if err != nil {
+		return []string{fmt.Sprintf("%s: recorded load: %v", path, err)}
+	}
+	b := overheadBlock{Index: ib.Index, Order: ib.Order, Arms: append([]armResult{}, ib.Arms...)}
+	if a := ib.InFlight; a != nil && a.WindowSeconds > 0 {
+		b.Arms = append(b.Arms, *a)
+	}
+	nb, refusals := regateBlock(b, nil, load, protocolGateConstants())
+	var out []string
+	for _, f := range refusals {
+		out = append(out, fmt.Sprintf("%s: interrupted block %d: %s", path, ib.Index, f))
+	}
+	var fs []blockFailure
+	for _, rs := range nb.InvalidReasons {
+		if rs.Cause != causeEnvironment {
+			fs = append(fs, blockFailure{Role: role, Block: ib.Index, Arm: rs.Arm, AgentPresent: rs.AgentPresent, Code: rs.Code, Cause: rs.Cause})
+		}
+	}
+	return append(out, blockFailureProblems(path, fs)...)
 }

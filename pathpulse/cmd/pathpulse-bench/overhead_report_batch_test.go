@@ -168,6 +168,16 @@ func TestRoleNotReported(t *testing.T) {
 			t.Errorf("%v", rs)
 		}
 	})
+	t.Run("a closed run with no end line", func(t *testing.T) {
+		s := newOhrScenario(t, false)
+		s.recordAll()
+		left := s.book.crashed(closedStart(overheadOnOff, "closed:128"))
+		rs := s.reasons()
+		ohrWantReason(t, rs, codeRoleNotReported)
+		if !hasReason(rs, left.runID) || !hasReason(rs, "no end line") {
+			t.Errorf("%v", rs)
+		}
+	})
 	t.Run("a loss run the verdict leaves out", func(t *testing.T) {
 		s := newOhrScenario(t, false)
 		s.loss = nil

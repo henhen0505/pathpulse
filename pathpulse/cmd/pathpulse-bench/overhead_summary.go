@@ -679,6 +679,11 @@ func intersectionUnion(rows []instanceRow, lowers []float64, carried []carriedCP
 		}
 	}
 	for _, c := range carried {
+		if c.BlockerOnly {
+			allBelow = false
+			notes = append(notes, fmt.Sprintf("replaced instance %s has a favorable CPU result with a result-dependent reason (%s): it blocks within", c.InstanceID, c.VerdictCode))
+			continue
+		}
 		bound(c.InstanceID, c.AdjustedCIHigh, c.QuotedAdjustedHigh)
 		allBelow = false
 		notes = append(notes, fmt.Sprintf("replaced instance %s has a valid CPU result that is not favorable (%s, lower bound %+.4f)", c.InstanceID, c.VerdictCode, c.CILow))

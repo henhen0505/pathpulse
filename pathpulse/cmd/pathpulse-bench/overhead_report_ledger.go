@@ -470,10 +470,19 @@ func checkRolesReported(f *ledgerFindings, l ledgerInput, matched map[string]*le
 	var found []string
 	for _, r := range l.Runs {
 		role := reportedRole(r.Start)
-		if role == "" || given[r.Start.RunID] || givenRole[ledgerRoleKey(r.Start)] || r.End == nil || !ledgerProgress(r.Start, r.End) {
+		if role == "" || given[r.Start.RunID] || givenRole[ledgerRoleKey(r.Start)] {
 			continue
 		}
-		found = append(found, fmt.Sprintf("run %s (%s, load %q, line %d, ended %q)", r.Start.RunID, role, r.Start.Load, r.StartLine.Pos, r.End.Status))
+		// A start with no end line is reportable too: it may have died after
+		// recording a result, and the role is spent either way.
+		ended := "no end line"
+		if r.End != nil {
+			if !ledgerProgress(r.Start, r.End) {
+				continue
+			}
+			ended = fmt.Sprintf("ended %q", r.End.Status)
+		}
+		found = append(found, fmt.Sprintf("run %s (%s, load %q, line %d, %s)", r.Start.RunID, role, r.Start.Load, r.StartLine.Pos, ended))
 	}
 	if len(found) > 0 {
 		f.unpublishable(codeRoleNotReported, "%d run(s) of a claim role recorded progress and are not among the verdict's inputs: %s", len(found), capped(found))

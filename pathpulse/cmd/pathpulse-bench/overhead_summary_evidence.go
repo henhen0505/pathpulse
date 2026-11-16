@@ -127,6 +127,9 @@ type carriedCPU struct {
 	CIHigh             float64 `json:"ci95_high"`
 	AdjustedCIHigh     float64 `json:"adjusted_ci_high"`
 	QuotedAdjustedHigh float64 `json:"quoted_adjusted_high"`
+	// BlockerOnly marks a favorable result whose verdict carried a result-dependent
+	// reason (an F code): it cannot support "within", and counts for no bound.
+	BlockerOnly bool `json:"blocker_only,omitempty"`
 }
 
 // carriedEvidence is what a replaced instance's evidence contributes to its
@@ -445,6 +448,11 @@ func withinRowChecks(path string, v overheadVerdict, budget float64) []string {
 // replacement evidence: F, anomaly, agent_result and protocol codes, and
 // unregistered ones. The verdict's lists are checked to be consistent first.
 func reasonClassProblems(path string, v overheadVerdict) []string {
+	return reasonClassProblemsFor(path, v, classF, classAnomaly, classAgentResult, classProtocol)
+}
+
+// reasonClassProblemsFor is reasonClassProblems for the given refused classes.
+func reasonClassProblemsFor(path string, v overheadVerdict, refused ...string) []string {
 	if err := checkVerdictReasons(v); err != nil {
 		return []string{fmt.Sprintf("%s: %v", path, err)}
 	}
@@ -452,8 +460,7 @@ func reasonClassProblems(path string, v overheadVerdict) []string {
 	check := func(where string, texts []string) {
 		for _, t := range texts {
 			code, _ := parseReasonCode(t)
-			switch verdictReasons[code].Class {
-			case classF, classAnomaly, classAgentResult, classProtocol:
+			if slices.Contains(refused, verdictReasons[code].Class) {
 				out = append(out, fmt.Sprintf("%s: the %s reason %q is class %s: never acceptable in replacement evidence", path, where, code, verdictReasons[code].Class))
 			}
 		}
@@ -692,8 +699,12 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 	}
 
 	ce := carriedEvidence{CPUNote: "no verdict: the fixed on-off and A/A runs were not both complete"}
+	r = append(r, claimRunsProblems(where, led, ctx.ClosedPresent)...)
 	used := map[string]bool{}
 	complete := map[string]bool{}
+	completeSHA := map[string]string{}
+	var reportCPU *carriedCPU
+	var reportCPUNote string
 	var incomplete []incompleteRun
 	for _, run := range led.Runs {
 		role := claimRoleOf(run.Start, ctx.ClosedPresent)
@@ -714,6 +725,7 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 			continue
 		}
 		complete[role] = true
+		completeSHA[role] = run.End.SHA256
 		var rep *evidenceFile
 		for i := range reps {
 			if reps[i].Ref.SHA256 == run.End.SHA256 {
@@ -737,6 +749,9 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 			for _, p := range lossRepeatProblems(rep.Ref.Path, lr) {
 				r.add("%s: %s", where, p)
 			}
+			for _, p := range lossReportProblems(rep.Ref.Path, rep.Raw, host) {
+				r.add("%s: %s", where, p)
+			}
 			continue
 		}
 		in, err := parseOverheadBytes(rep.Ref.Path, rep.Raw)
@@ -753,6 +768,13 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 		}
 		for _, p := range blockFailureProblems(rep.Ref.Path, g.Failures) {
 			r.add("%s: %s", where, p)
+		}
+		if role == roleFixedOnOff {
+			cpu, note, ps := carryOnOffReport(e.InstanceID, g, ctx.Budget)
+			for _, p := range ps {
+				r.add("%s: %s", where, p)
+			}
+			reportCPU, reportCPUNote = cpu, note
 		}
 		if role == roleFixedOnOff || role == roleClosedOnOff {
 			m := memoryVerdictFor([]roleInput{{role, g.Input}})
@@ -795,11 +817,28 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 		v, rs := evidenceVerdictChecks(where, e, vs[0], host, ctx)
 		r = append(r, rs...)
 		if len(rs) == 0 || v.SchemaVersion != 0 {
+			for _, p := range reasonClassProblemsFor(vs[0].Ref.Path, v, classAnomaly, classAgentResult) {
+				r.add("%s: %s", where, p)
+			}
+			for _, p := range verdictLedgerProblems(where, vs[0].Ref.Path, v, completeSHA) {
+				r.add("%s", p)
+			}
 			cv := carryVerdict(e.InstanceID, v, ctx)
 			ce.CPU, ce.CPUNote = cv.CPU, cv.CPUNote
+			if ce.CPU == nil {
+				if b := favorableBlocker(e.InstanceID, v, ctx.Budget); b != nil {
+					ce.CPU, ce.CPUNote = b, "favorable CPU result with a result-dependent reason: blocks within"
+				}
+			}
 			ce.OnArms = max(ce.OnArms, cv.OnArms)
 			ce.MaxVmHWMBytes = max(ce.MaxVmHWMBytes, cv.MaxVmHWMBytes)
 		}
+	}
+	// The report's own result, from the ledger, stands whatever the verdict says.
+	if reportCPU != nil {
+		ce.CPU, ce.CPUNote = reportCPU, reportCPUNote
+	} else if ce.CPU == nil && reportCPUNote != "" && !needVerdict {
+		ce.CPUNote = reportCPUNote
 	}
 	ce.MemoryOverBudget = memoryOverBudget(ce.MaxVmHWMBytes, ctx.BudgetBytes)
 	return &ce, claims, r
@@ -854,4 +893,156 @@ func cpuUnconfirmedCodes(v overheadVerdict, budget float64) ([]string, bool) {
 		}
 	}
 	return fCodes, len(fCodes) > 0
+}
+
+// lossReportProblems applies the verdict's loss-run checks to a loss report
+// given as evidence, complete or partial: the rate recomputed from the raw
+// counts within the fixed-load tolerance, dial errors, TIME_WAIT overflow,
+// bpf_stats, and no_unexplained loss, over every repeat it holds (the
+// unfinished point's included). Any finding is an agent result or a loss-run
+// failure that no replacement may set aside. The point-missing finding of a
+// partial that stopped before the fixed rate, and the protocol tolerance, which
+// every verdict is blocked on until it is pinned, are not part of this.
+func lossReportProblems(path string, raw []byte, host verdictHost) []string {
+	fixed, err := parseLoadSpec(host.Fixed.Load)
+	if err != nil || fixed.Rate <= 0 {
+		return []string{fmt.Sprintf("%s: the setup's fixed load %q has no rate to check the loss run at", path, host.Fixed.Load)}
+	}
+	l, err := loadLossRunBytes(path, raw)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	partial := !l.Rep.Complete
+	if p := l.Rep.IncompletePoint; p != nil {
+		var pe struct {
+			P struct {
+				Runs []lossRepeatFields `json:"runs"`
+			} `json:"incomplete_point"`
+		}
+		if err := json.Unmarshal(raw, &pe); err != nil {
+			return []string{fmt.Sprintf("%s: decode incomplete_point: %v", path, err)}
+		}
+		// The unfinished point has no aggregates; its repeats decide.
+		l.Rep.Points = append(l.Rep.Points, ratePointResult{TargetRatePerSec: p.TargetRatePerSec, Runs: p.Runs, NoUnexplainedLossSupported: true, OnTarget: true})
+		l.Extra.Points = append(l.Extra.Points, struct {
+			TargetRatePerSec int                `json:"target_rate_per_sec"`
+			Runs             []lossRepeatFields `json:"runs"`
+		}{p.TargetRatePerSec, pe.P.Runs})
+	}
+	var out []string
+	sec := lossAtFixedLoadFor(&l, fixed.Rate, protocolLossTolerance)
+	for _, t := range sec.Unpublishable {
+		code, _ := parseReasonCode(t)
+		if code == codeLossToleranceNotSet || (partial && code == codeLossPointMissing) {
+			continue
+		}
+		out = append(out, fmt.Sprintf("%s: loss run at %d/s: %s", path, fixed.Rate, t))
+	}
+	return out
+}
+
+// loadLossRunBytes parses a rate-sweep report's bytes as a loss run.
+func loadLossRunBytes(path string, raw []byte) (lossRunInput, error) {
+	rep, err := parseRateSweepBytes(path, raw)
+	if err != nil {
+		return lossRunInput{}, err
+	}
+	l := lossRunInput{Path: path, Raw: raw, Rep: rep}
+	if err := json.Unmarshal(raw, &l.Extra); err != nil {
+		return lossRunInput{}, fmt.Errorf("decode rate-sweep report %s: %w", path, err)
+	}
+	return l, nil
+}
+
+// carryOnOffReport derives the CPU result of a complete fixed on-off report, as
+// the verdict does (t interval, crossover, rate adjustment), from the re-gated
+// input. It returns the result when it is valid and not favorable. A favorable
+// result is not carried: a replaced instance's favorable rows count for nothing.
+func carryOnOffReport(inst string, g regateResult, budget float64) (cpu *carriedCPU, note string, problems []string) {
+	an, err := analyzeOverheadReport(g.Input, seriesBusyDelta)
+	if err != nil {
+		return nil, "", []string{err.Error()}
+	}
+	if !an.hasStats() || an.Valid < minPublishBlocks {
+		return nil, "the fixed on-off report has no valid CPU section", nil
+	}
+	rate, rr := rateAdjustmentFor(g.Input)
+	if len(rr) > 0 {
+		return nil, "", rr
+	}
+	xo, err := crossoverFor(an.Pairs, rate)
+	if err != nil {
+		return nil, "", []string{fmt.Sprintf("%s: crossover: %v", g.Input.Path, err)}
+	}
+	st := an.Headline.Stats
+	adj := st.CIHigh + rate.ShortfallPct
+	quoted := quotedAdjustedHigh(adj, &xo)
+	code, _ := cpuVerdictQuoted(st, rate.ShortfallPct, budget, quoted)
+	if favorableCPU(code, adj, budget) {
+		return nil, "favorable CPU result in the fixed on-off report, ignored", nil
+	}
+	return &carriedCPU{InstanceID: inst, VerdictCode: code, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh, AdjustedCIHigh: adj, QuotedAdjustedHigh: quoted},
+		"valid CPU result in the fixed on-off report that is not favorable, counted", nil
+}
+
+// claimRunsProblems checks the ledger's runs of the claim roles: no role has
+// more than one run that recorded progress (or has no end line, which may hide
+// one), so no rerun can stand in for the first run.
+func claimRunsProblems(where string, led ledgerInput, closedPresent bool) []string {
+	var out []string
+	count := map[string][]string{}
+	for _, run := range led.Runs {
+		role := claimRoleOf(run.Start, closedPresent)
+		if role == "" {
+			continue
+		}
+		if run.End == nil || ledgerProgress(run.Start, run.End) {
+			count[role] = append(count[role], run.Start.RunID)
+		}
+	}
+	for _, role := range claimRolesRequired(closedPresent) {
+		if ids := count[role]; len(ids) > 1 {
+			out = append(out, fmt.Sprintf("%s: the ledger shows %d progress-bearing runs of the %s role (%s): a role is run once", where, len(ids), role, strings.Join(ids, ", ")))
+		}
+	}
+	return out
+}
+
+// verdictLedgerProblems requires a supplied verdict's inputs to be the ledger's
+// complete runs of their roles, by hash.
+func verdictLedgerProblems(where, path string, v overheadVerdict, completeSHA map[string]string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, in := range v.Inputs {
+		want, ok := completeSHA[in.Role]
+		if !ok {
+			continue
+		}
+		seen[in.Role] = true
+		if in.SHA256 != want {
+			out = append(out, fmt.Sprintf("%s: verdict %s input %s has sha256 %s, the ledger's complete %s run hashes to %s: the verdict is over another run", where, path, in.Role, in.SHA256, in.Role, want))
+		}
+	}
+	for _, role := range []string{roleFixedOnOff, roleFixedAA} {
+		if !seen[role] {
+			out = append(out, fmt.Sprintf("%s: verdict %s has no %s input", where, path, role))
+		}
+	}
+	return out
+}
+
+// favorableBlocker is set for a supplied verdict whose CPU result is favorable
+// and which carries a result-dependent (F) reason: it must not be dropped.
+func favorableBlocker(inst string, v overheadVerdict, budget float64) *carriedCPU {
+	c := v.CPUDelta
+	if c.AdjustedCIHigh == nil || c.QuotedAdjustedHigh == nil || !isFinite(*c.AdjustedCIHigh) || !favorableCPU(c.VerdictCode, *c.AdjustedCIHigh, budget) {
+		return nil
+	}
+	for _, code := range verdictReasonCodes(v) {
+		if verdictReasons[code].Class == classF {
+			st := c.OnOff.Headline.Stats
+			return &carriedCPU{InstanceID: inst, VerdictCode: c.VerdictCode, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh, BlockerOnly: true}
+		}
+	}
+	return nil
 }

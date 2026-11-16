@@ -49,14 +49,17 @@ func notifyRoot(parent context.Context, sigs ...os.Signal) (context.Context, con
 	signal.Notify(ch, sigs...)
 	stopped := make(chan struct{})
 	go func() {
-		defer signal.Stop(ch)
 		select {
 		case s := <-ch:
 			interrupt(s.String())
 		case <-stopped:
 		}
 	}()
+	// The registration outlives the first signal: a second one during the
+	// fail path is dropped on the full channel instead of killing the process
+	// through the default disposition.
 	return ctx, func() {
+		signal.Stop(ch)
 		close(stopped)
 		cancel()
 	}
