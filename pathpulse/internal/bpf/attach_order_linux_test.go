@@ -18,13 +18,14 @@ func TestEntryHookAttachesLast(t *testing.T) {
 			PathpulseConnectEntry: &ebpf.Program{},
 			PathpulseConnectExit:  &ebpf.Program{},
 			PathpulseStateChange:  &ebpf.Program{},
+			PathpulseStateChangeB: &ebpf.Program{},
 			PathpulseRetransmit:   &ebpf.Program{},
 		},
 	}
 
 	specs := attachSpecs(objects)
-	if len(specs) != 4 {
-		t.Fatalf("len(attachSpecs) = %d, want 4", len(specs))
+	if len(specs) != 5 {
+		t.Fatalf("len(attachSpecs) = %d, want 5", len(specs))
 	}
 	last := specs[len(specs)-1]
 	if last.name != "fentry/tcp_v4_connect" || last.program != objects.PathpulseConnectEntry {
@@ -36,7 +37,7 @@ func TestEntryHookAttachesLast(t *testing.T) {
 		}
 	}
 	for _, want := range []*ebpf.Program{
-		objects.PathpulseConnectExit, objects.PathpulseStateChange, objects.PathpulseRetransmit,
+		objects.PathpulseConnectExit, objects.PathpulseStateChange, objects.PathpulseStateChangeB, objects.PathpulseRetransmit,
 	} {
 		found := false
 		for _, spec := range specs {

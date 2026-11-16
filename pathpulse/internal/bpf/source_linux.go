@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
@@ -39,9 +41,12 @@ var pastDeadline = time.Unix(1, 0)
 // Read and ReadBatch must not be interleaved on one Source outside tests.
 type Source struct {
 	objects connectObjects
-	links   []link.Link
-	reader  ringReader
-	wakeFD  int
+	// retransmit is the retransmit program variant Open selected from the
+	// running kernel's BTF: retransmitV6 or retransmitV7.
+	retransmit string
+	links      []link.Link
+	reader     ringReader
+	wakeFD     int
 
 	rec          ringbuf.Record
 	decodeErrors atomic.Uint64
@@ -67,7 +72,15 @@ type attachSpec struct {
 	program *ebpf.Program
 }
 
-// attachSpecs returns the programs in the order Open attaches them.
+// Retransmit program variants. The tcp_retransmit_skb tracepoint passes
+// (sk, skb) up to the 6.x kernels and (sk, skb, err) from 7.0.
+const (
+	retransmitV6 = "v6"
+	retransmitV7 = "v7"
+)
+
+// attachSpecs returns the programs in the order Open attaches them. Only the
+// retransmit program that was loaded is included.
 //
 // The fentry program must be last. It is the only hook that creates a
 // metadata entry for a socket, and the fexit, state-change, and retransmit
@@ -78,22 +91,137 @@ type attachSpec struct {
 // collide with the leftover entry and the new connection would be reported
 // under the dead connection's process identity.
 func attachSpecs(objects *connectObjects) []attachSpec {
-	return []attachSpec{
+	specs := []attachSpec{
 		{name: "fexit/tcp_v4_connect", program: objects.PathpulseConnectExit},
 		{name: "tp_btf/inet_sock_set_state", program: objects.PathpulseStateChange},
-		{name: "tp_btf/tcp_retransmit_skb", program: objects.PathpulseRetransmit},
-		{name: "fentry/tcp_v4_connect", program: objects.PathpulseConnectEntry},
+		{name: "tp_btf/inet_sock_set_state (second)", program: objects.PathpulseStateChangeB},
+	}
+	if objects.PathpulseRetransmit != nil {
+		specs = append(specs, attachSpec{name: "tp_btf/tcp_retransmit_skb", program: objects.PathpulseRetransmit})
+	}
+	if objects.PathpulseRetransmitV7 != nil {
+		specs = append(specs, attachSpec{name: "tp_btf/tcp_retransmit_skb (err)", program: objects.PathpulseRetransmitV7})
+	}
+	return append(specs,
+		attachSpec{name: "fentry/tcp_v4_connect", program: objects.PathpulseConnectEntry})
+}
+
+// retransmitVariantForParams maps the parameter count of the kernel's
+// btf_trace_tcp_retransmit_skb function prototype (which includes the leading
+// void *) to a program variant.
+func retransmitVariantForParams(n int) (string, error) {
+	switch n {
+	case 3:
+		return retransmitV6, nil
+	case 4:
+		return retransmitV7, nil
+	default:
+		return "", fmt.Errorf("unsupported tcp_retransmit_skb tracepoint: %d parameters, want 3 or 4", n)
 	}
 }
 
+// kernelRetransmitVariant reads the running kernel's BTF to pick the
+// retransmit program. It deliberately does not rely on CO-RE type matching.
+func kernelRetransmitVariant() (string, error) {
+	kspec, err := btf.LoadKernelSpec()
+	if err != nil {
+		return "", fmt.Errorf("load kernel BTF: %w", err)
+	}
+	var td *btf.Typedef
+	if err := kspec.TypeByName("btf_trace_tcp_retransmit_skb", &td); err != nil {
+		return "", fmt.Errorf("find btf_trace_tcp_retransmit_skb: %w", err)
+	}
+	ptr, ok := td.Type.(*btf.Pointer)
+	if !ok {
+		return "", fmt.Errorf("btf_trace_tcp_retransmit_skb is %T, want a pointer", td.Type)
+	}
+	proto, ok := ptr.Target.(*btf.FuncProto)
+	if !ok {
+		return "", fmt.Errorf("btf_trace_tcp_retransmit_skb points to %T, want a function prototype", ptr.Target)
+	}
+	return retransmitVariantForParams(len(proto.Params))
+}
+
+// openOptions are for tests only; Open uses the zero value.
+type openOptions struct {
+	// faultDropOutcomeEveryN, when non-zero, makes the BPF program drop every
+	// Nth emitted outcome without moving any counter.
+	faultDropOutcomeEveryN uint32
+	// onlyFirstStateChange attaches one of the two identical state-change
+	// programs, to give the dual-program test a single-program baseline.
+	onlyFirstStateChange bool
+}
+
 func Open() (*Source, error) {
+	return open(openOptions{})
+}
+
+// loadObjects loads the collection with exactly one retransmit program. The
+// generated loader cannot skip a program, so the collection is built from the
+// spec directly and the loaded pieces are moved into the generated struct.
+func loadObjects(opts openOptions) (connectObjects, string, error) {
+	var objects connectObjects
+
+	variant, err := kernelRetransmitVariant()
+	if err != nil {
+		return objects, "", err
+	}
+
+	spec, err := loadConnect()
+	if err != nil {
+		return objects, "", fmt.Errorf("load eBPF spec: %w", err)
+	}
+	if opts.faultDropOutcomeEveryN != 0 {
+		v := spec.Variables[connectVarFaultDropOutcomeEveryN]
+		if v == nil {
+			return objects, "", errors.New("fault knob variable missing from eBPF object")
+		}
+		if err := v.Set(opts.faultDropOutcomeEveryN); err != nil {
+			return objects, "", fmt.Errorf("set fault knob: %w", err)
+		}
+	}
+	if variant == retransmitV7 {
+		delete(spec.Programs, connectProgPathpulseRetransmit)
+	} else {
+		delete(spec.Programs, connectProgPathpulseRetransmitV7)
+	}
+
+	coll, err := ebpf.NewCollection(spec)
+	if err != nil {
+		return objects, "", fmt.Errorf("load eBPF objects: %w", err)
+	}
+	defer coll.Close()
+
+	prog := func(name string) *ebpf.Program {
+		p := coll.Programs[name]
+		delete(coll.Programs, name)
+		return p
+	}
+	m := func(name string) *ebpf.Map {
+		x := coll.Maps[name]
+		delete(coll.Maps, name)
+		return x
+	}
+	objects.Connections = m(connectMapConnections)
+	objects.Events = m(connectMapEvents)
+	objects.Stats = m(connectMapStats)
+	objects.PathpulseConnectEntry = prog(connectProgPathpulseConnectEntry)
+	objects.PathpulseConnectExit = prog(connectProgPathpulseConnectExit)
+	objects.PathpulseStateChange = prog(connectProgPathpulseStateChange)
+	objects.PathpulseStateChangeB = prog(connectProgPathpulseStateChangeB)
+	objects.PathpulseRetransmit = prog(connectProgPathpulseRetransmit)
+	objects.PathpulseRetransmitV7 = prog(connectProgPathpulseRetransmitV7)
+	return objects, variant, nil
+}
+
+func open(opts openOptions) (*Source, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("raise memlock limit: %w", err)
 	}
 
-	var objects connectObjects
-	if err := loadConnectObjects(&objects, nil); err != nil {
-		return nil, fmt.Errorf("load eBPF objects: %w", err)
+	objects, variant, err := loadObjects(opts)
+	if err != nil {
+		return nil, err
 	}
 
 	reader, err := ringbuf.NewReader(objects.Events)
@@ -112,13 +240,18 @@ func Open() (*Source, error) {
 	}
 
 	specs := attachSpecs(&objects)
+	if opts.onlyFirstStateChange {
+		specs = slices.DeleteFunc(specs, func(a attachSpec) bool {
+			return a.program == objects.PathpulseStateChangeB
+		})
+	}
 
 	links := make([]link.Link, 0, len(specs))
 	for _, spec := range specs {
 		attached, err := link.AttachTracing(link.TracingOptions{Program: spec.program})
 		if err != nil {
-			for _, l := range links {
-				_ = l.Close()
+			for i := len(links) - 1; i >= 0; i-- {
+				_ = links[i].Close()
 			}
 			_ = unix.Close(wakeFD)
 			_ = reader.Close()
@@ -129,11 +262,18 @@ func Open() (*Source, error) {
 	}
 
 	return &Source{
-		objects: objects,
-		links:   links,
-		reader:  reader,
-		wakeFD:  wakeFD,
+		objects:    objects,
+		retransmit: variant,
+		links:      links,
+		reader:     reader,
+		wakeFD:     wakeFD,
 	}, nil
+}
+
+// RetransmitVariant reports which tcp_retransmit_skb program Open loaded:
+// "v6" for the (sk, skb) tracepoint or "v7" for the one with a trailing err.
+func (s *Source) RetransmitVariant() string {
+	return s.retransmit
 }
 
 // MaxRecords is a conservative upper bound on the number of records the ring
@@ -369,7 +509,9 @@ func (s *Source) ReadStats() (map[string]uint64, error) {
 // (for example an interrupt nesting inside it, or, under full preemption,
 // another task preempted inside it). A skipped fentry
 // loses that connect entirely; a skipped fexit or set_state hook can leave a
-// metadata entry behind. Keys are unprefixed, like ReadStats. The kernel counts
+// metadata entry behind. There are two identical state-change programs
+// (state_change and state_change_b); a close is lost only if both are skipped.
+// Keys are unprefixed, like ReadStats. The kernel counts
 // these skips even when bpf_stats_enabled is 0.
 func (s *Source) ReadRecursionMisses() (map[string]uint64, error) {
 	programs := []struct {
@@ -379,10 +521,15 @@ func (s *Source) ReadRecursionMisses() (map[string]uint64, error) {
 		{"recursion_misses_connect_entry", s.objects.PathpulseConnectEntry},
 		{"recursion_misses_connect_exit", s.objects.PathpulseConnectExit},
 		{"recursion_misses_state_change", s.objects.PathpulseStateChange},
-		{"recursion_misses_retransmit", s.objects.PathpulseRetransmit},
+		{"recursion_misses_state_change_b", s.objects.PathpulseStateChangeB},
+		// Only one retransmit program is loaded; it reports under one key.
+		{"recursion_misses_retransmit", cmpOr(s.objects.PathpulseRetransmit, s.objects.PathpulseRetransmitV7)},
 	}
 	result := make(map[string]uint64, len(programs))
 	for _, p := range programs {
+		if p.program == nil {
+			continue
+		}
 		stats, err := p.program.Stats()
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", p.name, err)
@@ -390,6 +537,14 @@ func (s *Source) ReadRecursionMisses() (map[string]uint64, error) {
 		result[p.name] = stats.RecursionMisses
 	}
 	return result, nil
+}
+
+// cmpOr returns a if it is non-nil, otherwise b.
+func cmpOr(a, b *ebpf.Program) *ebpf.Program {
+	if a != nil {
+		return a
+	}
+	return b
 }
 
 // Close is idempotent. Call it only after no other goroutine can be in Read,

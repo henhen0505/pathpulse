@@ -42,6 +42,7 @@ type connectSockMetadata struct {
 	StateWord       uint64
 	ConnectStartNs  uint64
 	CgroupId        uint64
+	Cookie          uint64
 	Tgid            uint32
 	Tid             uint32
 	Uid             uint32
@@ -64,7 +65,10 @@ const (
 	connectProgPathpulseConnectEntry = "pathpulse_connect_entry"
 	connectProgPathpulseConnectExit  = "pathpulse_connect_exit"
 	connectProgPathpulseRetransmit   = "pathpulse_retransmit"
+	connectProgPathpulseRetransmitV7 = "pathpulse_retransmit_v7"
 	connectProgPathpulseStateChange  = "pathpulse_state_change"
+	connectProgPathpulseStateChangeB = "pathpulse_state_change_b"
+	connectVarFaultDropOutcomeEveryN = "fault_drop_outcome_every_n"
 )
 
 // loadConnect returns the embedded CollectionSpec for connect.
@@ -112,7 +116,9 @@ type connectProgramSpecs struct {
 	PathpulseConnectEntry *ebpf.ProgramSpec `ebpf:"pathpulse_connect_entry"`
 	PathpulseConnectExit  *ebpf.ProgramSpec `ebpf:"pathpulse_connect_exit"`
 	PathpulseRetransmit   *ebpf.ProgramSpec `ebpf:"pathpulse_retransmit"`
+	PathpulseRetransmitV7 *ebpf.ProgramSpec `ebpf:"pathpulse_retransmit_v7"`
 	PathpulseStateChange  *ebpf.ProgramSpec `ebpf:"pathpulse_state_change"`
+	PathpulseStateChangeB *ebpf.ProgramSpec `ebpf:"pathpulse_state_change_b"`
 }
 
 // connectMapSpecs contains maps before they are loaded into the kernel.
@@ -128,6 +134,7 @@ type connectMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type connectVariableSpecs struct {
+	FaultDropOutcomeEveryN *ebpf.VariableSpec `ebpf:"fault_drop_outcome_every_n"`
 }
 
 // connectObjects contains all objects after they have been loaded into the kernel.
@@ -167,6 +174,7 @@ func (m *connectMaps) Close() error {
 //
 // It can be passed to loadConnectObjects or ebpf.CollectionSpec.LoadAndAssign.
 type connectVariables struct {
+	FaultDropOutcomeEveryN *ebpf.Variable `ebpf:"fault_drop_outcome_every_n"`
 }
 
 // connectPrograms contains all programs after they have been loaded into the kernel.
@@ -176,7 +184,9 @@ type connectPrograms struct {
 	PathpulseConnectEntry *ebpf.Program `ebpf:"pathpulse_connect_entry"`
 	PathpulseConnectExit  *ebpf.Program `ebpf:"pathpulse_connect_exit"`
 	PathpulseRetransmit   *ebpf.Program `ebpf:"pathpulse_retransmit"`
+	PathpulseRetransmitV7 *ebpf.Program `ebpf:"pathpulse_retransmit_v7"`
 	PathpulseStateChange  *ebpf.Program `ebpf:"pathpulse_state_change"`
+	PathpulseStateChangeB *ebpf.Program `ebpf:"pathpulse_state_change_b"`
 }
 
 func (p *connectPrograms) Close() error {
@@ -184,7 +194,9 @@ func (p *connectPrograms) Close() error {
 		p.PathpulseConnectEntry,
 		p.PathpulseConnectExit,
 		p.PathpulseRetransmit,
+		p.PathpulseRetransmitV7,
 		p.PathpulseStateChange,
+		p.PathpulseStateChangeB,
 	)
 }
 
