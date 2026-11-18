@@ -1,6 +1,7 @@
 # ADR 0004: 80-byte event_v2 wire format and metadata map value
 
-- Status: accepted
+- Status: accepted; metadata value, stats table and `old_state` semantics
+  amended by ADR 0008
 - Date: 2026-09-10
 
 ## Decision
@@ -41,7 +42,7 @@ aligned.
 | 2 | 1 | `event_kind` | 1, 2, or 3 |
 | 3 | 1 | `family` | 2 = `AF_INET` |
 | 4 | 1 | `outcome` | 0–5; nonzero only for `connect_outcome` |
-| 5 | 1 | `old_state` | TCP state before transition; 0 when N/A |
+| 5 | 1 | `old_state` | TCP state before transition; 0 when N/A. See "`old_state` for inferred outcomes" |
 | 6 | 1 | `new_state` | TCP state after transition; 0 when N/A |
 | 7 | 1 | `_pad0` | must be zero |
 | 8 | 8 | `observed_at_ns` | monotonic clock, native endian |
@@ -83,13 +84,15 @@ Establishment duration is `observed_at_ns - connect_start_ns` for
 ## Metadata map value
 
 `BPF_MAP_TYPE_HASH`, keyed by `u64` (in-kernel `struct sock *` cast),
-max 65536 entries, `BPF_NOEXIST` on insert.
+max 65536 entries, `BPF_NOEXIST` on insert (a stale entry is discarded and the insert
+retried once; ADR 0008).
 
 ```c
 struct sock_metadata {
     __u64 state_word;        /* atomic flags: see ADR 0003 */
     __u64 connect_start_ns;  /* monotonic timestamp at fentry */
     __u64 cgroup_id;
+    __u64 cookie;            /* socket cookie from fentry; never 0 (ADR 0008) */
     __u32 tgid;
     __u32 tid;
     __u32 uid;
@@ -103,8 +106,10 @@ struct sock_metadata {
 };
 ```
 
-Total: 72 bytes. The `state_word` must be 8-byte aligned (offset 0 within
-the struct). The pointer key is never emitted in any event.
+Total: 80 bytes (72 before ADR 0008 added `cookie`, at offset 24). The
+`state_word` must be 8-byte aligned (offset 0 within the struct). The map is
+in-kernel and rebuilt at every daemon start, so the size change needs no
+migration. `static_assert(sizeof(struct sock_metadata) == 80)`. The pointer key is never emitted in any event.
 
 ## State word flags (from ADR 0003)
 
@@ -124,25 +129,77 @@ the old value without the bit set) wins emission rights.
 
 ## Stats counters
 
-Per-CPU array, expanded from M0:
+Per-CPU array, 33 entries. Indices 0-7 are the M1 set and never move; 8-32 were
+appended by ADR 0008. All increments are atomic. The Go names are in
+`internal/bpf/stats_linux.go` and must match `enum pathpulse_stat`.
 
 | Index | Name | Meaning |
 |---:|---|---|
 | 0 | `connect_started_emitted` | `connect_started` events submitted to ring |
-| 1 | `ring_reserve_failed` | any ring reservation failure |
+| 1 | `ring_reserve_failed` | total of 22 and 23 |
 | 2 | `metadata_insert_ok` | successful metadata map inserts |
-| 3 | `metadata_insert_fail` | metadata map insert rejected (at capacity or `EEXIST`) |
-| 4 | `metadata_miss` | lookup by socket pointer returned NULL |
+| 3 | `metadata_insert_fail` | fentry runs that left no fresh entry; total of 17, 18, 19 |
+| 4 | `metadata_miss` | lookup returned NULL in fexit or retransmit; total of 20 and 21 |
 | 5 | `outcome_emitted` | `connect_outcome` events submitted to ring |
 | 6 | `outcome_dropped` | outcome ready but ring reservation failed |
 | 7 | `retransmit_emitted` | `retransmit` events submitted to ring |
+| 8 | `stale_replaced` | fentry found an entry under its key and discarded it |
+| 9 | `stale_replaced_same_socket` | of 8, the old entry had the same cookie |
+| 10 | `stale_mismatch_fexit` | fexit: entry cookie is not the socket's; discarded |
+| 11 | `stale_mismatch_state_change` | state change: cookie mismatch; discarded |
+| 12 | `stale_mismatch_retransmit` | retransmit: cookie mismatch; discarded |
+| 13 | `stale_outcome_lost` | an entry was discarded before it claimed an outcome |
+| 14 | `fexit_stale_same_socket` | fexit found a same-socket leftover (thread, flags or destination check) |
+| 15 | `fexit_skip_evidence` | an entry was discarded without ever having `FEXIT_READY` |
+| 16 | `established_inferred` | `ESTABLISHED_READY` set from a later transition because the handshake one was skipped |
+| 17 | `insert_fail_e2big` | insert failed: map full |
+| 18 | `insert_fail_lock` | insert failed: bucket lock not taken (`-EBUSY`, `-EDEADLK`, `-ETIMEDOUT`) |
+| 19 | `insert_fail_other` | any other insert failure, and a zero cookie |
+| 20 | `metadata_miss_fexit` | lookup miss in fexit (its fentry was skipped or the socket predates the agent) |
+| 21 | `metadata_miss_retransmit` | lookup miss in retransmit (inbound or pre-agent sockets; harmless) |
+| 22 | `started_reserve_failed` | `connect_started` ring reservation failed |
+| 23 | `retransmit_reserve_failed` | `retransmit` ring reservation failed |
+| 24 | `metadata_delete_ok` | successful deletes, all from `discard()` |
+| 25 | `metadata_delete_fail` | a delete returned an error; the entry keeps `DELETE_CLAIMED` |
+| 26 | `delete_contended` | `discard()` found `DELETE_CLAIMED` already set |
+| 27 | `entry_recycled_during_read` | the cookie changed while an event was being filled; event discarded |
+| 28 | `connect_v4mapped_skipped` | fentry on a v4-mapped AF_INET6 socket (not tracked) |
+| 29 | `retransmit_failed_ignored` | 7.0 retransmit tracepoint with nonzero `err`; no event |
+| 30 | `cookie_zero` | `bpf_get_socket_cookie` returned 0; nothing inserted |
+| 31 | `fentry_entered` | incremented before the insert; leads every other fentry stat |
+| 32 | `listen_discard` | a tracked socket moved to LISTEN and its entry was discarded |
+
+Identities that must hold exactly (violation: an impossible counter):
+index 3 = 17 + 18 + 19; index 4 = 20 + 21; index 1 = 22 + 23. At a
+quiescent moment index 31 = index 0 + index 22.
+
+Gauge: `metadata_insert_ok - metadata_delete_ok` is the map occupancy
+(`bpf_occupancy` on `/metrics`).
+
+## `old_state` for inferred outcomes
+
+`old_state` on a `connect_outcome` is the state the socket left. Outcomes from
+fexit carry 0/0. For `established`:
+
+- `old_state == 2` (`SYN_SENT`): the handshake transition was observed, so
+  `observed_at_ns - connect_start_ns` is the establishment time.
+- `old_state` in {1 `ESTABLISHED`, 4 `FIN_WAIT1`, 5 `FIN_WAIT2`, 6 `TIME_WAIT`,
+  8 `CLOSE_WAIT`, 9 `LAST_ACK`, 11 `CLOSING`}: the `SYN_SENT -> ESTABLISHED`
+  transition was skipped and the establishment was inferred from a later one
+  (`established_inferred`). The event time is not the establishment time, so the
+  aggregator records no duration for it; it still counts as established.
+
+The set is a bit mask, never a numeric comparison. The Go agent counts outcomes
+by class and `old_state` bucket (`none`, `syn_sent`, `inferred`, `other`) and
+counts impossible class/`old_state` pairs in `go_internal_inconsistency`.
 
 ## Orphan `connect_started` events
 
-If metadata insertion fails at capacity, a `connect_started` event is still
+If metadata insertion fails (at capacity, or for another reason in `insert_fail_*`), a `connect_started` event is still
 emitted but no `connect_outcome` will follow. The Go aggregation layer must
 track attempts (`connect_started` count) and outcomes separately. The
-`metadata_insert_fail` counter explains the discrepancy.
+`metadata_insert_fail` counter explains the discrepancy. A stale entry that is
+replaced no longer causes one; it is counted in `stale_replaced`.
 
 ## Retransmit strategy
 
@@ -165,7 +222,8 @@ adds `fexit/tcp_v4_connect`. The old single-hook program is replaced.
   versions are rejected with a counted error.
 - `bpf2go` generates the Go mirror of `event_v2`; golden-fixture tests
   validate the layout at both the C and Go levels.
-- `Source` must manage four links (fentry, fexit, two tracepoints) instead
+- `Source` must manage five links (fexit, two state-change programs, one retransmit program, fentry;
+ADR 0008) instead
   of one. Partial attach failure rolls back.
 - The metadata map introduces a new failure mode (capacity exhaustion) that
   must be visible in both kernel stats and the Go agent's self-metrics.

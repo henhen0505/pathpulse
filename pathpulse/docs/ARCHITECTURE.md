@@ -79,7 +79,8 @@ Planned maps:
 ```text
 connections: BPF_MAP_TYPE_HASH
   key:   u64 kernel socket address (never emitted)
-  value: start timestamp, TGID/TID, UID, cgroup ID, command, lifecycle flags
+  value: start timestamp, socket cookie, TGID/TID, UID, cgroup ID, command,
+         lifecycle flags (80 bytes; ADR 0004, ADR 0008)
   cap:   initially 65,536 entries; measured and configurable later
 
 events: BPF_MAP_TYPE_RINGBUF
@@ -88,7 +89,8 @@ events: BPF_MAP_TYPE_RINGBUF
 stats: BPF_MAP_TYPE_PERCPU_ARRAY
   connect_started_emitted, ring_reserve_failed, metadata_insert_ok,
   metadata_insert_fail, metadata_miss, outcome_emitted, outcome_dropped,
-  retransmit_emitted
+  retransmit_emitted and the stale-entry,
+  insert-failure, delete and fentry counters (33 in all; ADR 0004)
 ```
 
 The raw kernel pointer is an in-kernel lookup key only. A user-visible connection
@@ -235,11 +237,12 @@ Known V1 limitations:
 - cgroup-path enrichment races process exit;
 - metadata map capacity exhaustion becomes a counted miss;
 - metadata entries have no expiry: a skipped fexit or `TCP_CLOSE` hook (BPF
-  recursion protection, seen only under full preemption with heavy contention
-  while trampoline updates ran, or another tool updating the
-  `tcp_v4_connect` trampoline) can leave a stale entry. A later connection on
-  the same kernel socket pointer then inherits its identity and counts in
-  `metadata_insert_fail`; an inbound socket doing the same moves no counter;
+  recursion protection, or another tool updating the `tcp_v4_connect`
+  trampoline) can leave a stale entry. Entries carry the socket cookie, so a
+  later socket on the same kernel pointer never inherits it: the entry is
+  replaced or discarded and counted (ADR 0008). Two same-socket patterns that
+  need a skipped fentry remain, so attribution is clean unless fentry/fexit is
+  skipped;
 - NAT can change the on-wire tuple;
 - IPv4-mapped IPv6 must be explicitly tested before support is claimed;
 - retransmission is evidence, not root cause.

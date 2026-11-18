@@ -39,12 +39,28 @@ JSON keys (`internal/agent/health.go`).
 | Counter | Meaning | Nonzero/climbing indicates | Urgency |
 |---|---|---|---|
 | `bpf_ring_reserve_failed` | Kernel ring buffer had no space for a record | Kernel-side event loss; agent never saw these events at all | Investigate if climbing; urgent if climbing fast under normal load |
-| `bpf_metadata_miss` | Lookup into the kernel metadata map found no entry | An outcome/retransmit event arrived for a connection whose metadata was never inserted or was already removed. Expected sources: connects in flight while the hooks attach have no entry (a small bump at daemon start), and every retransmit on an inbound socket or a socket opened before the agent started counts, indefinitely. A steady climb on a host with inbound or long-lived traffic is therefore normal. A skipped fentry (see `bpf_recursion_misses_*`) also shows up here | Investigate only if it climbs faster than inbound/pre-agent retransmits explain |
+| `bpf_metadata_miss` | Lookup into the kernel metadata map found no entry | An outcome/retransmit event arrived for a connection whose metadata was never inserted or was already removed. Expected sources: connects in flight while the hooks attach have no entry (a small bump at daemon start), and every retransmit on an inbound socket or a socket opened before the agent started counts, indefinitely. A steady climb on a host with inbound or long-lived traffic is therefore normal. The total is `bpf_metadata_miss_fexit` (a connect whose fentry was skipped, or that predates the agent: harmful) plus `bpf_metadata_miss_retransmit` (retransmits on untracked sockets: harmless); read the split, not the total | Investigate only if it climbs faster than inbound/pre-agent retransmits explain |
 | `bpf_metadata_insert_ok` | Metadata map insert succeeded | Informational -- expected to track `bpf_connect_started_emitted` roughly 1:1 | Informational |
-| `bpf_metadata_insert_fail` | Metadata map insert was rejected | Either the map is full, or a stale entry already holds this socket pointer. With a stale entry that has not yet claimed an outcome, the outcome is emitted under the stale entry's identity and the real one is lost; if the stale entry already claimed an outcome, nothing is emitted. Retransmits on that socket inherit the stale identity too, and the emitted tuple mixes the stale destination with the new source. With a full map, the connection gets no outcome. The counter does not tell the two apart. A stale entry reused by an inbound (accepted) socket moves no counter at all, so 0 here does not prove attribution is clean | Expected 0 on a healthy host. Urgent if not. Restarting the daemon clears the map (each start loads a new, unpinned map), but it does not remove the cause, and live connections lose attribution at the restart |
+| `bpf_metadata_insert_fail` | A fentry run left the connect without a fresh metadata entry. Total of `bpf_insert_fail_e2big` (map full), `bpf_insert_fail_lock` (hash bucket lock not taken: `-EBUSY`, `-EDEADLK`, `-ETIMEDOUT`) and `bpf_insert_fail_other` (anything else, including a zero socket cookie). The connection gets no outcome | A stale entry under the same socket pointer no longer moves this counter: fentry replaces it and counts `bpf_stale_replaced` (ADR 0008). `e2big` means the 65,536-entry map is full (see `bpf_occupancy` and the census); `lock` and `other` are not expected at all | Expected 0 on a healthy host. Urgent if not |
 | `bpf_outcome_emitted` | An established/failed outcome event was emitted | Informational (expected steady climb under traffic) | Informational |
 | `bpf_outcome_dropped` | An outcome could not be emitted because the kernel ring buffer had no space (ring pressure only; a metadata miss is counted in `bpf_metadata_miss`) | Lost outcome attribution | Investigate |
-| `bpf_recursion_misses_connect_entry`, `_connect_exit`, `_state_change`, `_retransmit` | Times the kernel skipped that program because the same program was already active on that CPU (an interrupt nesting inside it, or, under full preemption, another task preempted inside it; read from the kernel's per-program counter, which counts even with `bpf_stats_enabled=0`). Absent from `/metrics` if the read fails (`go_recursion_read_errors` counts the failures) | Non-zero means hook invocations were silently skipped. A skipped fentry loses that connect with no events (only `bpf_metadata_miss` moves). A skipped fexit or state-change hook moves no other counter and can leave a stale entry that later surfaces as `bpf_metadata_insert_fail` | Expected 0. Observed 0 under the WSL2 kernel's runtime default (`none`). Under full preemption with heavy contention, `connect_entry` reached 260 with no trampoline updates; `connect_exit` was non-zero only while trampoline updates ran (see section 5) |
+| `bpf_recursion_misses_connect_entry`, `_connect_exit`, `_state_change`, `_state_change_b`, `_retransmit` | Times the kernel skipped that program because the same program was already active on that CPU (an interrupt nesting inside it, or, on a preemptible kernel, another task preempted inside it; read from the kernel's per-program counter, which counts even with `bpf_stats_enabled=0`). `state_change` and `state_change_b` are two identical programs, so a close is lost only if both skip it. Absent from `/metrics` if the read fails (`go_recursion_read_errors` counts the failures) | Non-zero means hook invocations were silently skipped. A skipped fentry loses that connect with no events (`bpf_metadata_miss_fexit` moves). A skipped fexit, or a close skipped by both state-change programs, can leave a stale entry; it surfaces when its pointer is reused (`bpf_stale_replaced`, `bpf_stale_mismatch_*`, and `bpf_stale_outcome_lost` if it never claimed an outcome) or in the census | `connect_entry` and `connect_exit` expected 0. `state_change`, `state_change_b` and `retransmit` misses are reported, not alarms: on WSL2 with the default `none` preempt mode and closed load, `state_change` was skipped 2,818 and 2,314 times in two 30 s blocks (before the second program existed). Under full preemption in an earlier probe, `connect_entry` reached 260 (section 5) |
+| `bpf_stale_replaced`, `bpf_stale_replaced_same_socket` | fentry found an entry under its socket pointer and discarded it; `_same_socket` is the subset where the cookie matched (the same socket reconnected) | A cleanup hook was skipped earlier. This is the mechanism working, not itself a loss | Reported; compare with `bpf_stale_outcome_lost` |
+| `bpf_stale_mismatch_fexit`, `_state_change`, `_retransmit` | A hook found an entry whose cookie is not the socket's (a different socket reused the pointer) and discarded it | As above; an inbound socket reusing a dead pointer shows here | Reported |
+| `bpf_stale_outcome_lost` | An entry was discarded before it claimed an outcome, so that connection's outcome never appeared | A real lost outcome (a skipped fexit, or both state-change programs skipped). Counted when the entry is discarded, which can be long after the skip | Expected 0 at a fixed rate. Investigate any rise |
+| `bpf_fexit_stale_same_socket` | fexit found a same-socket leftover (different thread, flags already set, close before a nonnegative return, or a different destination) | A reconnect on the same socket whose fentry was skipped | Expected 0 |
+| `bpf_fexit_skip_evidence` | An entry was discarded that never had its fexit | A skipped fexit | Expected 0 |
+| `bpf_established_inferred` | The handshake transition was skipped and establishment was inferred from a later state change | A skipped `SYN_SENT -> ESTABLISHED` run. The outcome is right; its duration is not recorded | Reported |
+| `bpf_listen_discard` | A tracked socket moved to LISTEN and its entry was discarded | A socket that connected, closed and then listened | Reported |
+| `bpf_connect_v4mapped_skipped` | A v4-mapped connect (AF_INET6 socket to an IPv4 address) reached `tcp_v4_connect`; it is not tracked | IPv6 sockets dialing IPv4 addresses; they have no events, by design | Informational |
+| `bpf_retransmit_failed_ignored` | 7.0 kernels only: a retransmit that did not go out; no event emitted | Always 0 on 6.x | Informational |
+| `bpf_cookie_zero` | `bpf_get_socket_cookie` returned 0; the connect was not tracked | The helper is unusable on this kernel | Expected 0. Urgent |
+| `bpf_metadata_delete_ok`, `bpf_metadata_delete_fail` | Entries deleted; deletes that returned an error | A failed delete leaves the entry marked mid-delete forever (the census reports it stuck) | `delete_fail` expected 0. Urgent |
+| `bpf_delete_contended`, `bpf_entry_recycled_during_read` | Two hooks deleted the same entry; an entry was reused by another socket while an event was being filled | The design says neither can happen (one socket's hooks never overlap) | Expected 0. Urgent: do not trust attribution until explained |
+| `bpf_fentry_entered` | fentry runs on AF_INET TCP sockets, counted before the insert | Equals `bpf_connect_started_emitted` + `bpf_started_reserve_failed` when idle | Informational |
+| `bpf_started_reserve_failed`, `bpf_retransmit_reserve_failed` | The two parts of `bpf_ring_reserve_failed` | Ring pressure on connect or retransmit events | As `bpf_ring_reserve_failed` |
+| `bpf_occupancy` | Gauge, `/metrics` only: `bpf_metadata_insert_ok` minus `bpf_metadata_delete_ok`, the entries the map should hold. Signed, since the two are read one after the other | Climbing while the number of live connections is flat means entries are leaking; compare with the census | Investigate if it climbs toward 65,536 |
+| `bpf_run_time_ns_<program>`, `bpf_run_cnt_<program>`, `bpf_stats_enabled` | Per-program run time and run count, `/metrics` only. Both are 0 unless `kernel.bpf_stats_enabled` is 1 | Cost of each hook | Informational |
 | `bpf_connect_started_emitted` | A connect-attempt event was emitted | Informational | Informational |
 | `bpf_retransmit_emitted` | A retransmit event was emitted | Informational under normal load; a sustained high rate on one edge is itself the diagnostic signal `pathpulse top` surfaces | Informational unless correlated with an incident |
 
@@ -68,6 +84,9 @@ JSON keys (`internal/agent/health.go`).
 | `go_sender_retries` | `senderG` retried a batch after a transient failure (network error, 5xx, 429) | Collector flaky or momentarily overloaded | Informational if occasional; investigate if sustained |
 | `go_batches_drain_abandoned` | A batch was still in `batchChan` when the shutdown drain deadline (5s default) fired | Collector was unreachable during shutdown; those batches are gone | Informational for a single restart; investigate if it happens every restart |
 | `go_batches_convert_errors` | `WindowToBatch` failed or panicked inside `onComplete` | A bug in batch conversion, not a delivery problem | Urgent -- indicates a code defect, not load |
+| `go_internal_inconsistency` | Outcome events the hooks cannot have produced: an unknown outcome name, the kernel's own `internal_inconsistency` outcome, an `established` whose old state is neither `SYN_SENT` nor ESTABLISHED-or-later, or a `close_error`/`unknown_canceled` with old state 0 | A kernel or classifier assumption was wrong, or a decoder mismatch | Expected 0. Urgent |
+| `go_outcome_<class>_<bucket>` | Outcomes by class (`established`, `setup_error`, `close_error`, `unknown_canceled`, `internal_inconsistency`) and old-state bucket (`none`, `syn_sent`, `inferred`, `other`). Every key is always present | `go_outcome_established_inferred` is the Go-side view of `bpf_established_inferred` | Informational |
+| `go_run_stats_read_errors` | A per-program run-stat read failed; those keys are absent | The kernel refused the program-info read | Expected 0 |
 | `uptime_seconds` | Seconds since `Engine.Run` started | -- | Informational |
 | `live_subscribers` | Current count of connected `live`/streaming clients | -- | Informational |
 | `ring_poll_interval_ms` | Gauge, not a counter: the configured `--ring-poll-interval` in whole milliseconds (0 means pacing is off). Not included in batch `agent_counters` | -- | Informational |
@@ -280,32 +299,54 @@ operator doesn't file a ticket for something already scoped intentionally:
 - **No IPv6.** V1 scope is IPv4 only (ADR 0005, ARCHITECTURE.md).
 - **Metadata entries have no expiry, so a missed hook can leave a stale one.**
   Entries are deleted on TCP_CLOSE or after the outcome is handled. If a hook
-  is skipped, the entry stays until the daemon restarts, and a later socket
-  that reuses the same kernel pointer inherits its identity. Attach order
-  removes the startup window (ADR 0003); these paths remain.
-  - Observed in a one-off probe run on 2026-11-06 (WSL2 6.6.87.2, refused
-    loopback connects only, no VM, no real NIC; the probes are not committed,
-    so these numbers cannot be regenerated): with the default `none` preempt mode, 0 stale entries in 1,042
-    `doctor` runs at about 5,650 connects/s and across 8,752 trampoline
+  is skipped, the entry stays until its kernel socket pointer is reused or the
+  daemon restarts. Since ADR 0008 a stale entry is never inherited by a later
+  socket: every entry carries the socket cookie, a different socket is detected
+  and the entry is discarded (`bpf_stale_mismatch_*`), and a connect on the same
+  pointer replaces it (`bpf_stale_replaced`). What a skip can still cost is
+  counted: a lost outcome is `bpf_stale_outcome_lost`, a skipped handshake
+  transition is `bpf_established_inferred`. Attach order removes the startup
+  window (ADR 0003).
+  - **Residual.** Attribution is clean unless fentry or fexit is skipped
+    (`bpf_recursion_misses_connect_entry` or `_connect_exit` above 0). Two
+    same-socket patterns then remain: a skipped fexit followed by a skipped
+    fentry on the next connect (same thread and destination) reports one outcome
+    with the earlier connect's start time and identity; and after a connect whose
+    later state changes were skipped, the next connect with its fentry skipped
+    completes the leftover entry under the earlier identity. Both need a skipped
+    `connect_entry`, so `bpf_recursion_misses_connect_entry` of 0 rules them out.
+  - **Earlier observations (before the cookie check), kept as history.** In a
+    one-off probe run on 2026-11-06 (WSL2 6.6.87.2, refused loopback connects
+    only, no VM, no real NIC; the probes are not committed, so these numbers
+    cannot be regenerated): with the default `none` preempt mode, 0 stale entries
+    in 1,042 `doctor` runs at about 5,650 connects/s and across 8,752 trampoline
     updates; 0 in 55 runs under `voluntary`. Under `full` preemption with 4
-    dialers and 32 CPU hogs (about 30,000 connects/s), 69 stale entries over
-    104 `doctor` runs, with fexit `recursion_misses` at 70. The control without
-    `doctor` had 0 stale entries and 0 fexit recursion, but 260 fentry
-    recursion misses.
+    dialers and 32 CPU hogs (about 30,000 connects/s), 69 stale entries over 104
+    `doctor` runs, with fexit `recursion_misses` at 70. The control without
+    `doctor` had 0 stale entries and 0 fexit recursion, but 260 fentry recursion
+    misses. "0 under `none`" does not hold as a general statement: closed-load
+    runs on 2026-11-15 under `none` (about 400,000 connects per 30 s block) lost
+    680 and 548 outcomes to skipped closes, with `state_change` skipped 2,818 and
+    2,314 times, and a 1,000/s run of 40,075 connects lost 1. That is what ADR 0008
+    fixes.
   - A skipped fexit moves neither `bpf_metadata_miss` nor
     `bpf_recursion_misses_*` unless recursion caused it; otherwise it shows up
-    only as `bpf_metadata_insert_fail` on reuse. A skipped fentry loses the
-    connect entirely; only `bpf_metadata_miss` moves.
+    when the entry is discarded (`bpf_fexit_skip_evidence`,
+    `bpf_stale_outcome_lost`). A skipped fentry loses the connect entirely;
+    `bpf_metadata_miss_fexit` moves.
   - From source reading, not observed: a trampoline update by a third-party
-    tool or a second daemon can make in-flight calls skip fexit. An inbound
-    socket that reuses a stale pointer inherits the identity and moves no
-    counter (untested). `pathpulse doctor` skips its load check for this reason
+    tool or a second daemon can make in-flight calls skip fexit with no kernel
+    counter. `pathpulse doctor` skips its load check for this reason
     when a daemon answers on the default socket (or the one given with
     `--socket`), once the daemon has bound it. If the socket cannot be
     checked for any reason other than "no such socket" or "connection
     refused", the check is also skipped, with the error shown. A daemon whose
     socket failed to bind, or one in its startup or shutdown window, is not
     detected.
+  - **Not covered:** IPv6 (a v4-mapped connect is counted in
+    `bpf_connect_v4mapped_skipped` and not tracked) and MPTCP (untested;
+    MPTCP-level sockets are never tracked, and whether an initial subflow is
+    attributed correctly is unverified).
 
 - **Live latency and burst behavior (paced reader, ADR 0007).** Events reach
   `pathpulse live`, `top`'s window and the aggregator in bursts up to
@@ -323,6 +364,89 @@ operator doesn't file a ticket for something already scoped intentionally:
   spinning), the synced-query waiter list grows during such an error,
   `HealthSnapshot` after `Close` reads closed maps, and the HTTP server has no
   `WriteTimeout` (loopback only). See ADR 0007.
+
+### Reading the census
+
+The census is a validated snapshot of the kernel connections map. It is served
+on the daemon's Unix socket only (default `/run/pathpulse/pathpulse.sock`), as
+one JSON line, so asking for it makes no tracked TCP connect:
+
+```sh
+echo '{"type":"census"}' | socat - UNIX-CONNECT:/run/pathpulse/pathpulse.sock | jq .
+```
+
+It reads all counters, copies the map with a batched lookup, reads the counters
+again, and accepts the snapshot only if no counter moved, no fentry run was
+between its insert and its emit, and no entry was mid-claim or mid-delete. It
+tries up to 5 times. It never returns map keys (kernel addresses); entries are
+identified by socket cookie. It scans all 65,536 buckets, so run it when the
+host is quiet, never inside a measurement window, and not in a loop.
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok` or `unstable` |
+| `reason`, `attempts` | Why the last attempt was rejected; how many were made |
+| `counters` | The counter snapshot that was validated, only when `ok`. Use these, not a separate `/metrics` read, for any conservation check |
+| `total` | Entries in the map |
+| `unclaimed` | Entries that have not claimed an outcome. A connection still in progress has one |
+| `by_flag` | Entries per state-word flag |
+| `old`, `old_total`, `old_truncated` | Entries older than 1 s as cookie, flags, age (oldest first, at most 1,000) |
+| `stuck` | Entries marked mid-delete in 3 consecutive snapshots |
+| `stat_sums_error` | Set if a counter identity is violated |
+
+- **`ok`.** Compare `total` with the number of connections you expect and with
+  `bpf_occupancy`. Old entries should be live long-lived connections: look their
+  cookies up with `ss -tie` (the `sk:` field) or an `inet_diag` dump. An old
+  unclaimed entry whose socket is gone is a leftover from a skipped hook.
+- **`unstable`, reason `counters_changed`, `fentry_in_flight`,
+  `outcome_in_flight` or `delete_in_flight`.** The host is busy: connects were
+  happening during the scan. Retry when traffic is lower. Persistent instability
+  on a quiet host is not expected.
+- **`unstable`, reason `stuck_delete_claimed`, or a non-empty `stuck`.** A delete
+  failed (`bpf_metadata_delete_fail` above 0) and the entry is marked mid-delete
+  for good, so every later census is rejected. This should not happen; restart
+  the daemon (a new map is loaded) and report it with the kernel version.
+- **`unstable`, reason `batch_read_failed` or `counter_read_failed`.** A kernel
+  read failed; not a statement about the entries.
+- **`stat_sums_error` set.** An impossible counter: a count was lost or double
+  counted. Do not rely on the counters until explained.
+
+### Counters that should stay 0, and ones that may move
+
+Should stay 0 on a healthy host: `bpf_metadata_insert_fail` and its three
+buckets (`e2big` only when the map is full), `bpf_stale_outcome_lost`,
+`bpf_fexit_stale_same_socket`, `bpf_fexit_skip_evidence`,
+`bpf_metadata_delete_fail`, `bpf_delete_contended`,
+`bpf_entry_recycled_during_read`, `bpf_cookie_zero`,
+`go_internal_inconsistency`, `go_decode_errors`, `go_ring_read_errors`, and the
+`connect_entry` and `connect_exit` recursion misses.
+
+May be nonzero and are reported, not alarms: `bpf_stale_replaced`,
+`bpf_stale_mismatch_*`, `bpf_established_inferred`, `bpf_listen_discard`,
+`bpf_connect_v4mapped_skipped`, `bpf_metadata_miss_retransmit`, the
+`state_change`, `state_change_b` and `retransmit` recursion misses, and (7.0
+only) `bpf_retransmit_failed_ignored`. A rise in `bpf_stale_replaced` with
+`bpf_stale_outcome_lost` still 0 means skipped hooks left entries that had
+already finished their outcome, so nothing was lost.
+
+### `pathpulse doctor` checks added by ADR 0008
+
+- **`retransmit selection`** (no privileges needed): which retransmit program the
+  running kernel's BTF selects, `v6` (3 parameters) or `v7` (4, with the trailing
+  `err`). It fails if `btf_trace_tcp_retransmit_skb` has any other shape; the
+  hint says PathPulse supports 3 or 4.
+- After a fresh load (skipped when a daemon already answers on the socket):
+  - **`retransmit program`**: the loaded program equals the BTF's choice. A
+    mismatch is a PathPulse bug.
+  - **`socket cookie`**: makes one loopback connect and requires a tracked
+    entry with a nonzero cookie (`bpf_cookie_zero` unchanged, `fentry_entered`
+    and `metadata_insert_ok` up). A failure means `bpf_get_socket_cookie` is
+    unusable from fentry on this kernel.
+  - **`recursion misses`**: lists every program's misses, for example
+    `connect_entry=0 connect_exit=0 state_change=0 state_change_b=0
+    retransmit=0`. It is informational and passes whenever the read works.
+  - Each of these loads the programs, which updates the `tcp_v4_connect`
+    trampoline (see the daemon skip rule above).
 
 ### Performance targets: not yet empirically confirmed
 
