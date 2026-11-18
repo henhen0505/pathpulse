@@ -32,6 +32,7 @@ func testEvent(kind, outcome string, observedAtNS, connectStartNS uint64) Event 
 		CgroupID:        1,
 		ObservedAtNS:    observedAtNS,
 		ConnectStartNS:  connectStartNS,
+		OldState:        TCPSynSent,
 	}
 }
 
@@ -114,6 +115,26 @@ func TestObserveDuration(t *testing.T) {
 	}
 	if stats.DurationSum != wantSum {
 		t.Errorf("DurationSum = %v, want %v", stats.DurationSum, wantSum)
+	}
+}
+
+// An established outcome inferred from a later transition (the SYN_SENT one
+// was skipped) is counted but carries no duration: its observation time is
+// not the handshake time.
+func TestObserveDurationSkippedWhenInferred(t *testing.T) {
+	clock, _ := fakeClock(0)
+	a := NewAggregator(5*time.Second, clock, nil)
+	for _, old := range []uint8{0, 1, 4, 5, 8} {
+		e := testEvent(KindConnectOutcome, OutcomeEstablished, 9_000_000, 500_000)
+		e.OldState = old
+		a.Observe(e)
+	}
+	stats := a.current.Edges[testKey()]
+	if stats.Established != 5 {
+		t.Errorf("Established = %d, want 5", stats.Established)
+	}
+	if stats.DurationCount != 0 || stats.DurationSum != 0 {
+		t.Errorf("duration recorded for inferred outcomes: count %d sum %v", stats.DurationCount, stats.DurationSum)
 	}
 }
 

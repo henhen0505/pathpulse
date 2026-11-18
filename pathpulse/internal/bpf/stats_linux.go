@@ -117,3 +117,9 @@ func CheckStatSums(stats map[string]uint64) error {
 	}
 	return nil
 }
+
+// StatNames returns the names of every kernel stat in index order, as
+// ReadStats keys them.
+func StatNames() []string {
+	return append([]string(nil), statNames[:]...)
+}

@@ -82,3 +82,71 @@ func TestProbeDaemon(t *testing.T) {
 		t.Fatalf("state = %v after the listener closed, want absent", state)
 	}
 }
+
+type fakeProbe struct {
+	variant string
+	pre     map[string]uint64
+	post    map[string]uint64
+	misses  map[string]uint64
+	reads   int
+}
+
+func (f *fakeProbe) RetransmitVariant() string { return f.variant }
+func (f *fakeProbe) ReadStats() (map[string]uint64, error) {
+	f.reads++
+	if f.reads == 1 {
+		return f.pre, nil
+	}
+	return f.post, nil
+}
+func (f *fakeProbe) ReadRecursionMisses() (map[string]uint64, error) { return f.misses, nil }
+
+func TestSourceChecks(t *testing.T) {
+	good := &fakeProbe{
+		variant: "v6",
+		pre:     map[string]uint64{},
+		post:    map[string]uint64{"fentry_entered": 1, "metadata_insert_ok": 1},
+		misses: map[string]uint64{
+			"recursion_misses_state_change": 0, "recursion_misses_state_change_b": 2,
+		},
+	}
+	checks := sourceChecks(good, func() (string, error) { return "v6", nil })
+	for _, c := range checks {
+		if !c.Passed {
+			t.Errorf("check %q failed: %s", c.Name, c.Detail)
+		}
+	}
+	var misses string
+	for _, c := range checks {
+		if c.Name == "recursion misses" {
+			misses = c.Detail
+		}
+	}
+	if !strings.Contains(misses, "state_change_b=2") {
+		t.Errorf("recursion misses detail %q lacks state_change_b", misses)
+	}
+
+	// The loaded program disagrees with BTF.
+	bad := &fakeProbe{variant: "v6", pre: map[string]uint64{}, post: map[string]uint64{"fentry_entered": 1, "metadata_insert_ok": 1}}
+	if c := loadedRetransmitCheck(bad, func() (string, error) { return "v7", nil }); c.Passed {
+		t.Error("a retransmit program that disagrees with BTF passed")
+	}
+	// A zero cookie, and a connect that made no entry, fail the cookie check.
+	zero := &fakeProbe{pre: map[string]uint64{}, post: map[string]uint64{"fentry_entered": 1, "cookie_zero": 1}}
+	if c := cookieHelperCheck(zero); c.Passed {
+		t.Error("cookie_zero passed")
+	}
+	none := &fakeProbe{pre: map[string]uint64{}, post: map[string]uint64{}}
+	if c := cookieHelperCheck(none); c.Passed {
+		t.Error("a connect with no tracked entry passed")
+	}
+}
+
+func TestRetransmitSelectionCheck(t *testing.T) {
+	if c := retransmitSelectionCheck(func() (string, error) { return "v7", nil }); !c.Passed || !strings.Contains(c.Detail, "v7") {
+		t.Errorf("check = %+v", c)
+	}
+	if c := retransmitSelectionCheck(func() (string, error) { return "", errors.New("odd BTF") }); c.Passed {
+		t.Errorf("check = %+v, want failed", c)
+	}
+}

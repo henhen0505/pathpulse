@@ -54,6 +54,10 @@ type Source struct {
 	deadlineMu     sync.Mutex
 	callerDeadline time.Time
 
+	censusOnce sync.Once
+	censusCh   chan struct{}
+	censusSt   censusState
+
 	stopOnce  sync.Once
 	closeOnce sync.Once
 	stopErr   error
@@ -504,6 +508,23 @@ func (s *Source) ReadStats() (map[string]uint64, error) {
 	return result, nil
 }
 
+// loadedPrograms lists the loaded programs under the short names the stats
+// keys use. Only one retransmit program is loaded; it reports as "retransmit".
+func (s *Source) loadedPrograms() []namedProgram {
+	return []namedProgram{
+		{"connect_entry", s.objects.PathpulseConnectEntry},
+		{"connect_exit", s.objects.PathpulseConnectExit},
+		{"state_change", s.objects.PathpulseStateChange},
+		{"state_change_b", s.objects.PathpulseStateChangeB},
+		{"retransmit", cmpOr(s.objects.PathpulseRetransmit, s.objects.PathpulseRetransmitV7)},
+	}
+}
+
+type namedProgram struct {
+	name    string
+	program *ebpf.Program
+}
+
 // ReadRecursionMisses returns, per attached program, how many times the kernel
 // skipped running it because the same program was already active on that CPU
 // (for example an interrupt nesting inside it, or, under full preemption,
@@ -514,17 +535,7 @@ func (s *Source) ReadStats() (map[string]uint64, error) {
 // Keys are unprefixed, like ReadStats. The kernel counts
 // these skips even when bpf_stats_enabled is 0.
 func (s *Source) ReadRecursionMisses() (map[string]uint64, error) {
-	programs := []struct {
-		name    string
-		program *ebpf.Program
-	}{
-		{"recursion_misses_connect_entry", s.objects.PathpulseConnectEntry},
-		{"recursion_misses_connect_exit", s.objects.PathpulseConnectExit},
-		{"recursion_misses_state_change", s.objects.PathpulseStateChange},
-		{"recursion_misses_state_change_b", s.objects.PathpulseStateChangeB},
-		// Only one retransmit program is loaded; it reports under one key.
-		{"recursion_misses_retransmit", cmpOr(s.objects.PathpulseRetransmit, s.objects.PathpulseRetransmitV7)},
-	}
+	programs := s.loadedPrograms()
 	result := make(map[string]uint64, len(programs))
 	for _, p := range programs {
 		if p.program == nil {
@@ -532,11 +543,47 @@ func (s *Source) ReadRecursionMisses() (map[string]uint64, error) {
 		}
 		stats, err := p.program.Stats()
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", p.name, err)
+			return nil, fmt.Errorf("read recursion misses of %s: %w", p.name, err)
 		}
-		result[p.name] = stats.RecursionMisses
+		result["recursion_misses_"+p.name] = stats.RecursionMisses
 	}
 	return result, nil
+}
+
+const bpfStatsEnabledPath = "/proc/sys/kernel/bpf_stats_enabled"
+
+// ReadRunStats returns each program's cumulative run time and run count, keyed
+// run_time_ns_<program> and run_cnt_<program>, and whether the kernel is
+// collecting them. The kernel keeps these only while
+// kernel.bpf_stats_enabled is 1; with it off both stay 0, which is not the
+// same as the program never having run.
+func (s *Source) ReadRunStats() (map[string]uint64, bool, error) {
+	raw, err := os.ReadFile(bpfStatsEnabledPath)
+	if err != nil {
+		return nil, false, fmt.Errorf("read %s: %w", bpfStatsEnabledPath, err)
+	}
+	enabled := len(raw) > 0 && raw[0] != '0'
+
+	programs := s.loadedPrograms()
+	result := make(map[string]uint64, 2*len(programs))
+	for _, p := range programs {
+		if p.program == nil {
+			continue
+		}
+		stats, err := p.program.Stats()
+		if err != nil {
+			return nil, false, fmt.Errorf("read run stats of %s: %w", p.name, err)
+		}
+		result["run_time_ns_"+p.name] = uint64(stats.Runtime.Nanoseconds())
+		result["run_cnt_"+p.name] = stats.RunCount
+	}
+	return result, enabled, nil
+}
+
+// KernelRetransmitVariant reports which retransmit program Open would load on
+// this kernel ("v6" or "v7"), from the kernel's BTF alone.
+func KernelRetransmitVariant() (string, error) {
+	return kernelRetransmitVariant()
 }
 
 // cmpOr returns a if it is non-nil, otherwise b.
@@ -593,4 +640,10 @@ func (s *Source) Close() error {
 		s.closeErr = errors.Join(errs...)
 	})
 	return s.closeErr
+}
+
+// censusSem returns the one-slot semaphore that serializes Census calls.
+func (s *Source) censusSem() chan struct{} {
+	s.censusOnce.Do(func() { s.censusCh = make(chan struct{}, 1) })
+	return s.censusCh
 }

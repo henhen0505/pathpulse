@@ -89,14 +89,19 @@ func Run(socketPath string) Report {
 		"use a kernel with BPF ring-buffer support; permission errors require elevated privileges",
 	))
 
+	report.Checks = append(report.Checks, retransmitSelectionCheck(pathbpf.KernelRetransmitVariant))
+
 	state, probeErr := probeDaemon(socketPath)
+	var loaded []Check
 	report.Checks = append(report.Checks, loadAttachCheck(state, probeErr, func() error {
 		source, err := pathbpf.Open()
-		if err == nil {
-			err = source.Close()
+		if err != nil {
+			return err
 		}
-		return err
+		loaded = sourceChecks(source, pathbpf.KernelRetransmitVariant)
+		return source.Close()
 	}))
+	report.Checks = append(report.Checks, loaded...)
 
 	return report
 }

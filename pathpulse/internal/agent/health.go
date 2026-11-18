@@ -41,13 +41,26 @@ type HealthSnapshot struct {
 	// "bpf_" prefix ADR 0005's wire shape uses, keeping internal/bpf's
 	// counter names implementation-neutral.
 	BPFStats map[string]uint64
+	// BPFRunStats holds Source.ReadRunStats()'s per-program run time and
+	// count (run_time_ns_*, run_cnt_*), unprefixed. They are on /metrics only,
+	// not in batches, and are meaningful only when BPFStatsEnabled: with
+	// kernel.bpf_stats_enabled=0 they read 0.
+	BPFRunStats     map[string]uint64
+	BPFStatsEnabled bool
+	// RunStatsReadErrors counts failed run-stat reads; the keys are then absent.
+	RunStatsReadErrors uint64
+	// OutcomeCounts are the connection outcome events by class and old_state
+	// bucket (outcome_<class>_<bucket>, unprefixed). InternalInconsistency
+	// counts events no hook sequence can produce.
+	OutcomeCounts         map[string]uint64
+	InternalInconsistency uint64
 }
 
 // CounterMap returns the cumulative go_* and bpf_* counters keyed by their
 // /metrics names. It is also the agent_counters payload of every batch (ADR
 // 0006), so the two views cannot drift.
 func (h HealthSnapshot) CounterMap() map[string]uint64 {
-	flat := make(map[string]uint64, len(h.BPFStats)+15)
+	flat := make(map[string]uint64, len(h.BPFStats)+len(h.OutcomeCounts)+17)
 	for name, value := range h.BPFStats {
 		flat["bpf_"+name] = value
 	}
@@ -67,18 +80,56 @@ func (h HealthSnapshot) CounterMap() map[string]uint64 {
 	flat["go_ring_polls"] = h.RingPolls
 	flat["go_decode_errors"] = h.DecodeErrors
 	flat["go_ring_read_errors"] = h.RingReadErrors
+	flat["go_run_stats_read_errors"] = h.RunStatsReadErrors
+	flat["go_internal_inconsistency"] = h.InternalInconsistency
+	for name, value := range h.OutcomeCounts {
+		flat["go_"+name] = value
+	}
 	return flat
+}
+
+// Occupancy returns insert_ok - delete_ok: the number of entries the kernel
+// map should hold. It is a gauge, not a counter, and signed: the two counters
+// are read one after the other, so a quick insert and delete between the reads
+// can momentarily push it below zero. ok is false when either counter is
+// absent.
+func (h HealthSnapshot) Occupancy() (occupancy int64, ok bool) {
+	ins, iok := h.BPFStats["metadata_insert_ok"]
+	del, dok := h.BPFStats["metadata_delete_ok"]
+	if !iok || !dok {
+		return 0, false
+	}
+	return int64(ins) - int64(del), true
 }
 
 // MarshalJSON flattens HealthSnapshot into ADR 0005's /metrics shape,
 // extended by ADR 0006's batch counters: the bpf_* and go_* counters from
 // CounterMap plus uptime_seconds and live_subscribers, all as sibling
-// top-level keys. Ready is intentionally omitted here -- it belongs to
-// /readyz, not the documented /metrics shape.
+// top-level keys. The gauges bpf_occupancy and bpf_stats_enabled and the
+// per-program run stats (bpf_run_time_ns_*, bpf_run_cnt_*) appear here only.
+// Ready is intentionally omitted here -- it belongs to /readyz, not the
+// documented /metrics shape.
 func (h HealthSnapshot) MarshalJSON() ([]byte, error) {
-	flat := h.CounterMap()
+	counters := h.CounterMap()
+	flat := make(map[string]any, len(counters)+len(h.BPFRunStats)+6)
+	for k, v := range counters {
+		flat[k] = v
+	}
 	flat["uptime_seconds"] = h.UptimeSeconds
 	flat["live_subscribers"] = uint64(h.LiveSubscribers)
 	flat["ring_poll_interval_ms"] = h.RingPollIntervalMS
+	if occ, ok := h.Occupancy(); ok {
+		flat["bpf_occupancy"] = occ
+	}
+	if h.BPFRunStats != nil {
+		for name, value := range h.BPFRunStats {
+			flat["bpf_"+name] = value
+		}
+		enabled := uint64(0)
+		if h.BPFStatsEnabled {
+			enabled = 1
+		}
+		flat["bpf_stats_enabled"] = enabled
+	}
 	return json.Marshal(flat)
 }

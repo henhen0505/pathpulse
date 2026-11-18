@@ -370,6 +370,8 @@ func TestHealthSnapshotJSON(t *testing.T) {
 		"go_ring_polls":                   9,
 		"go_decode_errors":                10,
 		"go_ring_read_errors":             11,
+		"go_run_stats_read_errors":        0,
+		"go_internal_inconsistency":       0,
 		"ring_poll_interval_ms":           50,
 		"uptime_seconds":                  42,
 		"live_subscribers":                3,

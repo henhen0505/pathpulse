@@ -15,6 +15,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"pathpulse/internal/bpf"
 )
 
 const staleSocketDialTimeout = 2 * time.Second
@@ -95,6 +97,8 @@ func handleUnixConn(ctx context.Context, conn net.Conn, engine *Engine) {
 		serveLiveUnix(ctx, conn, engine, req.MaxEvents)
 	case RequestTypeTop:
 		serveTopUnix(ctx, conn, engine, req.WindowNS, req.Limit)
+	case RequestTypeCensus:
+		serveCensusUnix(ctx, conn, engine)
 	default:
 		_ = json.NewEncoder(conn).Encode(map[string]string{"error": fmt.Sprintf("unknown request type %q", req.Type)})
 	}
@@ -139,4 +143,47 @@ func serveTopUnix(ctx context.Context, conn net.Conn, engine *Engine, windowNS u
 		return
 	}
 	_ = json.NewEncoder(conn).Encode(resp)
+}
+
+// censusRequestTimeout bounds one census: up to five scans of the map.
+const censusRequestTimeout = 30 * time.Second
+
+func serveCensusUnix(ctx context.Context, conn net.Conn, engine *Engine) {
+	cctx, cancel := context.WithTimeout(ctx, censusRequestTimeout)
+	defer cancel()
+	resp, err := engine.Census(cctx)
+	if err != nil {
+		_ = json.NewEncoder(conn).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(conn).Encode(resp)
+}
+
+// QueryCensus asks the daemon listening on socketPath for a census. An
+// "unstable" result is returned as a result, not an error: the caller decides
+// what a census that never settled means.
+func QueryCensus(ctx context.Context, socketPath string) (bpf.CensusResult, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", socketPath)
+	if err != nil {
+		return bpf.CensusResult{}, fmt.Errorf("dial %s: %w", socketPath, err)
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	if err := json.NewEncoder(conn).Encode(Request{Type: RequestTypeCensus}); err != nil {
+		return bpf.CensusResult{}, fmt.Errorf("send census request: %w", err)
+	}
+	var raw struct {
+		bpf.CensusResult
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(conn).Decode(&raw); err != nil {
+		return bpf.CensusResult{}, fmt.Errorf("read census response: %w", err)
+	}
+	if raw.Error != "" {
+		return bpf.CensusResult{}, fmt.Errorf("census: %s", raw.Error)
+	}
+	return raw.CensusResult, nil
 }

@@ -9,6 +9,10 @@ import "pathpulse/internal/aggregate"
 const (
 	RequestTypeLive = "live"
 	RequestTypeTop  = "top"
+	// RequestTypeCensus asks for a census of the kernel connections map. It
+	// is served on the Unix socket only, so the request itself makes no
+	// tracked connect.
+	RequestTypeCensus = "census"
 )
 
 // Request is the single request shape both "live" and "top" send. Fields

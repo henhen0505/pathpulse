@@ -69,6 +69,18 @@ type recursionMissReader interface {
 	ReadRecursionMisses() (map[string]uint64, error)
 }
 
+// runStatsReader is implemented by sources that can report per-program run
+// time and run count. Optional, like recursionMissReader.
+type runStatsReader interface {
+	ReadRunStats() (stats map[string]uint64, enabled bool, err error)
+}
+
+// censusSource is implemented by sources that can take a validated census of
+// the kernel connections map.
+type censusSource interface {
+	Census(ctx context.Context) (bpf.CensusResult, error)
+}
+
 type Engine struct {
 	source   EventSource
 	enricher enrich.Enricher
@@ -116,6 +128,8 @@ type Engine struct {
 	recursionReadErrors        atomic.Uint64
 	ringPolls                  atomic.Uint64
 	ringReadErrors             atomic.Uint64
+	runStatsReadErrors         atomic.Uint64
+	outcomes                   outcomeCounters
 }
 
 const (
@@ -150,6 +164,10 @@ const (
 // exited (the caller-side leak guard described on those methods), distinct
 // from ctx.Err() so callers can tell the two apart if they care to.
 var ErrEngineStopped = errors.New("agent: engine stopped")
+
+// ErrCensusUnsupported is returned by Census when the event source cannot
+// scan the kernel connections map (a test double).
+var ErrCensusUnsupported = errors.New("agent: event source does not support census")
 
 // ErrSyncTimeout is returned by Query/Sync when the reader did not complete a
 // drain within the sync cap.
@@ -707,7 +725,11 @@ func (e *Engine) observeAndFanOut(event bpf.Event, subscribers map[uint64]chan b
 		ObservedAtNS:    event.ObservedAtNS,
 		ConnectStartNS:  event.ConnectStartNS,
 		RetransmitCount: event.RetransmitCount,
+		OldState:        event.OldState,
 	})
+	if event.Kind == aggregate.KindConnectOutcome {
+		e.outcomes.observe(event.Outcome, event.OldState)
+	}
 	// Only pipelineG ever calls an Aggregator method (ADR 0005); this
 	// mirrors that count into an atomic so HealthSnapshot can read it from
 	// any goroutine without touching the Aggregator itself.
@@ -859,6 +881,17 @@ func (e *Engine) HealthSnapshot() HealthSnapshot {
 		}
 	}
 
+	var runStats map[string]uint64
+	var runStatsEnabled bool
+	if r, ok := e.source.(runStatsReader); ok {
+		var rerr error
+		runStats, runStatsEnabled, rerr = r.ReadRunStats()
+		if rerr != nil {
+			e.runStatsReadErrors.Add(1)
+			runStats = nil
+		}
+	}
+
 	var uptime uint64
 	if !e.startedAt.IsZero() {
 		uptime = uint64(time.Since(e.startedAt).Seconds())
@@ -896,5 +929,20 @@ func (e *Engine) HealthSnapshot() HealthSnapshot {
 		RingReadErrors:             e.ringReadErrors.Load(),
 		RingPollIntervalMS:         uint64(e.ringInterval / time.Millisecond),
 		BPFStats:                   bpfStats,
+		BPFRunStats:                runStats,
+		BPFStatsEnabled:            runStatsEnabled,
+		OutcomeCounts:              e.outcomes.snapshot(),
+		InternalInconsistency:      e.outcomes.inconsistent.Load(),
+		RunStatsReadErrors:         e.runStatsReadErrors.Load(),
 	}
+}
+
+// Census takes a census of the kernel connections map, validated against the
+// BPF counters (see bpf.Source.Census). It does not touch the event pipeline.
+func (e *Engine) Census(ctx context.Context) (bpf.CensusResult, error) {
+	cs, ok := e.source.(censusSource)
+	if !ok {
+		return bpf.CensusResult{}, ErrCensusUnsupported
+	}
+	return cs.Census(ctx)
 }

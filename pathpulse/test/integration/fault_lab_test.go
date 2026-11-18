@@ -32,6 +32,7 @@ func toAggregateEvent(e pathbpf.Event) aggregate.Event {
 		ObservedAtNS:    e.ObservedAtNS,
 		ConnectStartNS:  e.ConnectStartNS,
 		RetransmitCount: e.RetransmitCount,
+		OldState:        e.OldState,
 	}
 }
 

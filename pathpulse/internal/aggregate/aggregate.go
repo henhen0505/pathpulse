@@ -20,7 +20,17 @@ type Event struct {
 	ObservedAtNS    uint64
 	ConnectStartNS  uint64
 	RetransmitCount uint32
+	// OldState is the TCP state the socket left when the outcome was
+	// observed. An established outcome with OldState TCPSynSent was seen at
+	// the handshake itself, so ObservedAtNS - ConnectStartNS is the
+	// establishment time. Any other OldState means the SYN_SENT transition was
+	// not observed and the outcome was inferred later; no duration is
+	// recorded for it.
+	OldState uint8
 }
+
+// TCPSynSent is the kernel's TCP_SYN_SENT state value.
+const TCPSynSent uint8 = 2
 
 // AddressFamilyIPv4 matches internal/bpf.AddressFamilyIPv4's value (AF_INET)
 // without importing that package, which this package deliberately avoids.
@@ -164,7 +174,8 @@ func (a *Aggregator) Observe(event Event) {
 		switch event.Outcome {
 		case OutcomeEstablished:
 			stats.Established++
-			if event.ConnectStartNS > 0 {
+			if event.OldState == TCPSynSent && event.ConnectStartNS > 0 &&
+				event.ObservedAtNS >= event.ConnectStartNS {
 				duration := time.Duration(event.ObservedAtNS - event.ConnectStartNS)
 				if stats.DurationCount == 0 || duration < stats.DurationMin {
 					stats.DurationMin = duration
