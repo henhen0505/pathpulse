@@ -117,3 +117,148 @@ func TestReplacementChecksLossReports(t *testing.T) {
 	x.noEnd(x.aaStart())
 	x.accepted()
 }
+
+// An interrupted block's completed on arm is gated on its raw record: recursion
+// misses or a metadata insert failure with no recorded reason are refused.
+func TestIncompleteBlockOnArmIsGated(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		mut  func(*armResult)
+		want string
+	}{
+		{"recursion misses", func(a *armResult) { a.Agent.Recursion.MissesStateChange = 2 }, "agent-caused"},
+		{"metadata insert failures", func(a *armResult) { a.Agent.Loss.MetadataInsertFailDelta = 1 }, "agent-caused"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			x := newIncFix(t, false)
+			x.partialOverhead(overheadOnOff, "fixed:1000", func(r *overheadReport) {
+				a := &r.IncompleteBlock.Arms[0]
+				if a.Label != "on" || a.Agent == nil || len(a.InvalidReasons) != 0 {
+					t.Fatalf("fixture arm %+v", a)
+				}
+				c.mut(a)
+			})
+			x.refused(c.name, c.want)
+			wantRefusal(t, c.name, x.f.refusals(), codeLossGateFailed)
+		})
+	}
+
+	// Control: the same arm with no misses is accepted.
+	x := newIncFix(t, false)
+	x.partialOverhead(overheadOnOff, "fixed:1000", nil)
+	x.accepted()
+}
+
+// ledgerVerdictFixture is a lost instance whose ledger shows all three claim
+// runs complete and whose verdict is the one overhead-report builds over them.
+// aaDeltas set the A/A's width: wide ones make the favorable CPU result carry
+// the A/A half-width reason (an F code).
+func ledgerVerdictFixture(t *testing.T, aaDeltas []float64) (*incFix, overheadVerdict, int) {
+	t.Helper()
+	saved := protocolLossTolerance
+	protocolLossTolerance = ohrLossTol
+	t.Cleanup(func() { protocolLossTolerance = saved })
+
+	x := newIncFix(t, false)
+	complete := func(rep overheadReport) overheadInput {
+		x.onSetup(&rep.Provenance.Host)
+		run := x.book.begin(ohrStartFor(rep))
+		ohrPatchRef(&rep.LedgerRef, run)
+		ohrFillParity(&rep)
+		raw := mustJSON(t, rep)
+		path := x.writeReport(raw)
+		if err := run.finish(endComplete, path, ledgerCounts{Blocks: intPtr(len(rep.Blocks))}, nil); err != nil {
+			t.Fatal(err)
+		}
+		in, err := parseOverheadBytes(path, raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in
+	}
+	on := complete(ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas, nil))
+	aa := complete(ohrReport(overheadAA, "fixed:1000", aaDeltas, nil))
+
+	lrep := ohrLossReport()
+	x.onSetup(&lrep.Provenance.Host)
+	lrun := x.book.begin(lossStart(lrep))
+	ohrPatchRef(&lrep.LedgerRef, lrun)
+	lraw := mustJSON(t, lrep)
+	lpath := x.writeReport(lraw)
+	if err := lrun.finish(endComplete, lpath, ledgerCounts{Points: intPtr(len(lrep.Points)), Runs: intPtr(6)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	loss, err := loadLossRunBytes(lpath, lraw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	led := x.book.load()
+	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, &loss, led, 3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Host.InstanceID = testReplacedID
+	return x, v, x.entry(codeInstanceLost + ": unreachable")
+}
+
+// supplyLostEvidence attaches the verdict and an AWS record to a lost entry.
+func supplyLostEvidence(x *incFix, idx int, v overheadVerdict) {
+	x.f.entries[idx].Evidence = append(x.f.entries[idx].Evidence,
+		x.f.writeEvidence(evidenceVerdict, "ev-verdict.json", mustJSON(x.t, v)),
+		x.f.writeEvidence(evidenceAWSRecord, "aws.json", mustJSON(x.t, goodAWS())))
+}
+
+var wideAADeltas = []float64{2.5, -2.5, 2.4, -2.4, 2.6, -2.6, 2.5, -2.5, 2.3, -2.3}
+
+// A favorable verdict that matches the ledger and carries an F code is a
+// blocker of "within" for its setup.
+func TestLedgerVerdictWithFCodeBlocksWithin(t *testing.T) {
+	x, v, idx := ledgerVerdictFixture(t, wideAADeltas)
+	if b := favorableBlocker(testReplacedID, v, 3); b == nil {
+		t.Fatalf("fixture is not a favorable verdict with an F code: %s, reasons %q", v.CPUDelta.VerdictCode, verdictReasonCodes(v))
+	}
+	supplyLostEvidence(x, idx, v)
+	if rs := x.f.refusals(); len(rs) != 0 {
+		t.Fatalf("refused: %q", rs)
+	}
+	s, err := x.f.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := s.Replaced[0].Carried
+	if c == nil || c.CPU == nil || !c.CPU.BlockerOnly {
+		t.Fatalf("carried %+v", c)
+	}
+	if h := s.Setups[0].Headline; h.VerdictCode == verdictWithin || !strings.Contains(h.Verdict, "blocks within") {
+		t.Errorf("setup headline %+v, want not within", h)
+	}
+
+	// Control: with a narrow A/A there is no F code and nothing blocks.
+	x, v, idx = ledgerVerdictFixture(t, ohrAADeltas)
+	if b := favorableBlocker(testReplacedID, v, 3); b != nil {
+		t.Fatalf("control verdict carries an F code: %q", verdictReasonCodes(v))
+	}
+	supplyLostEvidence(x, idx, v)
+	if rs := x.f.refusals(); len(rs) != 0 {
+		t.Fatalf("control refused: %q", rs)
+	}
+}
+
+// A supplied verdict with an anomaly or an agent_result code is refused on the
+// ledger path.
+func TestLedgerVerdictRefusesAnomalyAndAgentResult(t *testing.T) {
+	for _, c := range []struct {
+		name, reason, want string
+	}{
+		{"anomaly", reasonAnomalyNegativeCPU + ": resolved negative delta", "class anomaly"},
+		{"agent result", codeLossUnexplained + ": no_unexplained_loss_supported is false", "class agent_result"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			x, v, idx := ledgerVerdictFixture(t, ohrAADeltas)
+			addReason(&v, roleFixedOnOff, c.reason, false)
+			supplyLostEvidence(x, idx, v)
+			wantRefusal(t, c.name, x.f.refusals(), c.want)
+		})
+	}
+}
