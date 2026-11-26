@@ -39,8 +39,12 @@ func ohrPinProtocol(t *testing.T, tol int64, stealPinned bool) {
 // ohrLossRepeat is one repeat at 1000/s: 30,000 dials over 30 s, no errors, no
 // TIME_WAIT overflow, no loss.
 func ohrLossRepeat(i int) runResult {
+	pre, post := cleanMetrics()
 	return runResult{
-		RunIndex: i, GeneratorN: 30000, GeneratorDrained: true, TopPolls: 300,
+		accountingEvidence: cleanEvidence(30000), GroundTruth: cleanGTLoss(),
+		MetricsOuterPre: pre, MetricsOuterPost: post,
+		recursionResult: recursionResult{Available: true},
+		RunIndex:        i, GeneratorN: 30000, GeneratorDrained: true, TopPolls: 300,
 		throughput:                 throughput{SteadyMeasuredSeconds: 30, AchievedAttemptsPerSec: 1000, AchievedSuccessfulPerSec: 1000, OnTarget: true, TopPollIntervalMS: 100},
 		twDeltas:                   twDeltas{TWOverflowDelta: ptr(uint64(0)), TWRecycledDelta: ptr(uint64(0)), TWKilledDelta: ptr(uint64(0))},
 		cleanResult:                cleanResult{LossStatus: lossNone},
@@ -313,7 +317,7 @@ func TestLossRunMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantLossCodes(t, "missing", v, codeLossRunMissing)
-	if v.Loss.Input != nil || v.Host.LossTolerance != nil || len(v.Inputs) != 2 || v.Loss.Repeats == nil || v.Loss.Blockers == nil {
+	if v.Loss.Input != nil || v.Host.LossTolerance != nil || len(v.Inputs) != 3 || v.Loss.Repeats == nil || v.Loss.Blockers == nil {
 		t.Errorf("loss section %+v inputs %v", v.Loss, v.Inputs)
 	}
 }
@@ -763,7 +767,8 @@ func TestOverheadReportCmdLossRun(t *testing.T) {
 	}
 
 	out := filepath.Join(dir, "verdict.json")
-	if err := runOverheadReportCmd([]string{"--onoff", on, "--aa", aa, "--loss-run", lossPath, "--ledger", book.path, "--out", out}); err != nil {
+	costPath := ohrCostDefault(t).Path
+	if err := runOverheadReportCmd([]string{"--onoff", on, "--aa", aa, "--loss-run", lossPath, "--bpf-cost-calibration", costPath, "--ledger", book.path, "--out", out}); err != nil {
 		t.Fatal(err)
 	}
 	var got struct {
@@ -785,7 +790,7 @@ func TestOverheadReportCmdLossRun(t *testing.T) {
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatal(err)
 	}
-	if !got.Publishable || !got.Loss.Publishable || got.Loss.Input.Role != roleLossRun || got.Inputs[len(got.Inputs)-1].Role != roleLossRun {
+	if !got.Publishable || !got.Loss.Publishable || got.Loss.Input.Role != roleLossRun || got.Inputs[len(got.Inputs)-1].Role != roleBPFCost || got.Inputs[len(got.Inputs)-2].Role != roleLossRun {
 		t.Errorf("verdict %s", data)
 	}
 	// A loss run that is not a rate-sweep report, or an old one, is refused by the command.

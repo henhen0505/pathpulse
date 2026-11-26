@@ -71,26 +71,31 @@ func kconfigValue(config, name string) string {
 }
 
 // accountingConfig is the CPU-accounting build config that decides how far
-// busy-CPU numbers below about 1% can be trusted.
+// busy-CPU numbers below about 1% can be trusted, and the preemption build
+// config that decides whether a BPF program can be preempted (PREEMPT_RCU makes
+// fentry and fexit preemptible, which is what recursion misses depend on).
 type accountingConfig struct {
 	Source            string
 	HZ                string
 	IRQTimeAccounting string
 	VirtCPUAccountGen string
 	NoHZFull          string
+	PreemptRCU        string
+	PreemptDynamic    string
+	PreemptLazy       string
 }
 
-// readAccountingConfig reads the four options from the kernel config. When no
+// readAccountingConfig reads the options from the kernel config. When no
 // config can be read every field is the same unavailable reason.
 func readAccountingConfig(src provenanceSources, kernelRelease string) accountingConfig {
 	text, source, err := readKernelConfig(src, kernelRelease)
 	if err != nil {
 		u := unavailableErr(err)
-		return accountingConfig{Source: u, HZ: u, IRQTimeAccounting: u, VirtCPUAccountGen: u, NoHZFull: u}
+		return accountingConfig{Source: u, HZ: u, IRQTimeAccounting: u, VirtCPUAccountGen: u, NoHZFull: u, PreemptRCU: u, PreemptDynamic: u, PreemptLazy: u}
 	}
 	if !strings.Contains(text, "CONFIG_") {
 		u := unavailable("kernel config from " + source + " has no CONFIG_ lines")
-		return accountingConfig{Source: source, HZ: u, IRQTimeAccounting: u, VirtCPUAccountGen: u, NoHZFull: u}
+		return accountingConfig{Source: source, HZ: u, IRQTimeAccounting: u, VirtCPUAccountGen: u, NoHZFull: u, PreemptRCU: u, PreemptDynamic: u, PreemptLazy: u}
 	}
 	return accountingConfig{
 		Source:            source,
@@ -98,5 +103,8 @@ func readAccountingConfig(src provenanceSources, kernelRelease string) accountin
 		IRQTimeAccounting: kconfigValue(text, "CONFIG_IRQ_TIME_ACCOUNTING"),
 		VirtCPUAccountGen: kconfigValue(text, "CONFIG_VIRT_CPU_ACCOUNTING_GEN"),
 		NoHZFull:          kconfigValue(text, "CONFIG_NO_HZ_FULL"),
+		PreemptRCU:        kconfigValue(text, "CONFIG_PREEMPT_RCU"),
+		PreemptDynamic:    kconfigValue(text, "CONFIG_PREEMPT_DYNAMIC"),
+		PreemptLazy:       kconfigValue(text, "CONFIG_PREEMPT_LAZY"),
 	}
 }

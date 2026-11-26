@@ -870,6 +870,15 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	if err != nil {
 		return runResult{}, err
 	}
+	agentGate := agentGateReasons(kindLossRun, agentRecord{
+		Accounting: evidence.Accounting, CensusPre: evidence.CensusPre, CensusPost: evidence.CensusPost, DeadJoin: evidence.DeadJoin,
+		MetricsPre: outerPre, MetricsPost: outerPost, Recursion: recursion,
+		Loss: &agentLossFields{
+			PipelineResidual: loss.PipelineResidual, DecodeErrorsDelta: loss.DecodeErrorsDelta,
+			RingReadErrorsDelta: loss.RingReadErrorsDelta, HookGap: loss.HookGap, MetadataInsertFailDelta: loss.MetadataInsertFailDelta,
+		},
+		GT: groundTruth,
+	})
 	blockers := claimBlockers(claimInputs{
 		PipelineResidual:          loss.PipelineResidual,
 		DecodeErrorsDelta:         loss.DecodeErrorsDelta,
@@ -884,6 +893,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		Coverage:                  clean.Coverage,
 		RotationMismatch:          clean.RotationMismatch,
 		Recursion:                 recursion,
+		Agent:                     &agentGate,
 	})
 
 	return runResult{

@@ -110,6 +110,7 @@ func TestCollectProvenanceFull(t *testing.T) {
 		MemTotal: "16384000 kB", Hypervisor: "true", IPLocalPortRange: "32768	60999", TCPTWReuse: "2", Somaxconn: "4096",
 		BootID: "boot-1", MachineID: "machine-1", InstanceID: "i-0123456789abcdef0", TCPMaxTWBuckets: "32768",
 		KconfigSource: kconfigBootFile, ConfigHZ: "1000", ConfigIRQTimeAccounting: "y", ConfigVirtCPUAccountGen: "not set", ConfigNoHZFull: "not set",
+		ConfigPreemptRCU: "not set", ConfigPreemptDynamic: "not set", ConfigPreemptLazy: "not set",
 		NoHZFull: "none", Cmdline: "ro quiet"}
 	if p.Host != want {
 		t.Errorf("host = %+v, want %+v", p.Host, want)

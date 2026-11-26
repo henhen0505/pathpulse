@@ -19,7 +19,8 @@ var allReasonCodes = []string{
 	codeTreatmentCheckFailed, codeLossCompute, codeSystemCPU, codeProcessCPU,
 	codeGeneratorCountsDecreased, codeGeneratorCountsInconsistent, codeRateOffTarget,
 	codeDialErrors, codeCPUUsPerSuccess, codeLoadNotDrained, codeGateInputsMissing, codeTWOverflow,
-	codeLossGateFailed,
+	codeLossGateFailed, codeAgentResidual, codeAgentImpossible, codeAgentHarmUnlisted, codeGroundTruthMismatch,
+	codeAgentInputsMissing,
 }
 
 func hasCoded(rs []invalidReason, code, cause string) bool {
@@ -98,6 +99,8 @@ func TestReasonCauseTable(t *testing.T) {
 		codeSystemCPU: causeHarness, codeProcessCPU: causeHarness,
 		codeGeneratorCountsDecreased: causeHarness, codeGeneratorCountsInconsistent: causeHarness,
 		codeGateInputsMissing: causeHarness, codeLossGateFailed: causeAgent,
+		codeAgentResidual: causeAgent, codeAgentImpossible: causeAgent, codeAgentHarmUnlisted: causeAgent,
+		codeGroundTruthMismatch: causeAgent, codeAgentInputsMissing: causeAgent,
 	}
 	for code, cause := range want {
 		for _, agent := range []bool{true, false} {

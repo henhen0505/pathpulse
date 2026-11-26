@@ -70,12 +70,13 @@ func TestInputHashes(t *testing.T) {
 	ca := ohrWrite(t, ohrReport(overheadAA, "closed:64", ohrAADeltas, make([]float64, 10)), nil)
 	cal := ohrCal(t, 64)
 	loss := ohrLossDefault(t)
-	v, err := ohrBuildLoss(t, fo, fa, &co, &ca, cal, loss, 3, false)
+	cost := ohrCostDefault(t)
+	v, err := ohrBuildLossCost(t, fo, fa, &co, &ca, cal, loss, cost, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.SchemaVersion != 2 {
-		t.Errorf("verdict schema_version %d, want 2", v.SchemaVersion)
+	if v.SchemaVersion != verdictSchemaVersion {
+		t.Errorf("verdict schema_version %d, want %d", v.SchemaVersion, verdictSchemaVersion)
 	}
 	want := []struct {
 		role string
@@ -87,7 +88,10 @@ func TestInputHashes(t *testing.T) {
 	}{roleCalibration, cal.asOverheadInput()}, struct {
 		role string
 		in   overheadInput
-	}{roleLossRun, loss.asOverheadInput()})
+	}{roleLossRun, loss.asOverheadInput()}, struct {
+		role string
+		in   overheadInput
+	}{roleBPFCost, cost.asOverheadInput()})
 	if len(v.Inputs) != len(want) {
 		t.Fatalf("inputs %+v", v.Inputs)
 	}
@@ -143,6 +147,9 @@ func TestHostBlock(t *testing.T) {
 		"virt accounting":  {h.ConfigVirtCPUAccountingGen, "not set"},
 		"no_hz_full cfg":   {h.ConfigNoHZFull, "not set"},
 		"nohz_full":        {h.NoHZFull, "none"},
+		"preempt rcu":      {h.ConfigPreemptRCU, "y"},
+		"preempt dynamic":  {h.ConfigPreemptDynamic, "y"},
+		"preempt lazy":     {h.ConfigPreemptLazy, "not set"},
 		"bench revision":   {h.BenchRevision, "abc123"},
 		"bench go":         {h.BenchGoVersion, "go1.27.1"},
 		"daemon revision":  {h.DaemonRevision, "abc123"},
@@ -314,7 +321,8 @@ func TestMachineIDShapeIsUnpublishable(t *testing.T) {
 		set := func(r *overheadReport) { r.Provenance.Host.MachineID = c.id }
 		on, aa := ohrFixedPair(t, set, set)
 		loss := ohrLossWith(t, func(r *rateSweepReport) { r.Provenance.Host.MachineID = c.id })
-		v, err := ohrBuildLoss(t, on, aa, nil, nil, nil, loss, 3, false)
+		cost := ohrCostWith(t, func(r *rateSweepReport) { r.Provenance.Host.MachineID = c.id })
+		v, err := ohrBuildLossCost(t, on, aa, nil, nil, nil, loss, cost, 3, false)
 		if err != nil {
 			t.Errorf("%q: %v (a bad shape is unpublishable, not a refusal, when both inputs agree)", c.id, err)
 			continue
@@ -394,7 +402,7 @@ func TestHostCarriesLedgerID(t *testing.T) {
 	}
 	// Without a ledger the id is empty (and the verdict is unpublishable).
 	fo, fa := ohrFixedPair(t, nil, nil)
-	v, err = buildOverheadVerdict(fo, fa, nil, nil, nil, nil, nil, 3, false)
+	v, err = buildOverheadVerdict(fo, fa, nil, nil, nil, nil, nil, nil, 3, false)
 	if err != nil || v.Host.LedgerID != "" {
 		t.Errorf("no ledger: %v host.ledger_id = %q", err, v.Host.LedgerID)
 	}

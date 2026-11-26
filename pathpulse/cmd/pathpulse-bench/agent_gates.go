@@ -1,0 +1,645 @@
+package main
+
+// The agent-gate rule mapper. The claim rule, fixed before any post-fix
+// run, says what each recorded agent measure does to a result:
+//
+//   - Fixed-rate blocks (the claim input) and the loss run keep the full gate:
+//     every zero-gated item must be 0. established_inferred and the stale_*
+//     events are reported; they cannot block on their own, because any
+//     zero-gated item that is nonzero blocks first.
+//   - Every other input (closed load, excluded blocks) blocks on R != 0, any
+//     ground-truth mismatch, any counter the design says cannot move, and any
+//     harm item that is not on the pre-registered list. Counted harm is
+//     reported, never blocking, and is published as a saturation
+//     characterization with per-connection rates.
+//   - Any input whose census is unstable or missing, whose dead-entry join
+//     failed, or whose ground truth is missing has inputs missing: it blocks
+//     as agent_inputs_missing. A gate that cannot see its input does not pass.
+//
+// agentGateReasons is the only place these decisions are made. The block
+// re-gate, the loss run's no_unexplained flag and the verdict's loss section
+// all call it, so they cannot disagree.
+//
+// Reading of "ring drops": BPF ring reservations and outcome_dropped only
+// (started_reserve_failed, retransmit_reserve_failed, outcome_dropped).
+// go_queue_overflow and retransmit recursion misses are not ring drops: they
+// block closed load, and under the fixed rate they are reported and enter the
+// W4 bound.
+
+import (
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+)
+
+// Input kinds the mapper distinguishes.
+const (
+	kindFixedBlock    = "fixed_block"
+	kindClosedBlock   = "closed_block"
+	kindExcludedBlock = "excluded_block"
+	kindLossRun       = "loss_run"
+	kindAgentFree     = "agent_free"
+)
+
+// action is what a measure does to a result in one input kind.
+type action int
+
+const (
+	actBlock   action = iota // nonzero blocks
+	actCounted               // counted harm: reported, never blocks
+	actReport                // reported only
+	actVolume                // a volume or total counter, not a finding
+)
+
+// Stat names the mapper reads beyond accounting.go's.
+const (
+	statStaleReplaced         = "stale_replaced"
+	statStaleReplacedSame     = "stale_replaced_same_socket"
+	statStaleMismatchFexit    = "stale_mismatch_fexit"
+	statStaleMismatchState    = "stale_mismatch_state_change"
+	statStaleMismatchRetrans  = "stale_mismatch_retransmit"
+	statFexitStaleSameSocket  = "fexit_stale_same_socket"
+	statFexitSkipEvidence     = "fexit_skip_evidence"
+	statEstablishedInferred   = "established_inferred"
+	statInsertFailLock        = "insert_fail_lock"
+	statInsertFailOther       = "insert_fail_other"
+	statMetadataMiss          = "metadata_miss"
+	statMetadataMissFexit     = "metadata_miss_fexit"
+	statMetadataMissRetrans   = "metadata_miss_retransmit"
+	statRetransmitReserveFail = "retransmit_reserve_failed"
+	statMetadataDeleteFail    = "metadata_delete_fail"
+	statDeleteContended       = "delete_contended"
+	statEntryRecycled         = "entry_recycled_during_read"
+	statConnectV4Mapped       = "connect_v4mapped_skipped"
+	statRetransmitFailedIgn   = "retransmit_failed_ignored"
+	statCookieZero            = "cookie_zero"
+	statFentryEntered         = "fentry_entered"
+	statListenDiscard         = "listen_discard"
+	statRetransmitEmitted     = "retransmit_emitted"
+
+	// Measures that are not kernel stats.
+	itemDeadUnclaimed   = "dead_unclaimed"
+	itemQueueOverflow   = "go_queue_overflow"
+	itemInternalInconsi = "go_internal_inconsistency"
+	itemRingDrops       = "ring_drops"
+	itemH               = "H"
+	itemR               = "R"
+)
+
+// statRule is one kernel stat's treatment. code is the code a blocking result
+// carries.
+type statRule struct {
+	name          string
+	code          string
+	fixed, closed action
+}
+
+// statRules covers every kernel stat of the agent. A stat the agent has that is
+// not listed is "not on the list" (see unknownStats).
+var statRules = []statRule{
+	// The design says these cannot move.
+	{statMetadataDeleteFail, codeAgentImpossible, actBlock, actBlock},
+	{statDeleteContended, codeAgentImpossible, actBlock, actBlock},
+	{statEntryRecycled, codeAgentImpossible, actBlock, actBlock},
+	{statCookieZero, codeAgentImpossible, actBlock, actBlock},
+	{statFexitStaleSameSocket, codeAgentImpossible, actBlock, actBlock},
+	// Harm that is not on the counted list in a closed input, and zero-gated in
+	// a fixed-rate one.
+	{statFexitSkipEvidence, codeAgentHarmUnlisted, actBlock, actBlock},
+	{statInsertFailLock, codeAgentHarmUnlisted, actBlock, actBlock},
+	{statInsertFailOther, codeAgentHarmUnlisted, actBlock, actBlock},
+	// Counted harm: zero-gated in a fixed-rate input, published in a closed one.
+	{statInsertFailE2big, codeAgentHarmUnlisted, actBlock, actCounted},
+	{statStaleOutcomeLost, codeAgentHarmUnlisted, actBlock, actCounted},
+	// Reported at the fixed rate (it blocks only through the zero-gated items,
+	// which are checked first), counted harm in a closed input.
+	{statEstablishedInferred, codeAgentHarmUnlisted, actReport, actCounted},
+	// Ring drops are read as one figure (itemRingDrops): the loss tolerance
+	// judges it at the fixed rate, and it is counted harm in a closed input.
+	{statStartedReserveFail, "", actVolume, actVolume},
+	{statRetransmitReserveFail, "", actVolume, actVolume},
+	{statOutcomeDropped, "", actVolume, actVolume},
+	// Reported in every input.
+	{statStaleReplaced, codeAgentHarmUnlisted, actReport, actReport},
+	{statStaleReplacedSame, codeAgentHarmUnlisted, actReport, actReport},
+	{statStaleMismatchFexit, codeAgentHarmUnlisted, actReport, actReport},
+	{statStaleMismatchState, codeAgentHarmUnlisted, actReport, actReport},
+	{statStaleMismatchRetrans, codeAgentHarmUnlisted, actReport, actReport},
+	{statMetadataMissFexit, codeAgentHarmUnlisted, actReport, actReport},
+	{statMetadataMissRetrans, codeAgentHarmUnlisted, actReport, actReport},
+	{statConnectV4Mapped, codeAgentHarmUnlisted, actReport, actReport},
+	{statRetransmitFailedIgn, codeAgentHarmUnlisted, actReport, actReport},
+	{statListenDiscard, codeAgentHarmUnlisted, actReport, actReport},
+	// Volume counters and totals whose parts are checked by the sum identities.
+	{statStartedEmitted, "", actVolume, actVolume},
+	{statOutcomeEmitted, "", actVolume, actVolume},
+	{statRetransmitEmitted, "", actVolume, actVolume},
+	{statInsertOK, "", actVolume, actVolume},
+	{statInsertFail, "", actVolume, actVolume},
+	{statMetadataDeleteOK, "", actVolume, actVolume},
+	{statFentryEntered, "", actVolume, actVolume},
+	{statRingReserveFailed, "", actVolume, actVolume},
+	{statMetadataMiss, "", actVolume, actVolume},
+}
+
+// statRuleByName indexes statRules.
+var statRuleByName = func() map[string]statRule {
+	m := make(map[string]statRule, len(statRules))
+	for _, r := range statRules {
+		m[r.name] = r
+	}
+	return m
+}()
+
+// notStatKeyPrefixes lists the /metrics keys under the bpf_ prefix that are not
+// kernel stats: run stats, recursion misses and gauges.
+var notStatKeyPrefixes = []string{"run_time_ns_", "run_cnt_", "recursion_misses_", "occupancy", "stats_enabled"}
+
+// agentLossFields are the loss-record items the mapper reads, shared by an
+// arm's loss record and a loss repeat.
+type agentLossFields struct {
+	PipelineResidual        int64
+	DecodeErrorsDelta       int64
+	RingReadErrorsDelta     int64
+	HookGap                 int64
+	MetadataInsertFailDelta int64
+}
+
+// agentRecord is everything the mapper reads for one agent-on bracket, taken
+// from a block's on arm or from a loss repeat. A nil Loss is a missing record.
+type agentRecord struct {
+	// Accounting is what the report recorded. The mapper recomputes H and R from
+	// the recorded censuses and never trusts it; it only tells an old schema
+	// (no accounting evidence at all) from a new one.
+	Accounting  *exactAccounting
+	CensusPre   *censusRecord
+	CensusPost  *censusRecord
+	DeadJoin    *deadJoinResult
+	MetricsPre  map[string]uint64
+	MetricsPost map[string]uint64
+	Recursion   recursionResult
+	Loss        *agentLossFields
+	// GTCPU is a CPU arm's ground truth, GT a loss run's. Exactly the one that
+	// fits the input kind is read.
+	GTCPU *cpuArmGroundTruth
+	GT    *groundTruthResult
+}
+
+// legacy reports whether the record predates the census: no accounting
+// evidence of any kind.
+func (r agentRecord) legacy() bool {
+	return r.Accounting == nil && r.CensusPre == nil && r.CensusPost == nil
+}
+
+// agentFinding is one reason the mapper blocks.
+type agentFinding struct {
+	Code   string `json:"code"`
+	Item   string `json:"item"`
+	Detail string `json:"detail"`
+}
+
+// agentMeasure is a named count.
+type agentMeasure struct {
+	Item string `json:"item"`
+	N    int64  `json:"n"`
+}
+
+// agentGateResult is the mapper's output for one record.
+type agentGateResult struct {
+	Kind string
+	// Findings are the blocking reasons, in a stable order.
+	Findings []agentFinding
+	// Missing are the inputs that were absent or unusable; they are also in
+	// Findings as one agent_inputs_missing reason.
+	Missing []string
+	// Counted and Reported are the measures that did not block, with values
+	// (zeros included, so a characterization shows what was read).
+	Counted  []agentMeasure
+	Reported []agentMeasure
+	// Measures is every stat delta that was read, by bare name, plus the
+	// non-stat items (dead_unclaimed, go_queue_overflow, ring_drops, ...).
+	Measures map[string]int64
+	// Accounting is H and R recomputed from the recorded censuses (or from the
+	// old schema's /metrics counters).
+	Accounting *exactAccounting
+}
+
+// blocks reports whether any finding blocks.
+func (g agentGateResult) blocks() bool { return len(g.Findings) > 0 }
+
+// findingsByCode groups the findings' details by code, codes in sorted order.
+func (g agentGateResult) findingsByCode() (codes []string, details map[string][]string) {
+	details = map[string][]string{}
+	for _, f := range g.Findings {
+		if _, ok := details[f.Code]; !ok {
+			codes = append(codes, f.Code)
+		}
+		details[f.Code] = append(details[f.Code], f.Item+": "+f.Detail)
+	}
+	sort.Strings(codes)
+	return codes, details
+}
+
+// connections is F, the AF_INET connects the hook saw, the denominator of the
+// per-connection rates; nil when it could not be formed.
+func (g agentGateResult) connections() *int64 {
+	if g.Accounting != nil && g.Accounting.F != nil {
+		f := *g.Accounting.F
+		return &f
+	}
+	return nil
+}
+
+// strictKind is true for the kinds that keep the full gate.
+func strictKind(kind string) bool { return kind == kindFixedBlock || kind == kindLossRun }
+
+// agentGateReasons applies the rule to one record. It never panics on a
+// missing field: an absent gate input is a finding.
+func agentGateReasons(kind string, rec agentRecord) agentGateResult {
+	res := agentGateResult{Kind: kind, Measures: map[string]int64{}}
+	if kind == kindAgentFree {
+		res.Findings = append(res.Findings, agentFinding{codeAgentImpossible, "agent_record", "an agent-free input carries an agent record"})
+		return res
+	}
+	strict := strictKind(kind)
+	legacy := rec.legacy()
+	var missing []string
+	miss := func(format string, args ...any) { missing = append(missing, fmt.Sprintf(format, args...)) }
+	block := func(code, item, format string, args ...any) {
+		res.Findings = append(res.Findings, agentFinding{code, item, fmt.Sprintf(format, args...)})
+	}
+	pick := func(r statRule) action {
+		if strict {
+			return r.fixed
+		}
+		return r.closed
+	}
+
+	// --- Exact accounting: R and H, the census, the sum identities. ---
+	var acc exactAccounting
+	switch {
+	case legacy:
+		if rec.MetricsPre == nil || rec.MetricsPost == nil {
+			acc = exactAccounting{Source: accountingSourceLegacy, Verdict: accountingVerdictNoData, MissingTerms: []string{}, Reason: "no /metrics snapshots"}
+		} else {
+			acc = legacyAccounting(rec.MetricsPre, rec.MetricsPost)
+		}
+	default:
+		acc = censusAccounting(rec.CensusPre, rec.CensusPost)
+		for _, c := range []struct {
+			name string
+			rec  *censusRecord
+		}{{"pre", rec.CensusPre}, {"post", rec.CensusPost}} {
+			if c.rec != nil && c.rec.Status == censusStatusOK && c.rec.StatSumsError != "" {
+				block(codeAgentImpossible, "sum_checks", "census %s: %s", c.name, c.rec.StatSumsError)
+			}
+		}
+	}
+	res.Accounting = &acc
+	sumViolation := slices.ContainsFunc(res.Findings, func(f agentFinding) bool { return f.Item == "sum_checks" })
+	switch acc.Verdict {
+	case accountingVerdictNoData:
+		switch {
+		case legacy && acc.R != nil && len(acc.MissingTerms) > 0:
+			miss("R = 0 but old-schema terms are missing (%s), so exactness is not shown", acc.Label)
+		case sumViolation && strings.Contains(acc.Reason, "sum identity"):
+			// Reported as agent_impossible above; not also "missing".
+		default:
+			miss("exact accounting: %s", acc.Reason)
+		}
+	}
+	if acc.R != nil && *acc.R != 0 {
+		detail := fmt.Sprintf("R=%d", *acc.R)
+		if acc.UpperBound {
+			detail += ", " + acc.Label
+		}
+		block(codeAgentResidual, itemR, "%s", detail)
+	}
+	if acc.H != nil && *acc.H != 0 {
+		block(codeAgentImpossible, itemH, "H=%d: the hook bookkeeping does not balance", *acc.H)
+	}
+	if !legacy {
+		if rec.DeadJoin == nil {
+			miss("dead_join was not recorded")
+		} else if rec.DeadJoin.Status != deadJoinOK {
+			miss("dead_join is %s: %s", rec.DeadJoin.Status, rec.DeadJoin.Reason)
+		} else if rec.DeadJoin.OldTruncated {
+			miss("dead_join saw %d old entries and listed only %d, so dead_unclaimed may be undercounted", rec.DeadJoin.OldTotal, rec.DeadJoin.Joined)
+		} else {
+			res.Measures[itemDeadUnclaimed] = int64(rec.DeadJoin.DeadUnclaimed)
+			if rec.DeadJoin.DeadUnclaimed != 0 {
+				if strict {
+					block(codeAgentHarmUnlisted, itemDeadUnclaimed, "%d dead entries never claimed an outcome", rec.DeadJoin.DeadUnclaimed)
+				}
+			}
+		}
+	}
+
+	// --- Kernel stats. ---
+	stats, statsSource, statsErr := statDeltasFor(rec, acc)
+	if statsErr != "" && !legacy {
+		miss("%s", statsErr)
+	}
+	for k, v := range stats {
+		res.Measures[k] = v
+	}
+	for _, r := range statRules {
+		v, ok := stats[r.name]
+		if !ok {
+			continue
+		}
+		switch a := pick(r); a {
+		case actBlock:
+			if v != 0 {
+				block(r.code, r.name, "%d != 0", v)
+			}
+		case actCounted:
+			res.Counted = append(res.Counted, agentMeasure{r.name, v})
+		case actReport:
+			res.Reported = append(res.Reported, agentMeasure{r.name, v})
+		}
+	}
+	// A stat the agent has and the table does not know is not on the list.
+	for _, name := range unknownStats(rec, statsSource) {
+		v := stats[name]
+		if v == 0 {
+			continue
+		}
+		if strict {
+			res.Reported = append(res.Reported, agentMeasure{name, v})
+		} else {
+			block(codeAgentHarmUnlisted, name, "%d != 0: not on the pre-registered harm list", v)
+		}
+	}
+	// Ring drops as one figure for the characterization and the W4 bound.
+	ring := stats[statStartedReserveFail] + stats[statRetransmitReserveFail] + stats[statOutcomeDropped]
+	res.Measures[itemRingDrops] = ring
+	if _, ok := stats[statOutcomeDropped]; ok {
+		if strict {
+			res.Reported = append(res.Reported, agentMeasure{itemRingDrops, ring})
+		} else {
+			res.Counted = append(res.Counted, agentMeasure{itemRingDrops, ring})
+		}
+	}
+	if v, ok := res.Measures[itemDeadUnclaimed]; ok && !strict {
+		res.Counted = append(res.Counted, agentMeasure{itemDeadUnclaimed, v})
+	}
+
+	// --- Recursion misses (the kernel's, per program). ---
+	rm := rec.Recursion
+	if rm.Available {
+		res.Measures["recursion_misses_connect_entry"] = rm.MissesConnectEntry
+		res.Measures["recursion_misses_connect_exit"] = rm.MissesConnectExit
+		res.Measures["recursion_misses_state_change"] = rm.MissesStateChange
+		res.Measures["recursion_misses_state_change_b"] = rm.MissesStateChangeB
+		res.Measures["recursion_misses_retransmit"] = rm.MissesRetransmit
+		for _, m := range []struct {
+			name string
+			n    int64
+		}{{"connect_entry", rm.MissesConnectEntry}, {"connect_exit", rm.MissesConnectExit}} {
+			if m.n != 0 {
+				block(codeAgentHarmUnlisted, "recursion_misses_"+m.name, "%d != 0: a skipped %s run is not on the counted-harm list", m.n, m.name)
+			}
+		}
+		res.Reported = append(res.Reported,
+			agentMeasure{"recursion_misses_state_change", rm.MissesStateChange},
+			agentMeasure{"recursion_misses_state_change_b", rm.MissesStateChangeB})
+		if strict {
+			res.Reported = append(res.Reported, agentMeasure{"recursion_misses_retransmit", rm.MissesRetransmit})
+		} else if rm.MissesRetransmit != 0 {
+			block(codeAgentHarmUnlisted, "recursion_misses_retransmit", "%d != 0: lost retransmit events block a closed input", rm.MissesRetransmit)
+		}
+	}
+
+	// --- Go-side counters, from /metrics. ---
+	goDelta := func(name string) (int64, bool) {
+		if rec.MetricsPre == nil || rec.MetricsPost == nil {
+			return 0, false
+		}
+		p, okP := rec.MetricsPre[name]
+		q, okQ := rec.MetricsPost[name]
+		if !okP || !okQ {
+			return 0, false
+		}
+		if q < p {
+			miss("%s went down (%d to %d): the daemon restarted", name, p, q)
+			return 0, false
+		}
+		return int64(q - p), true
+	}
+	if v, ok := goDelta("go_queue_overflow"); ok {
+		res.Measures[itemQueueOverflow] = v
+		if strict {
+			res.Reported = append(res.Reported, agentMeasure{itemQueueOverflow, v})
+		} else if v != 0 {
+			block(codeAgentHarmUnlisted, itemQueueOverflow, "%d != 0: an event dropped in the daemon blocks a closed input", v)
+		}
+	} else if !legacy {
+		miss("go_queue_overflow is absent from /metrics")
+	}
+	if v, ok := goDelta("go_internal_inconsistency"); ok {
+		res.Measures[itemInternalInconsi] = v
+		if v != 0 {
+			block(codeAgentImpossible, itemInternalInconsi, "%d != 0: an outcome no hook sequence can produce", v)
+		}
+	} else if !legacy {
+		miss("go_internal_inconsistency is absent from /metrics")
+	}
+
+	// --- The loss record. ---
+	// A missing loss record is the caller's to report (an arm that failed
+	// already says why).
+	if l := rec.Loss; l != nil {
+		if l.PipelineResidual != 0 {
+			block(codeAgentImpossible, "pipeline_residual", "%d != 0", l.PipelineResidual)
+		}
+		if l.DecodeErrorsDelta != 0 {
+			block(codeAgentImpossible, "decode_errors", "%d != 0", l.DecodeErrorsDelta)
+		}
+		if l.RingReadErrorsDelta != 0 {
+			block(codeAgentImpossible, "ring_read_errors", "%d != 0", l.RingReadErrorsDelta)
+		}
+		if l.HookGap > 0 {
+			block(codeAgentHarmUnlisted, "hook_gap", "%d > 0: connects the hook missed with no counter to say why", l.HookGap)
+		}
+		// An old schema cannot split insert failures, so any failure blocks.
+		if legacy && l.MetadataInsertFailDelta != 0 {
+			block(codeAgentHarmUnlisted, "metadata_insert_fail", "%d != 0: the old schema cannot tell a capacity failure from another", l.MetadataInsertFailDelta)
+		}
+	}
+
+	// --- Ground truth. ---
+	groundTruthFindings(kind, rec, legacy, &res, miss)
+
+	if len(missing) > 0 {
+		res.Missing = missing
+		res.Findings = append(res.Findings, agentFinding{codeAgentInputsMissing, "inputs", strings.Join(missing, "; ")})
+	}
+	sort.SliceStable(res.Counted, func(i, j int) bool { return res.Counted[i].Item < res.Counted[j].Item })
+	sort.SliceStable(res.Reported, func(i, j int) bool { return res.Reported[i].Item < res.Reported[j].Item })
+	return res
+}
+
+// groundTruthFindings applies the ground-truth result that fits the kind: a
+// loss run's stream join, or a CPU arm's window check. A mismatch blocks in
+// every kind; a missing result is missing inputs. An old schema carries none,
+// and says so through its missing accounting terms.
+func groundTruthFindings(kind string, rec agentRecord, legacy bool, res *agentGateResult, miss func(string, ...any)) {
+	if kind == kindLossRun {
+		g := rec.GT
+		switch {
+		case g == nil:
+			if !legacy {
+				miss("ground_truth was not recorded for the loss run")
+			}
+		case g.Diagnostic:
+			miss("ground_truth is a diagnostic result (it tolerates absent loss counters), never a claim input")
+		default:
+			switch g.Status {
+			case gtPass:
+			case gtFail:
+				res.Findings = append(res.Findings, agentFinding{codeGroundTruthMismatch, "ground_truth",
+					fmt.Sprintf("failed: %s (misattributed %d, misclassified %d, one-to-one %d, completeness shortfall %d against %d counted)",
+						strings.Join(g.Failures, ", "), g.Misattributed, g.Misclassified, g.OneToOneViolations, g.Completeness.Shortfall, g.Completeness.CountedLosses)})
+			default:
+				miss("ground_truth is %s: %s", g.Status, strings.Join(g.InputsMissing, ","))
+			}
+		}
+		return
+	}
+	g := rec.GTCPU
+	switch {
+	case g == nil:
+		if !legacy {
+			miss("ground_truth_cpu was not recorded for the arm")
+		}
+	case g.Status == gtPass:
+	case g.Status == gtFail:
+		failures := "failed"
+		if g.Check != nil && len(g.Check.Failures) > 0 {
+			failures = strings.Join(g.Check.Failures, ", ")
+		}
+		res.Findings = append(res.Findings, agentFinding{codeGroundTruthMismatch, "ground_truth_cpu", failures})
+	default:
+		why := strings.Join(g.InputsMissing, ",")
+		if g.Status == gtNotApplicable {
+			why = "the on arm's record says not_applicable"
+		}
+		miss("ground_truth_cpu is %s: %s", g.Status, why)
+	}
+}
+
+// statDeltasFor returns the kernel stats' deltas over the bracket. The two
+// censuses' validated counters are the source when both are usable (the same
+// snapshots H and R read); otherwise /metrics (keys prefixed bpf_). source is
+// "census" or "metrics". errText says why no stat could be read, for a new
+// schema.
+func statDeltasFor(rec agentRecord, acc exactAccounting) (map[string]int64, string, string) {
+	if rec.CensusPre != nil && rec.CensusPost != nil && rec.CensusPre.unusableReason() == "" && rec.CensusPost.unusableReason() == "" {
+		out := map[string]int64{}
+		for name, p := range rec.CensusPre.Counters {
+			q, ok := rec.CensusPost.Counters[name]
+			if !ok {
+				continue
+			}
+			if q < p {
+				return out, "census", fmt.Sprintf("census counter %s went down (%d to %d)", name, p, q)
+			}
+			out[name] = int64(q - p)
+		}
+		var absent []string
+		for _, r := range statRules {
+			if _, ok := out[r.name]; !ok {
+				absent = append(absent, r.name)
+			}
+		}
+		if len(absent) > 0 {
+			sort.Strings(absent)
+			return out, "census", fmt.Sprintf("the census counters lack %s", strings.Join(absent, ", "))
+		}
+		return out, "census", ""
+	}
+	out := map[string]int64{}
+	if rec.MetricsPre == nil || rec.MetricsPost == nil {
+		return out, "metrics", "no /metrics snapshots and no usable census"
+	}
+	for key, p := range rec.MetricsPre {
+		name, ok := strings.CutPrefix(key, metricsStatPrefix)
+		if !ok || isNonStatKey(name) {
+			continue
+		}
+		q, ok := rec.MetricsPost[key]
+		if !ok || q < p {
+			continue
+		}
+		out[name] = int64(q - p)
+	}
+	return out, "metrics", ""
+}
+
+func isNonStatKey(name string) bool {
+	for _, p := range notStatKeyPrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// unknownStats lists the stat names the record carries that statRules does not
+// know, sorted. The old schema's stats are all known.
+func unknownStats(rec agentRecord, source string) []string {
+	var src map[string]uint64
+	prefix := ""
+	if source == "census" {
+		src = rec.CensusPost.Counters
+	} else {
+		src, prefix = rec.MetricsPost, metricsStatPrefix
+	}
+	var out []string
+	for key := range src {
+		name, ok := strings.CutPrefix(key, prefix)
+		if !ok || (prefix != "" && isNonStatKey(name)) {
+			continue
+		}
+		if _, known := statRuleByName[name]; !known {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// agentLossFor reads the mapper's loss fields from an arm's loss record.
+func agentLossFor(l *armLoss) *agentLossFields {
+	if l == nil {
+		return nil
+	}
+	return &agentLossFields{
+		PipelineResidual: l.PipelineResidual, DecodeErrorsDelta: l.DecodeErrorsDelta,
+		RingReadErrorsDelta: l.RingReadErrorsDelta, HookGap: l.HookGap, MetadataInsertFailDelta: l.MetadataInsertFailDelta,
+	}
+}
+
+// agentRecordForArm is the mapper's input for an on arm.
+func agentRecordForArm(g *onArmResult, gt *cpuArmGroundTruth) agentRecord {
+	return agentRecord{
+		Accounting: g.Accounting, CensusPre: g.CensusPre, CensusPost: g.CensusPost, DeadJoin: g.DeadJoin,
+		MetricsPre: g.MetricsPre, MetricsPost: g.MetricsPost, Recursion: g.Recursion,
+		Loss: agentLossFor(g.Loss), GTCPU: gt,
+	}
+}
+
+// agentRecordForRepeat is the mapper's input for a loss run repeat.
+func agentRecordForRepeat(r runResult) agentRecord {
+	return agentRecord{
+		Accounting: r.Accounting, CensusPre: r.CensusPre, CensusPost: r.CensusPost, DeadJoin: r.DeadJoin,
+		MetricsPre: r.MetricsOuterPre, MetricsPost: r.MetricsOuterPost, Recursion: r.recursionResult,
+		Loss: &agentLossFields{
+			PipelineResidual: r.PipelineResidual, DecodeErrorsDelta: r.DecodeErrorsDelta,
+			RingReadErrorsDelta: r.RingReadErrorsDelta, HookGap: r.HookGap, MetadataInsertFailDelta: r.MetadataInsertFailDelta,
+		},
+		GT: r.GroundTruth,
+	}
+}

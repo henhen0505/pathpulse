@@ -212,27 +212,27 @@ func TestEvaluateSignFlipGate(t *testing.T) {
 	if code != verdictNoDiff || !(heavy.CIHigh < 3) {
 		t.Fatalf("fixture: t says %s, upper %v", code, heavy.CIHigh)
 	}
-	sf, reason := evaluateSignFlip(code, heavy, 0, 3, 1)
+	sf, reason := evaluateSignFlip(code, heavy, 0, 0, 3, 1)
 	if !sf.GateApplied || !strings.HasPrefix(reason, reasonSignFlip+": t says within budget (adjusted bound 2.6") ||
 		!strings.Contains(reason, "sign-flip adjusted upper bound 3.1") {
 		t.Errorf("heavy outlier: %+v %q", sf, reason)
 	}
 	// The rate adjustment is added to the sign-flip bound too.
-	sf, reason = evaluateSignFlip(code, heavy, 0.5, 4, 1)
+	sf, reason = evaluateSignFlip(code, heavy, 0.5, 0, 4, 1)
 	if reason != "" || !near(sf.AdjustedHigh, sf.High+0.5, 1e-12) {
 		t.Errorf("adjusted: %+v %q", sf, reason)
 	}
 	// Equal to the budget is not below it.
-	sf, reason = evaluateSignFlip(verdictWithin, heavy, 0, sf.High, 1)
+	sf, reason = evaluateSignFlip(verdictWithin, heavy, 0, 0, sf.High, 1)
 	if reason == "" {
 		t.Errorf("adjusted bound at the budget must fail: %+v", sf)
 	}
 	// Too few blocks: favorable fails closed, unfavorable only records the error.
 	few := stats([]float64{0.5, 0.6, 0.4, 0.5})
-	if sf, reason = evaluateSignFlip(verdictWithin, few, 0, 3, 1); !strings.HasPrefix(reason, reasonSignFlipNA+":") || sf.Error == "" {
+	if sf, reason = evaluateSignFlip(verdictWithin, few, 0, 0, 3, 1); !strings.HasPrefix(reason, reasonSignFlipNA+":") || sf.Error == "" {
 		t.Errorf("n=4 favorable: %+v %q", sf, reason)
 	}
-	if sf, reason = evaluateSignFlip(verdictInconclusive, few, 0, 3, 1); reason != "" || sf.Error == "" || sf.GateApplied {
+	if sf, reason = evaluateSignFlip(verdictInconclusive, few, 0, 0, 3, 1); reason != "" || sf.Error == "" || sf.GateApplied {
 		t.Errorf("n=4 unfavorable: %+v %q", sf, reason)
 	}
 }
@@ -275,7 +275,7 @@ func TestSignFlipNoteOnUnfavorableDisagreement(t *testing.T) {
 	// t straddles the budget (inconclusive) while the sign-flip adjusted bound is
 	// below it: recorded as a note, never as a reason.
 	s := pairedStats{N: 8, Mean: 2, CILow: 1, CIHigh: 3.2, Differences: sfHand}
-	sf, reason := evaluateSignFlip(verdictInconclusive, s, 0, 3, 1)
+	sf, reason := evaluateSignFlip(verdictInconclusive, s, 0, 0, 3, 1)
 	if reason != "" || sf.GateApplied || sf.Note == "" {
 		t.Errorf("%+v %q", sf, reason)
 	}

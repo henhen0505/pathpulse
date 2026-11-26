@@ -207,6 +207,7 @@ func hostDiffs(a, b verdictHost) []string {
 		h.BootID, h.MachineID, h.InstanceID, h.LedgerID = "", "", "", ""
 		h.KernelRelease, h.PreemptMode = "", ""
 		h.ConfigHZ, h.ConfigIRQTimeAccounting, h.ConfigVirtCPUAccountingGen, h.ConfigNoHZFull, h.NoHZFull = "", "", "", "", ""
+		h.ConfigPreemptRCU, h.ConfigPreemptDynamic, h.ConfigPreemptLazy = "", "", ""
 		h.Fixed.Seed, h.Fixed.SeedSource = 0, ""
 		if h.Closed != nil {
 			c := *h.Closed
@@ -273,6 +274,9 @@ func withinSetupDiffs(a, b verdictHost) []string {
 		{"config_irq_time_accounting", a.ConfigIRQTimeAccounting, b.ConfigIRQTimeAccounting},
 		{"config_virt_cpu_accounting_gen", a.ConfigVirtCPUAccountingGen, b.ConfigVirtCPUAccountingGen},
 		{"config_no_hz_full", a.ConfigNoHZFull, b.ConfigNoHZFull},
+		{"config_preempt_rcu", a.ConfigPreemptRCU, b.ConfigPreemptRCU},
+		{"config_preempt_dynamic", a.ConfigPreemptDynamic, b.ConfigPreemptDynamic},
+		{"config_preempt_lazy", a.ConfigPreemptLazy, b.ConfigPreemptLazy},
 		{"nohz_full", a.NoHZFull, b.NoHZFull},
 	} {
 		if f.x != f.y {
@@ -366,9 +370,9 @@ func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []
 			}
 		}
 		c := v.CPUDelta
-		if c.CIHigh == nil || c.RateShortfallAdjustmentPct == nil || c.AdjustedCIHigh == nil || c.AAPrecision == nil {
-			r.add("%s: cpu_delta_at_fixed_load.ci_high, rate_shortfall_adjustment_pct, adjusted_ci_high or aa_precision is missing", in.Path)
-		} else if !isFinite(*c.CIHigh) || !isFinite(*c.RateShortfallAdjustmentPct) || !isFinite(*c.AdjustedCIHigh) || !isFinite(c.OnOff.Headline.Stats.Mean) ||
+		if c.CIHigh == nil || c.RateShortfallAdjustmentPct == nil || c.W4BoundPct == nil || c.AdjustedCIHigh == nil || c.AAPrecision == nil {
+			r.add("%s: cpu_delta_at_fixed_load.ci_high, rate_shortfall_adjustment_pct, w4_bound_pct, adjusted_ci_high or aa_precision is missing", in.Path)
+		} else if !isFinite(*c.CIHigh) || !isFinite(*c.RateShortfallAdjustmentPct) || !isFinite(*c.W4BoundPct) || !isFinite(*c.AdjustedCIHigh) || !isFinite(c.OnOff.Headline.Stats.Mean) ||
 			!isFinite(c.OnOff.Headline.Stats.CILow) || !isFinite(c.OnOff.Headline.Stats.CIHigh) || !isFinite(c.AAPrecision.HalfWidth) {
 			r.add("%s: a CPU headline value is not finite", in.Path)
 		} else {
@@ -378,8 +382,11 @@ func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []
 			if *c.RateShortfallAdjustmentPct < 0 {
 				r.add("%s: rate_shortfall_adjustment_pct %v is negative; the adjustment can only raise the bound", in.Path, *c.RateShortfallAdjustmentPct)
 			}
-			if want := *c.CIHigh + *c.RateShortfallAdjustmentPct; !(math.Abs(*c.AdjustedCIHigh-want) <= adjustedBoundTolerance) {
-				r.add("%s: adjusted_ci_high %v is not ci_high %v plus rate_shortfall_adjustment_pct %v (%v)", in.Path, *c.AdjustedCIHigh, *c.CIHigh, *c.RateShortfallAdjustmentPct, want)
+			if *c.W4BoundPct < 0 {
+				r.add("%s: w4_bound_pct %v is negative; the bound can only raise the upper bound", in.Path, *c.W4BoundPct)
+			}
+			if want := *c.CIHigh + *c.RateShortfallAdjustmentPct + *c.W4BoundPct; !(math.Abs(*c.AdjustedCIHigh-want) <= adjustedBoundTolerance) {
+				r.add("%s: adjusted_ci_high %v is not ci_high %v plus rate_shortfall_adjustment_pct %v plus w4_bound_pct %v (%v)", in.Path, *c.AdjustedCIHigh, *c.CIHigh, *c.RateShortfallAdjustmentPct, *c.W4BoundPct, want)
 			}
 			if !(math.Abs(*c.CIHigh-c.OnOff.Headline.Stats.CIHigh) <= adjustedBoundTolerance) {
 				r.add("%s: ci_high %v differs from the on-off headline's ci95_high %v", in.Path, *c.CIHigh, c.OnOff.Headline.Stats.CIHigh)
@@ -600,6 +607,7 @@ type instanceRow struct {
 	CILow                      float64 `json:"ci95_low"`
 	CIHigh                     float64 `json:"ci95_high"`
 	RateShortfallAdjustmentPct float64 `json:"rate_shortfall_adjustment_pct"`
+	W4BoundPct                 float64 `json:"w4_bound_pct"`
 	AdjustedCIHigh             float64 `json:"adjusted_ci_high"`
 	VerdictCode                string  `json:"verdict_code"`
 	AAHalfWidth                float64 `json:"aa_half_width"`
@@ -769,10 +777,12 @@ type setupSummary struct {
 	// SecondaryMeanRateAdjustmentPct is the mean over the instances of their rate
 	// shortfall adjustment: the secondary estimate is not rate-adjusted, so this
 	// is how much the headline bounds moved up from the raw intervals.
-	SecondaryMeanRateAdjustmentPct float64          `json:"secondary_mean_rate_shortfall_adjustment_pct"`
-	Throughput                     *setupThroughput `json:"throughput_at_saturation,omitempty"`
-	Memory                         setupMemory      `json:"memory"`
-	Loss                           []lossRow        `json:"loss_at_fixed_load"`
+	SecondaryMeanRateAdjustmentPct float64 `json:"secondary_mean_rate_shortfall_adjustment_pct"`
+	// SecondaryMeanW4BoundPct is the same mean of the instances' W4 bounds.
+	SecondaryMeanW4BoundPct float64          `json:"secondary_mean_w4_bound_pct"`
+	Throughput              *setupThroughput `json:"throughput_at_saturation,omitempty"`
+	Memory                  setupMemory      `json:"memory"`
+	Loss                    []lossRow        `json:"loss_at_fixed_load"`
 }
 
 // replacedRecord is one replaced instance and what its evidence contributes.
@@ -886,7 +896,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64, replaced []r
 	h := g[0].V.Host
 	ss := setupSummary{Label: label, KernelRelease: h.KernelRelease, PreemptMode: h.PreemptMode, Loss: []lossRow{}}
 	var lowers, means []float64
-	var adjSum float64
+	var adjSum, w4Sum float64
 	var carriedCPUs []carriedCPU
 	for _, rr := range replaced {
 		if rr.Carried != nil && rr.Carried.CPU != nil {
@@ -899,7 +909,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64, replaced []r
 		st := c.OnOff.Headline.Stats
 		row := instanceRow{
 			InstanceID: in.V.Host.InstanceID, VerdictFile: in.Path, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh,
-			RateShortfallAdjustmentPct: *c.RateShortfallAdjustmentPct, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh,
+			RateShortfallAdjustmentPct: *c.RateShortfallAdjustmentPct, W4BoundPct: *c.W4BoundPct, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh,
 			VerdictCode: c.VerdictCode, AAHalfWidth: c.AAPrecision.HalfWidth, Status: rowStatusPublishable,
 		}
 		if codes, ok := cpuUnconfirmedCodes(in.V, budget); ok {
@@ -909,6 +919,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64, replaced []r
 		ss.Instances = append(ss.Instances, row)
 		lowers = append(lowers, st.CILow)
 		adjSum += *c.RateShortfallAdjustmentPct
+		w4Sum += *c.W4BoundPct
 		means = append(means, st.Mean)
 	}
 	ss.Headline = intersectionUnion(ss.Instances, lowers, carriedCPUs, budget)
@@ -919,6 +930,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64, replaced []r
 		}
 		ss.Secondary = &sec
 		ss.SecondaryMeanRateAdjustmentPct = adjSum / float64(len(g))
+		ss.SecondaryMeanW4BoundPct = w4Sum / float64(len(g))
 	} else {
 		ss.SecondaryOmittedReason = fmt.Sprintf("instance(s) %s are cpu_unconfirmed, so their CPU results are not estimates of the agent's cost", strings.Join(unconfirmed, ", "))
 	}
@@ -1009,7 +1021,7 @@ func (s overheadSummary) summary() string {
 		if e := ss.Secondary; e != nil {
 			p("  CPU random-effects estimate (%s): mean %+.4f, SD %.4f, SE %.4f, 95%% CI %+.4f to %+.4f (t %.4f, df %d, k %d)\n",
 				e.Label, e.Mean, e.SD, e.SE, e.CILow, e.CIHigh, e.TCrit, e.DF, e.K)
-			p("    not rate-adjusted: the instances' mean rate shortfall adjustment is %.4f (the headline bounds include it)\n", ss.SecondaryMeanRateAdjustmentPct)
+			p("    not rate-adjusted: the instances' mean rate shortfall adjustment is %.4f (the headline bounds include it) and the mean W4 bound is %.4f (included too)\n", ss.SecondaryMeanRateAdjustmentPct, ss.SecondaryMeanW4BoundPct)
 		} else {
 			p("  CPU random-effects estimate omitted: %s\n", ss.SecondaryOmittedReason)
 		}

@@ -186,10 +186,13 @@ func bisectEdge(p func(float64) float64, inside, outside float64) float64 {
 // High plus the rate shortfall adjustment, the bound the gate compares with the
 // budget. GateApplied is set when the t verdict is favorable.
 type signFlipCI struct {
-	Method       string  `json:"method"`
-	Draws        int     `json:"draws,omitempty"`
-	Low          float64 `json:"low"`
-	High         float64 `json:"high"`
+	Method string  `json:"method"`
+	Draws  int     `json:"draws,omitempty"`
+	Low    float64 `json:"low"`
+	High   float64 `json:"high"`
+	// W4Pct is the W4 bound, a separate term: AdjustedHigh = High + the rate
+	// shortfall adjustment + W4Pct.
+	W4Pct        float64 `json:"w4_bound_pct"`
 	AdjustedHigh float64 `json:"adjusted_high"`
 	GateApplied  bool    `json:"gate_applied"`
 	Error        string  `json:"error,omitempty"`
@@ -214,8 +217,8 @@ func (s signFlipCI) MarshalJSON() ([]byte, error) {
 // evaluateSignFlip computes the cross-check for the CPU headline and the
 // unpublishable reason it raises, if any. The gate applies only to a favorable
 // t verdict; for any other verdict a disagreement about the budget is a note.
-func evaluateSignFlip(code string, s pairedStats, adj, budget float64, seed uint64) (*signFlipCI, string) {
-	tAdjHigh := s.CIHigh + adj
+func evaluateSignFlip(code string, s pairedStats, adj, w4, budget float64, seed uint64) (*signFlipCI, string) {
+	tAdjHigh := s.CIHigh + adj + w4
 	favorable := favorableCPU(code, tAdjHigh, budget)
 	b, err := signFlipInterval(s.Differences, seed)
 	if err != nil {
@@ -225,7 +228,7 @@ func evaluateSignFlip(code string, s pairedStats, adj, budget float64, seed uint
 		}
 		return sf, ""
 	}
-	sf := &signFlipCI{Method: b.Method, Draws: b.Draws, Low: b.Low, High: b.High, AdjustedHigh: b.High + adj, GateApplied: favorable}
+	sf := &signFlipCI{Method: b.Method, Draws: b.Draws, Low: b.Low, High: b.High, W4Pct: w4, AdjustedHigh: b.High + adj + w4, GateApplied: favorable}
 	if favorable {
 		if !(sf.AdjustedHigh < budget) {
 			return sf, fmt.Sprintf("%s: t says within budget (adjusted bound %.4f), sign-flip adjusted upper bound %.4f", reasonSignFlip, tAdjHigh, sf.AdjustedHigh)

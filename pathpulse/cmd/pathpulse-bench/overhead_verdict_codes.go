@@ -86,6 +86,13 @@ var verdictReasons = map[string]reasonInfo{
 	codeLossGateFailed:      {classAgentResult, false},
 	codeMemoryRecordMissing: {classAgentResult, false},
 	codeOnArmGateFailed:     {classAgentResult, false},
+	// The agent rule mapper's codes: block reasons of an on arm and the loss
+	// section's reasons (agent_gates.go).
+	codeAgentResidual:       {classAgentResult, false},
+	codeAgentImpossible:     {classAgentResult, false},
+	codeAgentHarmUnlisted:   {classAgentResult, false},
+	codeGroundTruthMismatch: {classAgentResult, false},
+	codeAgentInputsMissing:  {classAgentResult, false},
 
 	// E: a verdict that does not have these is possible without any new result.
 	codeTooFewValidBlocks:        {classE, false},
@@ -107,6 +114,8 @@ var verdictReasons = map[string]reasonInfo{
 	codeCalibrationOrder:         {classProtocol, false},
 	codeRoleNotReported:          {classProtocol, false},
 	codeCalibrationMissing:       {classProtocol, false},
+	codeW4CalibrationMissing:     {classProtocol, false},
+	codeW4CalibrationInvalid:     {classProtocol, false},
 	codeClosedWNotCalibrated:     {classProtocol, false},
 	codeSeedExplicit:             {classProtocol, false},
 	codeSeedMethodMismatch:       {classProtocol, false},
@@ -123,7 +132,7 @@ var verdictReasons = map[string]reasonInfo{
 // reasonRoles are the roles a reason may carry.
 var reasonRoles = map[string]bool{
 	roleFixedOnOff: true, roleFixedAA: true, roleClosedOnOff: true, roleClosedAA: true,
-	roleCalibration: true, roleLossRun: true, roleVerdict: true,
+	roleCalibration: true, roleLossRun: true, roleBPFCost: true, roleVerdict: true,
 }
 
 // parseReasonCode returns the code of a "<code>: <detail>" reason, or "" and

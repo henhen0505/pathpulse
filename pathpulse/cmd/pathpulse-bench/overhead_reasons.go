@@ -54,6 +54,22 @@ const (
 	// codeGateInputsMissing marks an arm that recorded no reason yet lacks a
 	// field a block gate needs, so the gate could not be applied.
 	codeGateInputsMissing = "gate_inputs_missing"
+
+	// The agent rule mapper's codes (agent_gates.go). Each is also a registered
+	// verdict reason of class agent_result.
+	//
+	// codeAgentResidual is R != 0: the exact conservation identity failed.
+	codeAgentResidual = "agent_residual"
+	// codeAgentImpossible is a counter or identity the design says cannot move.
+	codeAgentImpossible = "agent_impossible"
+	// codeAgentHarmUnlisted is a harm item that is not allowed in this input
+	// kind: not on the pre-registered counted-harm list, or zero-gated in a
+	// fixed-rate input.
+	codeAgentHarmUnlisted = "agent_harm_unlisted"
+	// codeGroundTruthMismatch is a generator ground-truth check that failed.
+	codeGroundTruthMismatch = "ground_truth_mismatch"
+	// codeAgentInputsMissing is a gate input that is absent or unusable.
+	codeAgentInputsMissing = "agent_inputs_missing"
 )
 
 // fixedReasonCauses maps each code whose cause does not depend on the arm.
@@ -81,6 +97,11 @@ var fixedReasonCauses = map[string]string{
 	codeTreatmentCheckFailed:        causeAgent,
 	codeLossCompute:                 causeAgent,
 	codeLossGateFailed:              causeAgent,
+	codeAgentResidual:               causeAgent,
+	codeAgentImpossible:             causeAgent,
+	codeAgentHarmUnlisted:           causeAgent,
+	codeGroundTruthMismatch:         causeAgent,
+	codeAgentInputsMissing:          causeAgent,
 	codeSystemCPU:                   causeHarness,
 	codeGateInputsMissing:           causeHarness,
 	codeProcessCPU:                  causeHarness,

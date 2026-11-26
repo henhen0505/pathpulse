@@ -24,8 +24,10 @@ import (
 )
 
 // verdictSchemaVersion is the schema of the verdict JSON. Version 2 adds
-// inputs[] and the host block.
-const verdictSchemaVersion = 2
+// inputs[] and the host block. Version 3 adds the W4 bound (w4_bound_pct and
+// w4 on the CPU headline, w4_bound_pct on the crossover and sign-flip checks),
+// the agent's counted harm, and the preempt kernel config on the host block.
+const verdictSchemaVersion = 3
 
 // minPublishBlocks is the fewest valid on-off blocks a publishable result
 // may rest on.
@@ -130,10 +132,15 @@ type headlineResult struct {
 	// CIHigh, RateShortfallAdjustmentPct and AdjustedCIHigh are set for the CPU
 	// headline: the raw upper bound, the mean on-arm rate shortfall's CPU bias,
 	// and their sum, the bound the budget decision uses.
-	CIHigh                     *float64         `json:"ci_high,omitempty"`
-	RateShortfallAdjustmentPct *float64         `json:"rate_shortfall_adjustment_pct,omitempty"`
-	AdjustedCIHigh             *float64         `json:"adjusted_ci_high,omitempty"`
-	PacerDiagnostic            *pacerDiagnostic `json:"pacer_histogram_diagnostic,omitempty"`
+	CIHigh                     *float64 `json:"ci_high,omitempty"`
+	RateShortfallAdjustmentPct *float64 `json:"rate_shortfall_adjustment_pct,omitempty"`
+	// W4BoundPct is the priced work the agent left undone (overhead_report_w4.go),
+	// a separate term: AdjustedCIHigh = CIHigh + RateShortfallAdjustmentPct +
+	// W4BoundPct.
+	W4BoundPct      *float64         `json:"w4_bound_pct,omitempty"`
+	W4              *w4Result        `json:"w4,omitempty"`
+	AdjustedCIHigh  *float64         `json:"adjusted_ci_high,omitempty"`
+	PacerDiagnostic *pacerDiagnostic `json:"pacer_histogram_diagnostic,omitempty"`
 	// SignFlipCI is the distribution-free cross-check on the t bound (CPU only).
 	SignFlipCI *signFlipCI `json:"signflip_ci,omitempty"`
 	// CrossoverCI is the period-adjusted 2x2 crossover cross-check (CPU only).
@@ -173,7 +180,7 @@ func favorableCPU(code string, adjHigh, budget float64) bool {
 // anomaly, the system-below-agent, sign-flip and crossover cross-checks). aa is
 // nil when there is no A/A to judge the precision against. The verdict and the
 // summary's report-derived carry both use it, so they cannot differ.
-func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, budget float64, raw []byte) (headlineResult, reasonList, error) {
+func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, w4 w4Result, budget float64, raw []byte) (headlineResult, reasonList, error) {
 	cpu := headlineResult{
 		Name: fmt.Sprintf("CPU delta at %s (fixed load)", on.Load), Unit: "% of one CPU, agent-on minus agent-off, system-wide",
 		Load: on.Load, BudgetPct: &budget, OnOff: on,
@@ -182,20 +189,34 @@ func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, bu
 		cpu.AA = *aa
 	}
 	cpu.RateShortfallAdjustmentPct = &rate.ShortfallPct
+	w4Pct := w4.BoundPct
+	cpu.W4BoundPct, cpu.W4 = &w4Pct, &w4
 	cpu.PacerDiagnostic = &rate.Pacer
 	var extra reasonList
+	switch w4.Status {
+	case w4NoInputs:
+		extra.add(roleFixedOnOff, w4.reason())
+	default:
+		extra.add(roleBPFCost, w4.reason())
+	}
+	// Every decision bound is the t or crossover or sign-flip upper bound plus
+	// the rate shortfall adjustment plus the W4 bound, as three separate terms.
+	adj := rate.ShortfallPct + w4.BoundPct
 	if !on.hasStats() {
 		cpu.VerdictCode = verdictInsufficient
 		cpu.VerdictText = "no verdict: " + on.StatsUnavailable
 		return cpu, extra, nil
 	}
-	tAdjHigh := on.Headline.Stats.CIHigh + rate.ShortfallPct
+	tAdjHigh := on.Headline.Stats.CIHigh + adj
 	xo, err := crossoverFor(on.Pairs, rate)
 	if err != nil {
 		return headlineResult{}, reasonList{}, err
 	}
+	if err := xo.addW4(w4); err != nil {
+		return headlineResult{}, reasonList{}, err
+	}
 	quoted := quotedAdjustedHigh(tAdjHigh, &xo)
-	cpu.VerdictCode, cpu.VerdictText = cpuVerdictQuoted(on.Headline.Stats, rate.ShortfallPct, budget, quoted)
+	cpu.VerdictCode, cpu.VerdictText = cpuVerdictQuoted(on.Headline.Stats, adj, budget, quoted)
 	rawHigh := on.Headline.Stats.CIHigh
 	adjHigh := tAdjHigh
 	cpu.CIHigh, cpu.AdjustedCIHigh, cpu.QuotedAdjustedHigh = &rawHigh, &adjHigh, &quoted
@@ -210,7 +231,7 @@ func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, bu
 		extra.add(roleFixedOnOff, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
 	}
 	sum := sha256.Sum256(raw)
-	sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, budget, binary.BigEndian.Uint64(sum[:8]))
+	sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, w4.BoundPct, budget, binary.BigEndian.Uint64(sum[:8]))
 	cpu.SignFlipCI = sf
 	xoReason := xo.applyGate(cpu.VerdictCode, on.Headline.Stats, adjHigh, budget)
 	cpu.CrossoverCI = &xo
@@ -276,15 +297,19 @@ type overheadVerdict struct {
 	// AnalyzerBinary is the build of the overhead-report that wrote this verdict.
 	AnalyzerBinary binaryInfo `json:"analyzer_binary"`
 	// Calibration is the recomputed closed-W recommendation; set with closed reports.
-	Calibration   *calibrationVerdict `json:"calibration,omitempty"`
-	Memory        memoryVerdict       `json:"memory"`
-	Loss          lossAtFixedLoad     `json:"loss_at_fixed_load"`
-	AllowDirty    bool                `json:"allow_dirty"`
-	DirtyFindings []string            `json:"dirty_findings_waived"`
-	BudgetPct     float64             `json:"budget_pct"`
-	Methods       statsMethods        `json:"statistics"`
-	CPUDelta      headlineResult      `json:"cpu_delta_at_fixed_load"`
-	Throughput    *headlineResult     `json:"throughput_delta_at_saturation,omitempty"`
+	Calibration *calibrationVerdict `json:"calibration,omitempty"`
+	Memory      memoryVerdict       `json:"memory"`
+	// AgentHarm is the agent's counted harm and reported events for every on arm
+	// of every on-off input and every loss repeat, with per-connection rates: the
+	// saturation characterization the claim rule requires in the same document.
+	AgentHarm     []agentHarmRow  `json:"agent_counted_harm"`
+	Loss          lossAtFixedLoad `json:"loss_at_fixed_load"`
+	AllowDirty    bool            `json:"allow_dirty"`
+	DirtyFindings []string        `json:"dirty_findings_waived"`
+	BudgetPct     float64         `json:"budget_pct"`
+	Methods       statsMethods    `json:"statistics"`
+	CPUDelta      headlineResult  `json:"cpu_delta_at_fixed_load"`
+	Throughput    *headlineResult `json:"throughput_delta_at_saturation,omitempty"`
 }
 
 // gateReasons lists why a headline is not publishable, given the on-off and
@@ -340,8 +365,9 @@ func checkPair(onoff, aa overheadInput, kind string) error {
 // are both nil or both set. cal is the calibrate report; closed reports without
 // one are unpublishable, and one without closed reports is refused. loss is the
 // observer-on rate-sweep and led the run ledger; without either the result is
-// unpublishable.
-func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, cal *calibrationInput, loss *lossRunInput, led *ledgerInput, budget float64, allowDirty bool) (overheadVerdict, error) {
+// unpublishable. cost is the bpf_stats_enabled rate-sweep that prices the W4
+// bound; without it the CPU result is unpublishable.
+func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, cal *calibrationInput, loss *lossRunInput, cost *bpfCostInput, led *ledgerInput, budget float64, allowDirty bool) (overheadVerdict, error) {
 	if math.IsNaN(budget) || math.IsInf(budget, 0) || budget <= 0 {
 		return overheadVerdict{}, fmt.Errorf("--budget-pct %v must be positive", budget)
 	}
@@ -397,6 +423,11 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	if loss != nil {
 		all = append(slices.Clone(all), roleInput{roleLossRun, loss.asOverheadInput()})
 	}
+	// So does the cost calibration. It is a rate-sweep of the shipped daemon, so
+	// its builds are checked like the loss run's.
+	if cost != nil {
+		all = append(slices.Clone(all), roleInput{roleBPFCost, cost.asOverheadInput()})
+	}
 
 	refusals, dirty := regateRefusals, []string(nil)
 	// This binary re-derives every gate, so its own build is checked like the
@@ -412,6 +443,9 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	if loss != nil {
 		refusals = append(refusals, lossRunRefusals(*loss)...)
 		dirty = append(dirty, lossRunDirty(*loss)...)
+	}
+	if cost != nil {
+		refusals = append(refusals, bpfCostRefusals(*cost, fixedOnOff)...)
 	}
 	if cal != nil {
 		refusals = append(refusals, calibrationRefusals(*cal, []overheadInput{*closedOnOff, *closedAA})...)
@@ -443,11 +477,16 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 	var ledgerFound ledgerFindings
 	if led != nil {
-		subjects := make([]ledgerSubject, len(all))
-		for i, r := range all {
-			subjects[i] = ledgerSubjectFor(r.Role, r.In)
-			if r.Role == roleLossRun {
-				subjects[i] = loss.ledgerSubject()
+		// The cost calibration is hashed and identity-checked but is not a ledger
+		// role: it prices work and cannot select on the agent's effect.
+		var subjects []ledgerSubject
+		for _, r := range all {
+			switch r.Role {
+			case roleBPFCost:
+			case roleLossRun:
+				subjects = append(subjects, loss.ledgerSubject())
+			default:
+				subjects = append(subjects, ledgerSubjectFor(r.Role, r.In))
 			}
 		}
 		ledgerFound = checkLedger(*led, subjects)
@@ -504,6 +543,7 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		onoffs = append(onoffs, roleInput{roleClosedOnOff, *closedOnOff})
 	}
 	v.Memory = memoryVerdictFor(onoffs)
+	v.AgentHarm = agentHarmFor(onoffs, loss)
 	v.Loss = lossAtFixedLoadFor(loss, fixedRate.Rate, protocolLossTolerance)
 	if loss != nil && loss.Rep.LossTolerance != nil {
 		tol := float64(*loss.Rep.LossTolerance)
@@ -519,7 +559,17 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	if err != nil {
 		return overheadVerdict{}, err
 	}
-	cpu, extra, err := cpuResultFor(on, &aa, rate, budget, fixedOnOff.Raw)
+	var costs *bpfCosts
+	var costReason string
+	var costRecord *inputRecord
+	if cost != nil {
+		c, why := bpfCostsFor(*cost, fixedRate.Rate)
+		costs, costReason = &c, why
+		rec := recordInput(roleBPFCost, cost.asOverheadInput())
+		costRecord = &rec
+	}
+	w4 := w4BoundFor(fixedOnOff, costs, costReason, costRecord)
+	cpu, extra, err := cpuResultFor(on, &aa, rate, w4, budget, fixedOnOff.Raw)
 	if err != nil {
 		return overheadVerdict{}, err
 	}
@@ -586,7 +636,14 @@ func (v overheadVerdict) summary() string {
 	p("%s\n  %s\n", v.CPUDelta.Name, v.CPUDelta.VerdictText)
 	p("  n=%d valid blocks, p=%s (sign-flip)\n", v.CPUDelta.OnOff.Headline.Stats.N, pValueText(v.CPUDelta.OnOff.Headline.Stats.PValue))
 	if c := v.CPUDelta; c.CIHigh != nil && c.RateShortfallAdjustmentPct != nil && c.AdjustedCIHigh != nil {
-		p("  upper bound: raw %+.4f + rate shortfall adjustment %.4f = adjusted %+.4f (the budget decision uses the adjusted bound)\n", *c.CIHigh, *c.RateShortfallAdjustmentPct, *c.AdjustedCIHigh)
+		w4 := 0.0
+		if c.W4BoundPct != nil {
+			w4 = *c.W4BoundPct
+		}
+		p("  upper bound: raw %+.4f + rate shortfall adjustment %.4f + W4 bound %.4f = adjusted %+.4f (the budget decision uses the adjusted bound)\n", *c.CIHigh, *c.RateShortfallAdjustmentPct, w4, *c.AdjustedCIHigh)
+		if c.W4 != nil && c.W4.Status != w4Computed {
+			p("  W4 bound not computed (%s)\n", c.W4.Status)
+		}
 		if c.QuotedAdjustedHigh != nil {
 			p("  quoted upper bound: %+.4f (the larger of the t and crossover adjusted bounds)\n", *c.QuotedAdjustedHigh)
 		}
@@ -645,6 +702,27 @@ func (v overheadVerdict) summary() string {
 			p("Calibration %s: recomputed W=%d (closed W used %d): %s\n", c.Input.Path, *c.RecomputedW, c.ClosedW, c.Reason)
 		} else {
 			p("Calibration %s: no W qualifies (closed W used %d): %s\n", c.Input.Path, c.ClosedW, c.Reason)
+		}
+	}
+
+	if len(v.AgentHarm) > 0 {
+		p("Agent counted harm and reported events, per on arm and loss repeat (per-connection rate = count / connects the hook saw):\n")
+		for _, r := range v.AgentHarm {
+			conn := "n/a"
+			if r.Connections != nil {
+				conn = fmt.Sprint(*r.Connections)
+			}
+			p("  %s %s [%s, %s] connects %s:", r.Role, r.Where, r.Status, r.Kind, conn)
+			for _, m := range r.Counted {
+				p(" %s=%d", m.Item, m.N)
+				if rate, ok := r.PerConnection[m.Item]; ok {
+					p(" (%.3g/conn)", rate)
+				}
+			}
+			if len(r.BlockingCodes) > 0 {
+				p("  BLOCKS: %s", strings.Join(r.BlockingCodes, ", "))
+			}
+			p("\n")
 		}
 	}
 
@@ -790,11 +868,12 @@ func runOverheadReportCmd(args []string) error {
 	closedAA := flags.String("closed-aa", "", "closed-load A/A overhead report")
 	calibration := flags.String("calibration", "", "calibrate report that fixed the closed W (required with closed-load reports)")
 	lossRun := flags.String("loss-run", "", "observer-on rate-sweep report at the fixed rate, taken with --loss-tolerance (required for a publishable result)")
+	bpfCost := flags.String("bpf-cost-calibration", "", "rate-sweep report taken with kernel.bpf_stats_enabled=1 at the fixed rate: prices the W4 bound (required for a publishable result)")
 	ledgerPath := flags.String("ledger", "", "the machine's run ledger (a copy of "+defaultLedgerPath+" is fine); without it the result is never publishable")
 	budget := flags.Float64("budget-pct", 3, "CPU budget, percent of one CPU")
 	allowDirty := flags.Bool("allow-dirty", false, "accept unstamped or modified builds for local testing; the output is then never publishable")
 	out := flags.String("out", "", "output verdict JSON path (required)")
-	const usage = "usage: pathpulse-bench overhead-report --onoff fixed.json --aa fixed-aa.json [--closed-onoff closed.json --closed-aa closed-aa.json --calibration cal.json] --loss-run sweep.json --ledger ledger.jsonl [--budget-pct 3] [--allow-dirty] --out verdict.json"
+	const usage = "usage: pathpulse-bench overhead-report --onoff fixed.json --aa fixed-aa.json [--closed-onoff closed.json --closed-aa closed-aa.json --calibration cal.json] --loss-run sweep.json --bpf-cost-calibration cost.json --ledger ledger.jsonl [--budget-pct 3] [--allow-dirty] --out verdict.json"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -852,7 +931,15 @@ func runOverheadReportCmd(args []string) error {
 		}
 		led = &l
 	}
-	v, err := buildOverheadVerdict(fo, fa, co, ca, cal, loss, led, *budget, *allowDirty)
+	var cost *bpfCostInput
+	if *bpfCost != "" {
+		c, err := loadBPFCostInput(*bpfCost)
+		if err != nil {
+			return err
+		}
+		cost = &c
+	}
+	v, err := buildOverheadVerdict(fo, fa, co, ca, cal, loss, cost, led, *budget, *allowDirty)
 	if err != nil {
 		return err
 	}

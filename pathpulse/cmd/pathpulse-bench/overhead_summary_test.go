@@ -300,6 +300,11 @@ func TestSummaryIdenticalWithinSetup(t *testing.T) {
 		{"virt accounting", func(h *verdictHost) { h.ConfigVirtCPUAccountingGen = "y" }, "host.config_virt_cpu_accounting_gen"},
 		{"no_hz_full config", func(h *verdictHost) { h.ConfigNoHZFull = "y" }, "host.config_no_hz_full"},
 		{"nohz_full", func(h *verdictHost) { h.NoHZFull = "1-3" }, "host.nohz_full"},
+		// The preemption build config decides whether a BPF program can be
+		// preempted, so a setup's instances must agree on it as on the runtime mode.
+		{"preempt rcu config", func(h *verdictHost) { h.ConfigPreemptRCU = "not set" }, "host.config_preempt_rcu"},
+		{"preempt dynamic config", func(h *verdictHost) { h.ConfigPreemptDynamic = "not set" }, "host.config_preempt_dynamic"},
+		{"preempt lazy config", func(h *verdictHost) { h.ConfigPreemptLazy = "y" }, "host.config_preempt_lazy"},
 	} {
 		f := newSumFixture(t, false)
 		c.mut(&f.ins[1].V.Host)
@@ -344,9 +349,14 @@ func TestSummarySchemaRefusals(t *testing.T) {
 	if _, err := loadSummaryInput("A", none); err == nil || !strings.Contains(err.Error(), "schema_version is missing") {
 		t.Errorf("no schema: %v", err)
 	}
-	v3 := write("future.json", func(c map[string]any) { c["schema_version"] = 3 })
-	if _, err := loadSummaryInput("A", v3); err == nil || !strings.Contains(err.Error(), "future.json") {
-		t.Errorf("schema 3: %v", err)
+	future := write("future.json", func(c map[string]any) { c["schema_version"] = verdictSchemaVersion + 1 })
+	if _, err := loadSummaryInput("A", future); err == nil || !strings.Contains(err.Error(), "future.json") {
+		t.Errorf("a newer schema: %v", err)
+	}
+	// Version 2 verdicts have no W4 bound and are refused, not summarized.
+	old := write("v2.json", func(c map[string]any) { c["schema_version"] = 2 })
+	if _, err := loadSummaryInput("A", old); err == nil || !strings.Contains(err.Error(), "v2.json") {
+		t.Errorf("schema 2: %v", err)
 	}
 	if _, err := loadSummaryInput("A", filepath.Join(t.TempDir(), "absent.json")); err == nil {
 		t.Error("a missing file loaded")

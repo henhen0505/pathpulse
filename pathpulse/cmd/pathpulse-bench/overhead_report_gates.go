@@ -13,6 +13,7 @@ package main
 import (
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // Unpublishable reason codes owned by this file.
@@ -199,6 +200,16 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 		}
 		return false
 	}
+	// The input kind the agent rules apply to: a fixed-rate block that is still
+	// valid on every other count is the claim input; any other block, whatever
+	// its status, is judged as a closed or excluded one.
+	kind := kindExcludedBlock
+	if status, _ := classifyReasons(reasons, b.Arms, proto.StealLimitPct); status == blockValid {
+		kind = kindClosedBlock
+		if load.Kind != loadClosed {
+			kind = kindFixedBlock
+		}
+	}
 	// Raw-field defense on every on arm with an agent record, whatever the
 	// block's recorded status. A recorded reason for the same failure stands in
 	// for the raw one.
@@ -221,8 +232,6 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 		if !g.ExitClean && !hasCode(a, codeDaemonUncleanExit) {
 			add(newInvalidReason(codeDaemonUncleanExit, a, "arm %s records exit_clean false", a.Label))
 		}
-		// Recursion misses on an on arm: the agent skipped work.
-		fails := recursionFailures("", g.Recursion)
 		// A gate that cannot see its input does not pass. An arm that already
 		// failed on the agent's side (the metrics read, say) has no counters for
 		// that reason, and says so.
@@ -231,11 +240,25 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 		}
 		// A missing loss record always comes with an earlier agent reason; with
 		// none it is an edit.
-		if g.Loss != nil || !hasAgentCause(a) {
-			fails = append(fails, lossRecordFailures("", g.Loss)...)
+		if g.Loss == nil && !hasAgentCause(a) {
+			add(newInvalidReason(codeLossGateFailed, a, "arm %s has no loss record", a.Label))
 		}
-		if len(fails) > 0 {
-			add(newInvalidReason(codeLossGateFailed, a, "arm %s: %v", a.Label, fails))
+		// The agent rules, one reason per code. An arm that already failed on the
+		// agent's side has no complete inputs for that reason and is not blamed
+		// again for them. An unavailable recursion record is reported above, and
+		// an old schema's absent ground truth is already in its missing terms.
+		armKind := kind
+		if a.Label != "on" {
+			armKind = kindAgentFree
+		}
+		rec := agentRecordForArm(g, a.GroundTruthCPU)
+		skipMissing := hasAgentCause(a)
+		codes, details := agentGateReasons(armKind, rec).findingsByCode()
+		for _, code := range codes {
+			if code == codeAgentInputsMissing && (skipMissing || a.WindowSeconds <= 0) {
+				continue
+			}
+			add(newInvalidReason(code, a, "arm %s: %s", a.Label, strings.Join(details[code], "; ")))
 		}
 	}
 

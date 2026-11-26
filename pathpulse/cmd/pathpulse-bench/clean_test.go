@@ -183,8 +183,10 @@ func TestClaimBlockers(t *testing.T) {
 		{"recursion unavailable", func(c *claimInputs) { c.Recursion.Available = false }, "recursion_unavailable"},
 		{"recursion connect entry", func(c *claimInputs) { c.Recursion.MissesConnectEntry = 1 }, "recursion_misses_nonzero"},
 		{"recursion connect exit", func(c *claimInputs) { c.Recursion.MissesConnectExit = 1 }, "recursion_misses_nonzero"},
-		{"recursion state change", func(c *claimInputs) { c.Recursion.MissesStateChange = 1 }, "recursion_misses_nonzero"},
-		{"recursion retransmit", func(c *claimInputs) { c.Recursion.MissesRetransmit = 1 }, "recursion_misses_nonzero"},
+		// Reported with the W4 bound at the fixed rate, or under the loss tolerance.
+		{"recursion state change", func(c *claimInputs) { c.Recursion.MissesStateChange = 1 }, ""},
+		{"recursion state change b", func(c *claimInputs) { c.Recursion.MissesStateChangeB = 1 }, ""},
+		{"recursion retransmit", func(c *claimInputs) { c.Recursion.MissesRetransmit = 1 }, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -175,6 +175,18 @@ type claimInputs struct {
 	Coverage                  float64
 	RotationMismatch          bool
 	Recursion                 recursionResult
+	// Agent is the rule mapper's result for the run, as a loss run (the fixed-rate
+	// claim input): its findings that the conditions above do not already name
+	// are blockers too. Nil leaves the flag to the conditions above.
+	Agent *agentGateResult
+}
+
+// claimCoveredItems are the mapper items the older conditions of
+// claimBlockers already name, so they are not listed twice.
+var claimCoveredItems = map[string]bool{
+	"pipeline_residual": true, "decode_errors": true, "ring_read_errors": true, "hook_gap": true,
+	"metadata_insert_fail": true, statInsertFailE2big: true, statInsertFailLock: true, statInsertFailOther: true,
+	"recursion_misses_connect_entry": true, "recursion_misses_connect_exit": true,
 }
 
 // claimBlockers names every failed condition of the no-unexplained-loss
@@ -200,7 +212,17 @@ func claimBlockers(in claimInputs) []string {
 	add(math.IsNaN(in.Coverage) || in.Coverage < coverageFloor, "coverage_below_floor")
 	add(in.RotationMismatch, "rotation_mismatch")
 	add(!r.Available, "recursion_unavailable")
-	add(r.Available && r.anyMiss(), "recursion_misses_nonzero")
+	// Only connect_entry and connect_exit misses block: a state_change miss is
+	// reported with the W4 bound, and a retransmit miss falls under the loss
+	// tolerance.
+	add(r.Available && (r.MissesConnectEntry != 0 || r.MissesConnectExit != 0), "recursion_misses_nonzero")
+	if in.Agent != nil {
+		for _, f := range in.Agent.Findings {
+			if !claimCoveredItems[f.Item] {
+				blockers = append(blockers, f.Code+":"+f.Item)
+			}
+		}
+	}
 	return blockers
 }
 

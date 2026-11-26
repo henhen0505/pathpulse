@@ -459,8 +459,12 @@ func buildPair(b overheadBlock, labels [2]string) (pairRow, error) {
 	return r, nil
 }
 
-// lossGateFailures lists the on-arm gates a used block fails.
-func lossGateFailures(b overheadBlock) []string {
+// lossGateFailures lists the on-arm gates a used block fails. kind is the input
+// kind of the block (a used block is valid, so it is a fixed-rate or a closed
+// one). The rules are agentGateReasons': a block the re-gate let through is
+// clean under them, and an analysis of an input that was not re-gated is
+// judged the same way.
+func lossGateFailures(b overheadBlock, kind string) []string {
 	var on *armResult
 	for i := range b.Arms {
 		if b.Arms[i].AgentPresent {
@@ -479,55 +483,11 @@ func lossGateFailures(b overheadBlock) []string {
 	if !a.DrainStable {
 		out = append(out, pre+"drain not stable")
 	}
-	out = append(out, recursionFailures(pre, a.Recursion)...)
-	return append(out, lossRecordFailures(pre, a.Loss)...)
-}
-
-// recursionFailures lists the BPF recursion-guard misses an on arm recorded.
-// A missed run means the agent did less work than it would have, which flatters
-// its CPU cost, so any miss on an on arm fails the loss gate. An arm whose
-// counters were not available has no misses to list.
-func recursionFailures(pre string, r recursionResult) []string {
-	if !r.Available {
-		return nil
+	if a.Loss == nil {
+		out = append(out, pre+"no loss record")
 	}
-	var out []string
-	for _, m := range []struct {
-		name string
-		n    int64
-	}{
-		{"connect_entry", r.MissesConnectEntry}, {"connect_exit", r.MissesConnectExit},
-		{"state_change", r.MissesStateChange}, {"state_change_b", r.MissesStateChangeB},
-		{"retransmit", r.MissesRetransmit},
-	} {
-		if m.n != 0 {
-			out = append(out, fmt.Sprintf("%srecursion_misses_%s %d != 0", pre, m.name, m.n))
-		}
-	}
-	return out
-}
-
-// lossRecordFailures lists the loss-record gates an on arm fails; a missing
-// record is itself a failure.
-func lossRecordFailures(pre string, l *armLoss) []string {
-	if l == nil {
-		return []string{pre + "no loss record"}
-	}
-	var out []string
-	if l.PipelineResidual != 0 {
-		out = append(out, fmt.Sprintf("%spipeline_residual %d != 0", pre, l.PipelineResidual))
-	}
-	if l.HookGap > 0 {
-		out = append(out, fmt.Sprintf("%shook_gap %d > 0", pre, l.HookGap))
-	}
-	if l.MetadataInsertFailDelta != 0 {
-		out = append(out, fmt.Sprintf("%smetadata_insert_fail_delta %d != 0", pre, l.MetadataInsertFailDelta))
-	}
-	if l.DecodeErrorsDelta != 0 {
-		out = append(out, fmt.Sprintf("%sdecode_errors_delta %d != 0", pre, l.DecodeErrorsDelta))
-	}
-	if l.RingReadErrorsDelta != 0 {
-		out = append(out, fmt.Sprintf("%sring_read_errors_delta %d != 0", pre, l.RingReadErrorsDelta))
+	for _, f := range agentGateReasons(kind, agentRecordForArm(a, on.GroundTruthCPU)).Findings {
+		out = append(out, fmt.Sprintf("%s%s: %s: %s", pre, f.Code, f.Item, f.Detail))
 	}
 	return out
 }
@@ -674,7 +634,11 @@ func analyzeOverheadReport(in overheadInput, headline string) (reportAnalysis, e
 	if rep.OverheadMode == overheadOnOff {
 		a.Memory = memoryFor(used)
 		for _, b := range used {
-			a.LossFailures = append(a.LossFailures, lossGateFailures(b)...)
+			kind := kindFixedBlock
+			if strings.HasPrefix(rep.Load, loadClosed+":") {
+				kind = kindClosedBlock
+			}
+			a.LossFailures = append(a.LossFailures, lossGateFailures(b, kind)...)
 		}
 		// The warning covers every block, so one the loss gate has dropped still shows.
 		for _, b := range rep.Blocks {

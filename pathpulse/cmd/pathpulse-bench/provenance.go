@@ -87,8 +87,13 @@ type hostInfo struct {
 	ConfigIRQTimeAccounting string `json:"config_irq_time_accounting"`
 	ConfigVirtCPUAccountGen string `json:"config_virt_cpu_accounting_gen"`
 	ConfigNoHZFull          string `json:"config_no_hz_full"`
-	NoHZFull                string `json:"nohz_full"`
-	Cmdline                 string `json:"cmdline"`
+	// The preemption build config. With the runtime preempt_mode above it says
+	// whether a BPF program can be preempted on this kernel.
+	ConfigPreemptRCU     string `json:"config_preempt_rcu"`
+	ConfigPreemptDynamic string `json:"config_preempt_dynamic"`
+	ConfigPreemptLazy    string `json:"config_preempt_lazy"`
+	NoHZFull             string `json:"nohz_full"`
+	Cmdline              string `json:"cmdline"`
 
 	TCPMaxTWBuckets string `json:"tcp_max_tw_buckets"`
 	// The three TCP sysctls again at the end of the run, set by finishProvenance:
@@ -272,6 +277,7 @@ func collectHost(src provenanceSources) hostInfo {
 	acct := readAccountingConfig(src, h.KernelRelease)
 	h.KconfigSource, h.ConfigHZ, h.ConfigIRQTimeAccounting = acct.Source, acct.HZ, acct.IRQTimeAccounting
 	h.ConfigVirtCPUAccountGen, h.ConfigNoHZFull = acct.VirtCPUAccountGen, acct.NoHZFull
+	h.ConfigPreemptRCU, h.ConfigPreemptDynamic, h.ConfigPreemptLazy = acct.PreemptRCU, acct.PreemptDynamic, acct.PreemptLazy
 	h.NoHZFull = readNoHZFull(src)
 	h.Cmdline = readTrimmed(src, cmdlinePath)
 

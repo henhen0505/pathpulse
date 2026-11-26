@@ -52,10 +52,13 @@ type crossoverCI struct {
 	Low            float64 `json:"low"`
 	High           float64 `json:"high"`
 	RateAdjustment float64 `json:"rate_adjustment_pct"`
-	AdjustedHigh   float64 `json:"adjusted_high"`
-	GateApplied    bool    `json:"gate_applied"`
-	Error          string  `json:"error,omitempty"`
-	Note           string  `json:"note,omitempty"`
+	// W4Pct is the W4 bound with the same period weights as RateAdjustment. It is
+	// a separate term: AdjustedHigh = High + RateAdjustment + W4Pct.
+	W4Pct        float64 `json:"w4_bound_pct"`
+	AdjustedHigh float64 `json:"adjusted_high"`
+	GateApplied  bool    `json:"gate_applied"`
+	Error        string  `json:"error,omitempty"`
+	Note         string  `json:"note,omitempty"`
 }
 
 // MarshalJSON leaves the estimates out when the interval could not be computed:
@@ -153,6 +156,24 @@ func crossoverFor(pairs []pairRow, rate rateAdjustment) (crossoverCI, error) {
 		}
 	}
 	return c, nil
+}
+
+// addW4 adds the W4 bound to the crossover's adjusted upper bound: the two
+// order groups' mean bounds weighted equally, as the rate adjustment is. A
+// crossover that could not be computed carries nothing.
+func (c *crossoverCI) addW4(w w4Result) error {
+	if c.Error != "" || w.Status != w4Computed {
+		return nil
+	}
+	if w.NTestFirst != c.NTestFirst || w.NTestSecond != c.NTestSecond {
+		return fmt.Errorf("internal error: crossover has %d test-first and %d test-second blocks, the W4 bound %d and %d", c.NTestFirst, c.NTestSecond, w.NTestFirst, w.NTestSecond)
+	}
+	c.W4Pct = (w.SumTestFirst/float64(c.NTestFirst) + w.SumTestSecond/float64(c.NTestSecond)) / 2
+	c.AdjustedHigh = c.High + c.RateAdjustment + c.W4Pct
+	if math.IsNaN(c.W4Pct) || math.IsInf(c.W4Pct, 0) || math.IsNaN(c.AdjustedHigh) || math.IsInf(c.AdjustedHigh, 0) {
+		return fmt.Errorf("internal error: crossover W4 bound %v", c.W4Pct)
+	}
+	return nil
 }
 
 // applyGate sets GateApplied and Note for the t verdict t (code, adjusted upper

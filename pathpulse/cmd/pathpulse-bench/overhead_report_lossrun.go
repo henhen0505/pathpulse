@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -158,6 +159,10 @@ type lossRepeat struct {
 	PreconnectErrors *uint64 `json:"repeat_preconnect_errors"`
 	TWOverflowDelta  *uint64 `json:"tcp_tw_overflow_delta"`
 	PacerDropped     uint64  `json:"window_pacer_dropped"`
+	// AgentGateCodes are the codes of the agent rule mapper's blocking findings
+	// for this repeat, recomputed from the recorded counters, censuses and ground
+	// truth (never the recorded flag); empty when none.
+	AgentGateCodes []string `json:"agent_gate_codes"`
 	// TopPollsPerSec is the observer's /top polls per steady second: a stalled
 	// observer shows as a rate well under 1000 / top_poll_interval_ms. A diagnostic,
 	// never a gate; nil for a report that did not record the poll count.
@@ -260,6 +265,7 @@ func lossAtFixedLoadFor(l *lossRunInput, rate int, protoTol int64) lossAtFixedLo
 	out.NoUnexplainedLossSupported = pt.NoUnexplainedLossSupported
 	out.OnTarget = pt.OnTarget
 	var rateBad, dialBad, twBad []string
+	agentBad := map[string][]string{}
 	for i, r := range pt.Runs {
 		var f lossRepeatFields
 		if i < len(fields) {
@@ -276,6 +282,17 @@ func lossAtFixedLoadFor(l *lossRunInput, rate int, protoTol int64) lossAtFixedLo
 		}
 		out.NoUnexplainedLossSupported = out.NoUnexplainedLossSupported && r.NoUnexplainedLossSupported
 		out.OnTarget = out.OnTarget && r.OnTarget
+
+		// The agent rules over the repeat's raw record: a recorded flag is not
+		// trusted for the exact accounting, the census, the dead-entry join or the
+		// ground truth. Counted harm is not here; it is in agent_counted_harm.
+		gate := agentGateReasons(kindLossRun, agentRecordForRepeat(r))
+		rep.AgentGateCodes = []string{}
+		codes, details := gate.findingsByCode()
+		for _, code := range codes {
+			rep.AgentGateCodes = append(rep.AgentGateCodes, code)
+			agentBad[code] = append(agentBad[code], fmt.Sprintf("repeat %d: %s", r.RunIndex, strings.Join(details[code], "; ")))
+		}
 
 		who := fmt.Sprintf("repeat %d", r.RunIndex)
 		switch {
@@ -322,6 +339,14 @@ func lossAtFixedLoadFor(l *lossRunInput, rate int, protoTol int64) lossAtFixedLo
 	}
 	if len(twBad) > 0 {
 		fail(codeLossRunTWOverflow, "%s", capped(twBad))
+	}
+	agentCodes := make([]string, 0, len(agentBad))
+	for code := range agentBad {
+		agentCodes = append(agentCodes, code)
+	}
+	slices.Sort(agentCodes)
+	for _, code := range agentCodes {
+		fail(code, "%s", capped(agentBad[code]))
 	}
 	return finish()
 }

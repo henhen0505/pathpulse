@@ -116,6 +116,8 @@ func TestRegistryClasses(t *testing.T) {
 		codeLossRunDialErrors: classAgentResult, codeLossRunTWOverflow: classAgentResult, codeLossRunBPFStats: classAgentResult,
 		codeLossToleranceNotSet: classAgentResult, codeLossGateFailed: classAgentResult,
 		codeMemoryRecordMissing: classAgentResult, codeOnArmGateFailed: classAgentResult,
+		codeAgentResidual: classAgentResult, codeAgentImpossible: classAgentResult, codeAgentHarmUnlisted: classAgentResult,
+		codeGroundTruthMismatch: classAgentResult, codeAgentInputsMissing: classAgentResult,
 		// E
 		codeTooFewValidBlocks: classE, codeSysctlChanged: classE, codeTWBucketsBelowProtocol: classE,
 		codeAAExcludesZero: classE, codeGateConstantsNotProtocol: classE, codeCalibrationNoW: classE,
@@ -129,6 +131,7 @@ func TestRegistryClasses(t *testing.T) {
 		codeSeedNotDerived: classProtocol, codeMachineIDInvalid: classProtocol, codeLoadNotScope: classProtocol,
 		codeBudgetNotScope: classProtocol, codeBlockStatusImproved: classProtocol, codeAllowDirty: classProtocol,
 		codeProtocolNotPinned: classProtocol, codeAnalyzerRevisionMismatch: classProtocol,
+		codeW4CalibrationMissing: classProtocol, codeW4CalibrationInvalid: classProtocol,
 	}
 	if len(want) != len(verdictReasons) {
 		t.Errorf("the table has %d codes, the registry %d", len(want), len(verdictReasons))
@@ -324,7 +327,7 @@ func TestReasonsCarryTheRoleOfTheirInput(t *testing.T) {
 		}
 	}
 	on, aa := ohrFixedPair(t, nil, nil)
-	v, err = buildOverheadVerdict(on, aa, nil, nil, nil, ohrLossDefault(t), nil, 3, false)
+	v, err = buildOverheadVerdict(on, aa, nil, nil, nil, ohrLossDefault(t), ohrCostDefault(t), nil, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,12 +488,12 @@ func TestUnavailableRecursionOnAnOnArmFailsClosed(t *testing.T) {
 
 	// Counters that are there and show misses still fail the loss gate.
 	v, err = ohrVerdict(t, func(r *overheadReport) {
-		ohrOnArm(r, 3).Recursion = recursionResult{Available: true, MissesStateChange: 2}
+		ohrOnArm(r, 3).Recursion = recursionResult{Available: true, MissesConnectEntry: 2}
 	}, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(v.BlockFailures) != 1 || v.BlockFailures[0].Code != codeLossGateFailed || v.BlockFailures[0].Cause != causeAgent {
+	if len(v.BlockFailures) != 1 || v.BlockFailures[0].Code != codeAgentHarmUnlisted || v.BlockFailures[0].Cause != causeAgent {
 		t.Errorf("block failures %+v", v.BlockFailures)
 	}
 }

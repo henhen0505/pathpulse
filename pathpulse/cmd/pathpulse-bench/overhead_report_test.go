@@ -58,6 +58,11 @@ func ohrArm(label string, pos int, agent bool, busy, succ, remainder float64) ar
 			BPFMemBytes:  5 * mibBytes,
 			BPFMemSource: "bpftool",
 		}
+		a.Agent.accountingEvidence = cleanEvidence(1000)
+		a.Agent.MetricsPre, a.Agent.MetricsPost = cleanMetrics()
+		a.GroundTruthCPU = cleanGTCPU()
+	} else {
+		a.GroundTruthCPU = notApplicableCPUTruth()
 	}
 	return a
 }
@@ -84,6 +89,7 @@ func ohrReport(mode, load string, deltas, pct []float64) overheadReport {
 				KernelRelease: "6.6.0", VCPUs: 4, PreemptMode: "voluntary", BPFStatsEnabled: "0",
 				BootID: ohrBootID, BootIDEnd: ohrBootID, MachineID: ohrMachineID, InstanceID: "i-0123456789abcdef0",
 				ConfigHZ: "250", ConfigIRQTimeAccounting: "y", ConfigVirtCPUAccountGen: "not set", ConfigNoHZFull: "not set", NoHZFull: "none",
+				ConfigPreemptRCU: "y", ConfigPreemptDynamic: "y", ConfigPreemptLazy: "not set",
 				TCPMaxTWBuckets: "131072", TCPTWReuse: "2", IPLocalPortRange: "32768	60999",
 				TCPMaxTWBucketsEnd: "131072", TCPTWReuseEnd: "2", IPLocalPortRangeEnd: "32768	60999",
 			},

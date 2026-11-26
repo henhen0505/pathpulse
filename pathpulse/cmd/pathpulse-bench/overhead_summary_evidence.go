@@ -392,14 +392,17 @@ func verdictDerivationChecks(path string, v overheadVerdict) []string {
 	xoOK := xo != nil && xo.Error == ""
 	if xoOK {
 		switch {
-		case !isFinite(xo.High) || !isFinite(xo.RateAdjustment) || !isFinite(xo.AdjustedHigh) || !isFinite(xo.Estimate) || !isFinite(xo.MeanTestFirst) || !isFinite(xo.MeanTestSecond):
+		case !isFinite(xo.High) || !isFinite(xo.RateAdjustment) || !isFinite(xo.W4Pct) || !isFinite(xo.AdjustedHigh) || !isFinite(xo.Estimate) || !isFinite(xo.MeanTestFirst) || !isFinite(xo.MeanTestSecond):
 			out = append(out, path+": a crossover value is not finite")
 		default:
 			if xo.RateAdjustment < 0 {
 				out = append(out, fmt.Sprintf("%s: crossover rate_adjustment_pct %v is negative; the adjustment can only raise the bound", path, xo.RateAdjustment))
 			}
-			if want := xo.High + xo.RateAdjustment; !(math.Abs(xo.AdjustedHigh-want) <= derivationTolerance) {
-				out = append(out, fmt.Sprintf("%s: crossover adjusted_high %v is not high %v plus rate_adjustment_pct %v (%v)", path, xo.AdjustedHigh, xo.High, xo.RateAdjustment, want))
+			if xo.W4Pct < 0 {
+				out = append(out, fmt.Sprintf("%s: crossover w4_bound_pct %v is negative; the bound can only raise the upper bound", path, xo.W4Pct))
+			}
+			if want := xo.High + xo.RateAdjustment + xo.W4Pct; !(math.Abs(xo.AdjustedHigh-want) <= derivationTolerance) {
+				out = append(out, fmt.Sprintf("%s: crossover adjusted_high %v is not high %v plus rate_adjustment_pct %v plus w4_bound_pct %v (%v)", path, xo.AdjustedHigh, xo.High, xo.RateAdjustment, xo.W4Pct, want))
 			}
 			if want := (xo.MeanTestFirst + xo.MeanTestSecond) / 2; !(math.Abs(xo.Estimate-want) <= derivationTolerance) {
 				out = append(out, fmt.Sprintf("%s: crossover estimate %v is not the mean of the two group means (%v)", path, xo.Estimate, want))
@@ -986,7 +989,7 @@ func carryOnOffReport(inst string, g regateResult, budget float64) (cpu *carried
 	if len(rr) > 0 {
 		return nil, "", rr
 	}
-	cr, extra, err := cpuResultFor(an, nil, rate, budget, g.Input.Raw)
+	cr, extra, err := cpuResultFor(an, nil, rate, noW4(rate), budget, g.Input.Raw)
 	if err != nil {
 		return nil, "", []string{fmt.Sprintf("%s: %v", g.Input.Path, err)}
 	}

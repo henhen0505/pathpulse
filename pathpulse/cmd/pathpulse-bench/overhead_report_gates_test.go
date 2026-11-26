@@ -167,11 +167,13 @@ func TestRawFieldDefenseOverridesRecordedValid(t *testing.T) {
 		{"treatment missing", func(g *onArmResult) { g.Treatment = nil }, codeTreatmentCheckFailed},
 		{"drain", func(g *onArmResult) { g.DrainStable = false }, codeDrainUnstable},
 		{"loss missing", func(g *onArmResult) { g.Loss = nil }, codeLossGateFailed},
-		{"pipeline residual", func(g *onArmResult) { g.Loss.PipelineResidual = 2 }, codeLossGateFailed},
-		{"hook gap", func(g *onArmResult) { g.Loss.HookGap = 1 }, codeLossGateFailed},
-		{"insert fail", func(g *onArmResult) { g.Loss.MetadataInsertFailDelta = 3 }, codeLossGateFailed},
-		{"decode", func(g *onArmResult) { g.Loss.DecodeErrorsDelta = 1 }, codeLossGateFailed},
-		{"ring read", func(g *onArmResult) { g.Loss.RingReadErrorsDelta = 1 }, codeLossGateFailed},
+		{"pipeline residual", func(g *onArmResult) { g.Loss.PipelineResidual = 2 }, codeAgentImpossible},
+		{"hook gap", func(g *onArmResult) { g.Loss.HookGap = 1 }, codeAgentHarmUnlisted},
+		{"insert fail", func(g *onArmResult) {
+			g.CensusPost = cleanCensus(statsWith(1000, map[string]uint64{statInsertFailOther: 3}))
+		}, codeAgentHarmUnlisted},
+		{"decode", func(g *onArmResult) { g.Loss.DecodeErrorsDelta = 1 }, codeAgentImpossible},
+		{"ring read", func(g *onArmResult) { g.Loss.RingReadErrorsDelta = 1 }, codeAgentImpossible},
 	} {
 		v, err := ohrVerdict(t, func(r *overheadReport) { c.mut(ohrOnArm(r, 3)) }, nil, false)
 		if err != nil {
@@ -403,14 +405,15 @@ func TestRecordedProtocolGatesDriftRefuses(t *testing.T) {
 }
 
 // ohrVerdictHosts builds a fixed-load verdict with its loss run, applying mut
-// to the host record of every input (on-off, A/A and loss run). The TCP sysctls
+// to the host record of every input (on-off, A/A, loss run and cost calibration). The TCP sysctls
 // must be equal across inputs, so a start value is changed everywhere.
 func ohrVerdictHosts(t *testing.T, mut func(*hostInfo)) (overheadVerdict, error) {
 	t.Helper()
 	onMut := func(r *overheadReport) { mut(&r.Provenance.Host) }
 	fo, fa := ohrFixedPair(t, onMut, onMut)
 	loss := ohrLossWith(t, func(r *rateSweepReport) { mut(&r.Provenance.Host) })
-	return ohrBuildLoss(t, fo, fa, nil, nil, nil, loss, 3, false)
+	cost := ohrCostWith(t, func(r *rateSweepReport) { mut(&r.Provenance.Host) })
+	return ohrBuildLossCost(t, fo, fa, nil, nil, nil, loss, cost, 3, false)
 }
 
 func TestSysctlsMustBeUnchanged(t *testing.T) {

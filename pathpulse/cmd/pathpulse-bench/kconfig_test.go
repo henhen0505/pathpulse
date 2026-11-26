@@ -105,7 +105,8 @@ func TestKconfigReadErrorWrapsCause(t *testing.T) {
 func TestReadAccountingConfig(t *testing.T) {
 	files := map[string]string{"/boot/config-r": sampleKconfig}
 	got := readAccountingConfig(goodSources(files), "r")
-	want := accountingConfig{Source: kconfigBootFile, HZ: "1000", IRQTimeAccounting: "y", VirtCPUAccountGen: "not set", NoHZFull: "not set"}
+	want := accountingConfig{Source: kconfigBootFile, HZ: "1000", IRQTimeAccounting: "y", VirtCPUAccountGen: "not set", NoHZFull: "not set",
+		PreemptRCU: "not set", PreemptDynamic: "not set", PreemptLazy: "not set"}
 	if got != want {
 		t.Errorf("got %+v, want %+v", got, want)
 	}
@@ -121,6 +122,27 @@ func TestReadAccountingConfig(t *testing.T) {
 	wantUnavailable(t, "hz", junk.HZ)
 	if junk.Source != kconfigBootFile {
 		t.Errorf("source = %q", junk.Source)
+	}
+}
+
+// TestReadPreemptConfig: the preemption build config is recorded next to the
+// runtime preempt mode, as the config writes it or "not set", and is
+// unavailable when no config can be read.
+func TestReadPreemptConfig(t *testing.T) {
+	files := map[string]string{"/boot/config-r": "CONFIG_PREEMPT_RCU=y\nCONFIG_PREEMPT_DYNAMIC=y\n# CONFIG_PREEMPT_LAZY is not set\nCONFIG_HZ=250\n"}
+	got := readAccountingConfig(goodSources(files), "r")
+	if got.PreemptRCU != "y" || got.PreemptDynamic != "y" || got.PreemptLazy != "not set" {
+		t.Errorf("preempt config = rcu %q dynamic %q lazy %q", got.PreemptRCU, got.PreemptDynamic, got.PreemptLazy)
+	}
+	none := readAccountingConfig(goodSources(nil), "r")
+	for name, v := range map[string]string{"rcu": none.PreemptRCU, "dynamic": none.PreemptDynamic, "lazy": none.PreemptLazy} {
+		wantUnavailable(t, name, v)
+	}
+	hostFiles := fullFiles()
+	hostFiles["/boot/config-6.6.0-test"] = "CONFIG_PREEMPT_LAZY=y\n"
+	h := collectHost(goodSources(hostFiles))
+	if h.ConfigPreemptLazy != "y" || h.ConfigPreemptRCU != "not set" {
+		t.Errorf("host preempt config = %+v", h)
 	}
 }
 

@@ -290,16 +290,17 @@ func TestProtocolNotPinned(t *testing.T) {
 
 // --- on-arm recursion misses ---
 
+// A skipped connect_entry or connect_exit run is zero-gated: the connect is lost
+// or its metadata left behind. state_change and retransmit misses are reported
+// at the fixed rate (see TestStateChangeAndRetransmitMissesAreReportedAtTheFixedRate).
 func TestOnArmRecursionMissesFailTheLossGate(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		set  func(*recursionResult)
 		want string
 	}{
-		{"connect entry", func(r *recursionResult) { r.MissesConnectEntry = 1 }, "recursion_misses_connect_entry 1 != 0"},
-		{"connect exit", func(r *recursionResult) { r.MissesConnectExit = 4 }, "recursion_misses_connect_exit 4 != 0"},
-		{"state change", func(r *recursionResult) { r.MissesStateChange = 2 }, "recursion_misses_state_change 2 != 0"},
-		{"retransmit", func(r *recursionResult) { r.MissesRetransmit = 7 }, "recursion_misses_retransmit 7 != 0"},
+		{"connect entry", func(r *recursionResult) { r.MissesConnectEntry = 1 }, "recursion_misses_connect_entry: 1 != 0"},
+		{"connect exit", func(r *recursionResult) { r.MissesConnectExit = 4 }, "recursion_misses_connect_exit: 4 != 0"},
 	} {
 		v, err := ohrVerdict(t, func(r *overheadReport) {
 			g := ohrOnArm(r, 3)
@@ -310,7 +311,7 @@ func TestOnArmRecursionMissesFailTheLossGate(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := v.CPUDelta.OnOff
-		if v.Publishable || a.Invalid != 1 || !hasReason(v.Unpublishable, agentFailure(a.Path, 3, "on", codeLossGateFailed, causeAgent)) {
+		if v.Publishable || a.Invalid != 1 || !hasReason(v.Unpublishable, agentFailure(a.Path, 3, "on", codeAgentHarmUnlisted, causeAgent)) {
 			t.Errorf("%s: publishable %v invalid %d reasons %v", c.name, v.Publishable, a.Invalid, v.Unpublishable)
 		}
 		if len(a.Excluded) == 0 || !strings.Contains(a.Excluded[0].Reason, c.want) {
@@ -324,8 +325,8 @@ func TestOnArmRecursionMissesFailTheLossGate(t *testing.T) {
 	}
 	// The loss gate over a used block lists them too.
 	rep := ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas[:2], nil)
-	ohrOnArm(&rep, 0).Recursion = recursionResult{Available: true, MissesStateChange: 2}
-	if fails := lossGateFailures(rep.Blocks[0]); !hasReason(fails, "block 0: recursion_misses_state_change 2 != 0") {
+	ohrOnArm(&rep, 0).Recursion = recursionResult{Available: true, MissesConnectEntry: 2}
+	if fails := lossGateFailures(rep.Blocks[0], kindFixedBlock); !hasReason(fails, "block 0: agent_harm_unlisted: recursion_misses_connect_entry: 2 != 0") {
 		t.Errorf("loss gate failures %v", fails)
 	}
 }
@@ -480,7 +481,7 @@ func TestSignFlipErrorOmitsBounds(t *testing.T) {
 		}
 	}
 	// Through the evaluation: one difference has no interval.
-	sf, _ := evaluateSignFlip(verdictWithin, pairedStats{N: 1, Mean: 0.5, CIHigh: 0.6, Differences: []float64{0.5}}, 0, 3, 1)
+	sf, _ := evaluateSignFlip(verdictWithin, pairedStats{N: 1, Mean: 0.5, CIHigh: 0.6, Differences: []float64{0.5}}, 0, 0, 3, 1)
 	data, err = json.Marshal(sf)
 	if err != nil || strings.Contains(string(data), `"low"`) || !strings.Contains(string(data), `"error"`) {
 		t.Errorf("%s %v", data, err)

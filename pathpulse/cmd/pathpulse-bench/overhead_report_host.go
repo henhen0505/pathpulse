@@ -243,7 +243,7 @@ func revisionRefusals(ins []roleInput) []string {
 	// The loss run's daemon is the running one the sweep attached to; it must be
 	// the same build as the on-off reports'.
 	for _, r := range ins {
-		if r.Role != roleLossRun || len(onoffs) == 0 {
+		if (r.Role != roleLossRun && r.Role != roleBPFCost) || len(onoffs) == 0 {
 			continue
 		}
 		base := onoffs[0]
@@ -302,6 +302,9 @@ type verdictHost struct {
 	ConfigIRQTimeAccounting    string `json:"config_irq_time_accounting"`
 	ConfigVirtCPUAccountingGen string `json:"config_virt_cpu_accounting_gen"`
 	ConfigNoHZFull             string `json:"config_no_hz_full"`
+	ConfigPreemptRCU           string `json:"config_preempt_rcu"`
+	ConfigPreemptDynamic       string `json:"config_preempt_dynamic"`
+	ConfigPreemptLazy          string `json:"config_preempt_lazy"`
 	NoHZFull                   string `json:"nohz_full"`
 
 	TCPMaxTWBuckets  string `json:"tcp_max_tw_buckets"`
@@ -350,6 +353,7 @@ func buildHost(fixed overheadInput, closed *overheadInput, budget float64) verdi
 		KernelRelease: p.Host.KernelRelease, PreemptMode: p.Host.PreemptMode,
 		ConfigHZ: p.Host.ConfigHZ, ConfigIRQTimeAccounting: p.Host.ConfigIRQTimeAccounting,
 		ConfigVirtCPUAccountingGen: p.Host.ConfigVirtCPUAccountGen, ConfigNoHZFull: p.Host.ConfigNoHZFull,
+		ConfigPreemptRCU: p.Host.ConfigPreemptRCU, ConfigPreemptDynamic: p.Host.ConfigPreemptDynamic, ConfigPreemptLazy: p.Host.ConfigPreemptLazy,
 		NoHZFull:        p.Host.NoHZFull,
 		TCPMaxTWBuckets: p.Host.TCPMaxTWBuckets, TCPTWReuse: p.Host.TCPTWReuse, IPLocalPortRange: p.Host.IPLocalPortRange,
 		BenchRevision: p.BenchBinary.VCS.Revision, BenchGoVersion: p.BenchBinary.GoVersion,
