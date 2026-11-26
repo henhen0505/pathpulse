@@ -116,8 +116,9 @@ type evidenceFile struct {
 	Raw []byte
 }
 
-// carriedCPU is a replaced instance's valid CPU result that is not favorable;
-// it counts against the setup's claim.
+// carriedCPU is a replaced instance's valid CPU result that counts against the
+// setup's claim: one that is not favorable, or a favorable one that carries a
+// result-dependent reason (BlockerOnly).
 type carriedCPU struct {
 	InstanceID         string  `json:"instance_id"`
 	VerdictCode        string  `json:"verdict_code"`
@@ -818,6 +819,10 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 		r = append(r, rs...)
 		if len(rs) == 0 || v.SchemaVersion != 0 {
 			for _, p := range reasonClassProblemsFor(vs[0].Ref.Path, v, classAnomaly, classAgentResult) {
+				// With no complete loss run in the ledger, the verdict cannot have one.
+				if _, lossDone := completeSHA[roleLossRun]; !lossDone && strings.Contains(p, fmt.Sprintf("reason %q", codeLossRunMissing)) {
+					continue
+				}
 				r.add("%s: %s", where, p)
 			}
 			for _, p := range verdictLedgerProblems(where, vs[0].Ref.Path, v, completeSHA) {
@@ -901,8 +906,10 @@ func cpuUnconfirmedCodes(v overheadVerdict, budget float64) ([]string, bool) {
 // bpf_stats, and no_unexplained loss, over every repeat it holds (the
 // unfinished point's included). Any finding is an agent result or a loss-run
 // failure that no replacement may set aside. The point-missing finding of a
-// partial that stopped before the fixed rate, and the protocol tolerance, which
-// every verdict is blocked on until it is pinned, are not part of this.
+// partial that stopped before the fixed rate is not part of this, nor is the
+// tolerance finding while the protocol tolerance is unpinned (every verdict is
+// blocked on it until then); once pinned, a loss run at any other tolerance is
+// refused.
 func lossReportProblems(path string, raw []byte, host verdictHost) []string {
 	fixed, err := parseLoadSpec(host.Fixed.Load)
 	if err != nil || fixed.Rate <= 0 {
@@ -933,7 +940,7 @@ func lossReportProblems(path string, raw []byte, host verdictHost) []string {
 	sec := lossAtFixedLoadFor(&l, fixed.Rate, protocolLossTolerance)
 	for _, t := range sec.Unpublishable {
 		code, _ := parseReasonCode(t)
-		if code == codeLossToleranceNotSet || (partial && code == codeLossPointMissing) {
+		if (code == codeLossToleranceNotSet && protocolLossTolerance <= 0) || (partial && code == codeLossPointMissing) {
 			continue
 		}
 		out = append(out, fmt.Sprintf("%s: loss run at %d/s: %s", path, fixed.Rate, t))
@@ -956,8 +963,11 @@ func loadLossRunBytes(path string, raw []byte) (lossRunInput, error) {
 
 // carryOnOffReport derives the CPU result of a complete fixed on-off report, as
 // the verdict does (t interval, crossover, rate adjustment), from the re-gated
-// input. It returns the result when it is valid and not favorable. A favorable
-// result is not carried: a replaced instance's favorable rows count for nothing.
+// input, with the same function overhead-report uses. It returns the result when
+// it is valid and not favorable, and a blocker-only result when it is favorable
+// but a result-dependent (F) cross-check fires on the report alone. Any other
+// favorable result is not carried: a replaced instance's favorable rows count
+// for nothing.
 func carryOnOffReport(inst string, g regateResult, budget float64) (cpu *carriedCPU, note string, problems []string) {
 	an, err := analyzeOverheadReport(g.Input, seriesBusyDelta)
 	if err != nil {
@@ -970,19 +980,23 @@ func carryOnOffReport(inst string, g regateResult, budget float64) (cpu *carried
 	if len(rr) > 0 {
 		return nil, "", rr
 	}
-	xo, err := crossoverFor(an.Pairs, rate)
+	cr, extra, err := cpuResultFor(an, nil, rate, budget, g.Input.Raw)
 	if err != nil {
-		return nil, "", []string{fmt.Sprintf("%s: crossover: %v", g.Input.Path, err)}
+		return nil, "", []string{fmt.Sprintf("%s: %v", g.Input.Path, err)}
 	}
 	st := an.Headline.Stats
-	adj := st.CIHigh + rate.ShortfallPct
-	quoted := quotedAdjustedHigh(adj, &xo)
-	code, _ := cpuVerdictQuoted(st, rate.ShortfallPct, budget, quoted)
-	if favorableCPU(code, adj, budget) {
-		return nil, "favorable CPU result in the fixed on-off report, ignored", nil
+	adj, quoted := *cr.AdjustedCIHigh, *cr.QuotedAdjustedHigh
+	c := &carriedCPU{InstanceID: inst, VerdictCode: cr.VerdictCode, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh, AdjustedCIHigh: adj, QuotedAdjustedHigh: quoted}
+	if !favorableCPU(cr.VerdictCode, adj, budget) {
+		return c, "valid CPU result in the fixed on-off report that is not favorable, counted", nil
 	}
-	return &carriedCPU{InstanceID: inst, VerdictCode: code, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh, AdjustedCIHigh: adj, QuotedAdjustedHigh: quoted},
-		"valid CPU result in the fixed on-off report that is not favorable, counted", nil
+	for _, t := range extra.texts {
+		if code, _ := parseReasonCode(t); verdictReasons[code].Class == classF {
+			c.BlockerOnly = true
+			return c, "favorable CPU result in the fixed on-off report with a result-dependent reason: blocks within", nil
+		}
+	}
+	return nil, "favorable CPU result in the fixed on-off report, ignored", nil
 }
 
 // claimRunsProblems checks the ledger's runs of the claim roles: no role has
@@ -1008,6 +1022,9 @@ func claimRunsProblems(where string, led ledgerInput, closedPresent bool) []stri
 	return out
 }
 
+// claimInputRoles are the verdict input roles the ledger holds claim runs of.
+var claimInputRoles = []string{roleFixedOnOff, roleFixedAA, roleClosedOnOff, roleClosedAA, roleLossRun}
+
 // verdictLedgerProblems requires a supplied verdict's inputs to be the ledger's
 // complete runs of their roles, by hash.
 func verdictLedgerProblems(where, path string, v overheadVerdict, completeSHA map[string]string) []string {
@@ -1016,6 +1033,11 @@ func verdictLedgerProblems(where, path string, v overheadVerdict, completeSHA ma
 	for _, in := range v.Inputs {
 		want, ok := completeSHA[in.Role]
 		if !ok {
+			// An input of a claim role with no complete run in the ledger is
+			// another run's.
+			if slices.Contains(claimInputRoles, in.Role) {
+				out = append(out, fmt.Sprintf("%s: verdict %s input %s has no complete %s run in the ledger: the verdict is over another run", where, path, in.Role, in.Role))
+			}
 			continue
 		}
 		seen[in.Role] = true

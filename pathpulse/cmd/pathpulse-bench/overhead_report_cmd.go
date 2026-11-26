@@ -168,6 +168,58 @@ func favorableCPU(code string, adjHigh, budget float64) bool {
 	return code == verdictWithin || (code == verdictNoDiff && adjHigh < budget)
 }
 
+// cpuResultFor is the fixed-load CPU headline of an on-off analysis, with the
+// reasons that depend on its result (the A/A precision gate, the negative
+// anomaly, the system-below-agent, sign-flip and crossover cross-checks). aa is
+// nil when there is no A/A to judge the precision against. The verdict and the
+// summary's report-derived carry both use it, so they cannot differ.
+func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, budget float64, raw []byte) (headlineResult, reasonList, error) {
+	cpu := headlineResult{
+		Name: fmt.Sprintf("CPU delta at %s (fixed load)", on.Load), Unit: "% of one CPU, agent-on minus agent-off, system-wide",
+		Load: on.Load, BudgetPct: &budget, OnOff: on,
+	}
+	if aa != nil {
+		cpu.AA = *aa
+	}
+	cpu.RateShortfallAdjustmentPct = &rate.ShortfallPct
+	cpu.PacerDiagnostic = &rate.Pacer
+	var extra reasonList
+	if !on.hasStats() {
+		cpu.VerdictCode = verdictInsufficient
+		cpu.VerdictText = "no verdict: " + on.StatsUnavailable
+		return cpu, extra, nil
+	}
+	tAdjHigh := on.Headline.Stats.CIHigh + rate.ShortfallPct
+	xo, err := crossoverFor(on.Pairs, rate)
+	if err != nil {
+		return headlineResult{}, reasonList{}, err
+	}
+	quoted := quotedAdjustedHigh(tAdjHigh, &xo)
+	cpu.VerdictCode, cpu.VerdictText = cpuVerdictQuoted(on.Headline.Stats, rate.ShortfallPct, budget, quoted)
+	rawHigh := on.Headline.Stats.CIHigh
+	adjHigh := tAdjHigh
+	cpu.CIHigh, cpu.AdjustedCIHigh, cpu.QuotedAdjustedHigh = &rawHigh, &adjHigh, &quoted
+	below := adjHigh < budget
+	cpu.WithinBudget = &below
+	if aa != nil && aa.hasStats() {
+		prec, precReason := aaPrecisionFor(cpu.VerdictCode, aa.Headline.Stats.HalfWidth, adjHigh, budget)
+		cpu.AAPrecision = &prec
+		extra.add(roleFixedAA, precReason)
+	}
+	if cpu.VerdictCode == verdictAnomalyNegative {
+		extra.add(roleFixedOnOff, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
+	}
+	sum := sha256.Sum256(raw)
+	sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, budget, binary.BigEndian.Uint64(sum[:8]))
+	cpu.SignFlipCI = sf
+	xoReason := xo.applyGate(cpu.VerdictCode, on.Headline.Stats, adjHigh, budget)
+	cpu.CrossoverCI = &xo
+	extra.add(roleFixedOnOff, systemBelowAgentReason(rawHigh, meanAgentPct(on)))
+	extra.add(roleFixedOnOff, sfReason)
+	extra.add(roleFixedOnOff, xoReason)
+	return cpu, extra, nil
+}
+
 // aaPrecisionFor evaluates the A/A precision gate for the CPU headline.
 func aaPrecisionFor(code string, halfWidth, adjHigh, budget float64) (aaPrecision, string) {
 	p := aaPrecision{HalfWidth: halfWidth, Cap: aaMaxHalfWidthFrac * budget, GateApplied: favorableCPU(code, adjHigh, budget)}
@@ -467,45 +519,9 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	if err != nil {
 		return overheadVerdict{}, err
 	}
-	cpu := headlineResult{
-		Name: fmt.Sprintf("CPU delta at %s (fixed load)", on.Load), Unit: "% of one CPU, agent-on minus agent-off, system-wide",
-		Load: on.Load, BudgetPct: &budget, OnOff: on, AA: aa,
-	}
-	cpu.RateShortfallAdjustmentPct = &rate.ShortfallPct
-	cpu.PacerDiagnostic = &rate.Pacer
-	var extra reasonList
-	if on.hasStats() {
-		tAdjHigh := on.Headline.Stats.CIHigh + rate.ShortfallPct
-		xo, err := crossoverFor(on.Pairs, rate)
-		if err != nil {
-			return overheadVerdict{}, err
-		}
-		quoted := quotedAdjustedHigh(tAdjHigh, &xo)
-		cpu.VerdictCode, cpu.VerdictText = cpuVerdictQuoted(on.Headline.Stats, rate.ShortfallPct, budget, quoted)
-		rawHigh := on.Headline.Stats.CIHigh
-		adjHigh := tAdjHigh
-		cpu.CIHigh, cpu.AdjustedCIHigh, cpu.QuotedAdjustedHigh = &rawHigh, &adjHigh, &quoted
-		below := adjHigh < budget
-		cpu.WithinBudget = &below
-		if aa.hasStats() {
-			prec, precReason := aaPrecisionFor(cpu.VerdictCode, aa.Headline.Stats.HalfWidth, adjHigh, budget)
-			cpu.AAPrecision = &prec
-			extra.add(roleFixedAA, precReason)
-		}
-		if cpu.VerdictCode == verdictAnomalyNegative {
-			extra.add(roleFixedOnOff, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
-		}
-		sum := sha256.Sum256(fixedOnOff.Raw)
-		sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, budget, binary.BigEndian.Uint64(sum[:8]))
-		cpu.SignFlipCI = sf
-		xoReason := xo.applyGate(cpu.VerdictCode, on.Headline.Stats, adjHigh, budget)
-		cpu.CrossoverCI = &xo
-		extra.add(roleFixedOnOff, systemBelowAgentReason(rawHigh, meanAgentPct(on)))
-		extra.add(roleFixedOnOff, sfReason)
-		extra.add(roleFixedOnOff, xoReason)
-	} else {
-		cpu.VerdictCode = verdictInsufficient
-		cpu.VerdictText = "no verdict: " + on.StatsUnavailable
+	cpu, extra, err := cpuResultFor(on, &aa, rate, budget, fixedOnOff.Raw)
+	if err != nil {
+		return overheadVerdict{}, err
 	}
 	gate := fillHeadline(&cpu, roleFixedOnOff, roleFixedAA)
 	gate.addList(extra)

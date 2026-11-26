@@ -1045,7 +1045,11 @@ func (s overheadSummary) summary() string {
 			if c := r.Carried; c != nil {
 				p("    carried forward: %s; %d on arms with a VmHWM, max %.2f MiB (over budget: %v)\n", c.CPUNote, c.OnArms, mib(c.MaxVmHWMBytes), c.MemoryOverBudget)
 				if c.CPU != nil {
-					p("    CPU %s: mean %+.4f, 95%% CI %+.4f to %+.4f, adjusted upper bound %+.4f, n %d\n", c.CPU.VerdictCode, c.CPU.Mean, c.CPU.CILow, c.CPU.CIHigh, c.CPU.AdjustedCIHigh, c.CPU.N)
+					label := c.CPU.VerdictCode
+					if c.CPU.BlockerOnly {
+						label = "blocker (favorable on t, but a result-dependent check fails; counts for no bound and blocks within)"
+					}
+					p("    CPU %s: mean %+.4f, 95%% CI %+.4f to %+.4f, adjusted upper bound %+.4f, n %d\n", label, c.CPU.Mean, c.CPU.CILow, c.CPU.CIHigh, c.CPU.AdjustedCIHigh, c.CPU.N)
 				}
 			}
 		}

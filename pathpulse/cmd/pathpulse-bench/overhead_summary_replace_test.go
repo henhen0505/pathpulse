@@ -1,6 +1,8 @@
 package main
 
 import (
+	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -155,6 +157,20 @@ func TestIncompleteBlockOnArmIsGated(t *testing.T) {
 // the A/A half-width reason (an F code).
 func ledgerVerdictFixture(t *testing.T, aaDeltas []float64) (*incFix, overheadVerdict, int) {
 	t.Helper()
+	return ledgerVerdictFixtureWith(t, ohrOnDeltas, aaDeltas, lossComplete)
+}
+
+// How the ledger fixture's loss run ended.
+const (
+	lossComplete = iota
+	lossPartialRun
+)
+
+// ledgerVerdictFixtureWith is ledgerVerdictFixture with the on-off deltas and
+// the loss run's end chosen. A partial loss run is not given to the verdict, as
+// overhead-report refuses a partial one.
+func ledgerVerdictFixtureWith(t *testing.T, onDeltas, aaDeltas []float64, lossEnd int) (*incFix, overheadVerdict, int) {
+	t.Helper()
 	saved := protocolLossTolerance
 	protocolLossTolerance = ohrLossTol
 	t.Cleanup(func() { protocolLossTolerance = saved })
@@ -176,25 +192,31 @@ func ledgerVerdictFixture(t *testing.T, aaDeltas []float64) (*incFix, overheadVe
 		}
 		return in
 	}
-	on := complete(ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas, nil))
+	on := complete(ohrReport(overheadOnOff, "fixed:1000", onDeltas, nil))
 	aa := complete(ohrReport(overheadAA, "fixed:1000", aaDeltas, nil))
 
-	lrep := ohrLossReport()
-	x.onSetup(&lrep.Provenance.Host)
-	lrun := x.book.begin(lossStart(lrep))
-	ohrPatchRef(&lrep.LedgerRef, lrun)
-	lraw := mustJSON(t, lrep)
-	lpath := x.writeReport(lraw)
-	if err := lrun.finish(endComplete, lpath, ledgerCounts{Points: intPtr(len(lrep.Points)), Runs: intPtr(6)}, nil); err != nil {
-		t.Fatal(err)
-	}
-	loss, err := loadLossRunBytes(lpath, lraw)
-	if err != nil {
-		t.Fatal(err)
+	var loss *lossRunInput
+	if lossEnd == lossPartialRun {
+		x.partialLoss(nil)
+	} else {
+		lrep := ohrLossReport()
+		x.onSetup(&lrep.Provenance.Host)
+		lrun := x.book.begin(lossStart(lrep))
+		ohrPatchRef(&lrep.LedgerRef, lrun)
+		lraw := mustJSON(t, lrep)
+		lpath := x.writeReport(lraw)
+		if err := lrun.finish(endComplete, lpath, ledgerCounts{Points: intPtr(len(lrep.Points)), Runs: intPtr(6)}, nil); err != nil {
+			t.Fatal(err)
+		}
+		l, err := loadLossRunBytes(lpath, lraw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		loss = &l
 	}
 
 	led := x.book.load()
-	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, &loss, led, 3, true)
+	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, loss, led, 3, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,5 +282,134 @@ func TestLedgerVerdictRefusesAnomalyAndAgentResult(t *testing.T) {
 			supplyLostEvidence(x, idx, v)
 			wantRefusal(t, c.name, x.f.refusals(), c.want)
 		})
+	}
+}
+
+// With the fixed pair complete and the loss run interrupted, the required
+// verdict has no loss run to carry and says so; that is no reason to refuse it.
+// With a complete loss run in the ledger the same reason is refused.
+func TestLedgerVerdictLossRunMissingOnlyWithoutACompleteLossRun(t *testing.T) {
+	x, v, idx := ledgerVerdictFixtureWith(t, exceedsDeltas, ohrAADeltas, lossPartialRun)
+	if !slices.Contains(verdictReasonCodes(v), codeLossRunMissing) {
+		t.Fatalf("fixture verdict lacks %s: %q", codeLossRunMissing, verdictReasonCodes(v))
+	}
+	supplyLostEvidence(x, idx, v)
+	if rs := x.f.refusals(); len(rs) != 0 {
+		t.Fatalf("refused: %q", rs)
+	}
+	s, err := x.f.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := s.Replaced[0].Carried; c == nil || c.CPU == nil || c.CPU.VerdictCode != verdictExceeds {
+		t.Errorf("carried %+v, want the exceeding CPU result", c)
+	}
+
+	x, v, idx = ledgerVerdictFixtureWith(t, exceedsDeltas, ohrAADeltas, lossComplete)
+	addReason(&v, roleVerdict, codeLossRunMissing+": no --loss-run was given", false)
+	supplyLostEvidence(x, idx, v)
+	wantRefusal(t, "loss_run_missing with a complete loss run", x.f.refusals(), "class agent_result")
+}
+
+// Once the loss tolerance is pinned, a loss run recorded at another tolerance
+// is refused; at the pinned one it is accepted.
+func TestReplacementRefusesLossRunAtAnotherTolerance(t *testing.T) {
+	ohrPreregisterLossTolerance(t, ohrLossTol)
+	for _, c := range []struct {
+		name string
+		mut  func(*rateSweepReport)
+	}{
+		{"looser tolerance", func(r *rateSweepReport) { r.LossTolerance = ptr(int64(ohrLossTol + 4)) }},
+		{"no tolerance", func(r *rateSweepReport) { r.LossTolerance = nil }},
+	} {
+		x := newIncFix(t, false)
+		x.completeLoss(c.mut)
+		x.noEnd(x.aaStart())
+		x.refused(c.name, codeLossToleranceNotSet)
+	}
+	x := newIncFix(t, false)
+	x.completeLoss(nil)
+	x.noEnd(x.aaStart())
+	x.accepted()
+}
+
+// onOffCrossoverDeltas finds deterministic on-off deltas whose t interval is
+// below the budget while the crossover adjusted bound is not (breach), or for
+// which no cross-check fires (control). It returns them with the budget.
+func onOffCrossoverDeltas(t *testing.T, budget float64, breach bool) []float64 {
+	t.Helper()
+	rng := rand.New(rand.NewPCG(7, 11))
+	for range 400 {
+		z := make([]float64, 10)
+		for i := range z {
+			z[i] = rng.NormFloat64()
+		}
+		in := ohrWrite(t, ohrReport(overheadOnOff, "fixed:1000", z, nil), nil)
+		an, err := analyzeOverheadReport(in, seriesBusyDelta)
+		if err != nil || !an.hasStats() {
+			continue
+		}
+		rate, rr := rateAdjustmentFor(in)
+		if len(rr) > 0 {
+			continue
+		}
+		xo, err := crossoverFor(an.Pairs, rate)
+		if err != nil || xo.Error != "" {
+			continue
+		}
+		hi := an.Headline.Stats.CIHigh + rate.ShortfallPct
+		gap := xo.AdjustedHigh - hi
+		target := budget - 0.02 // t bound just below the budget
+		if !breach {
+			target = budget - 1.5
+		}
+		shift := target - hi
+		if breach && gap < 0.04 {
+			continue
+		}
+		d := make([]float64, len(z))
+		for i := range z {
+			d[i] = z[i] + shift
+		}
+		in = ohrWrite(t, ohrReport(overheadOnOff, "fixed:1000", d, nil), nil)
+		an, _ = analyzeOverheadReport(in, seriesBusyDelta)
+		rate, _ = rateAdjustmentFor(in)
+		cpu, extra, err := cpuResultFor(an, nil, rate, budget, in.Raw)
+		if err != nil || !favorableCPU(cpu.VerdictCode, *cpu.AdjustedCIHigh, budget) {
+			continue
+		}
+		if breach == (len(extra.texts) > 0) {
+			return d
+		}
+	}
+	t.Fatalf("no on-off deltas with breach = %v found", breach)
+	return nil
+}
+
+// A favorable on-off result whose crossover bound reaches the budget cannot
+// count for "within" when the A/A has no end line and no verdict exists: it is
+// carried as a blocker, as the verdict would have flagged it.
+func TestReplacementCarriesOnOffCrossoverBreachAsBlocker(t *testing.T) {
+	x := newIncFix(t, false)
+	x.completeOverheadDeltas(overheadOnOff, "fixed:1000", onOffCrossoverDeltas(t, 3, true))
+	x.noEnd(x.aaStart())
+	c := x.accepted().Carried
+	if c == nil || c.CPU == nil || !c.CPU.BlockerOnly {
+		t.Fatalf("carried %+v, want a blocker", c)
+	}
+	s, err := x.f.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := s.Setups[0].Headline; h.VerdictCode == verdictWithin || !strings.Contains(h.Verdict, "blocks within") {
+		t.Errorf("setup headline %+v, want not within", h)
+	}
+
+	// Control: with no cross-check firing, the favorable result is ignored.
+	x = newIncFix(t, false)
+	x.completeOverheadDeltas(overheadOnOff, "fixed:1000", onOffCrossoverDeltas(t, 3, false))
+	x.noEnd(x.aaStart())
+	if c := x.accepted().Carried; c == nil || c.CPU != nil {
+		t.Errorf("control carried %+v, want no CPU result", c)
 	}
 }
