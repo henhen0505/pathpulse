@@ -87,6 +87,9 @@ type Engine struct {
 	log      *slog.Logger
 
 	aggregator *aggregate.Aggregator
+	// history keeps the last completed windows for the "windows" request. It is
+	// written only by onWindowComplete (pipelineG) and read by any goroutine.
+	history *windowHistory
 
 	eventChan     chan bpf.Event
 	topReqChan    chan topRequest
@@ -252,6 +255,7 @@ func NewEngine(source EventSource, enricher enrich.Enricher, window time.Duratio
 		topReqChan:    make(chan topRequest, topReqChanCap),
 		subscriberOps: make(chan subscriberOp, subscriberOpsCap),
 		done:          make(chan struct{}),
+		history:       newWindowHistory(HistoryMaxWindows, HistoryMaxEdges),
 		clock:         batch.SystemClock,
 		ringInterval:  DefaultRingPollInterval,
 		syncCap:       defaultSyncCap,
@@ -287,6 +291,8 @@ func (e *Engine) Batches() <-chan batch.Batch {
 // pipelineG only, must never block, and must never panic.
 func (e *Engine) onWindowComplete(w aggregate.Window) {
 	e.aggregatorWindowsCompleted.Add(1)
+	// Bookkeeping only: w is not copied (see windowHistory).
+	e.history.add(w, e.aggregator.EdgeCardinalityOverflow())
 	if e.batchChan == nil {
 		return
 	}
@@ -931,10 +937,19 @@ func (e *Engine) HealthSnapshot() HealthSnapshot {
 		BPFStats:                   bpfStats,
 		BPFRunStats:                runStats,
 		BPFStatsEnabled:            runStatsEnabled,
+		WindowHistoryEdges:         e.history.edgeCount(),
+		WindowHistoryDropped:       e.history.droppedCount(),
 		OutcomeCounts:              e.outcomes.snapshot(),
 		InternalInconsistency:      e.outcomes.inconsistent.Load(),
 		RunStatsReadErrors:         e.runStatsReadErrors.Load(),
 	}
+}
+
+// Windows returns the retained completed aggregation windows that ended after
+// sinceNS (see WindowsResponse). It reads the history directly and never goes
+// through pipelineG, so it cannot delay event processing.
+func (e *Engine) Windows(sinceNS uint64) WindowsResponse {
+	return e.history.since(sinceNS)
 }
 
 // Census takes a census of the kernel connections map, validated against the

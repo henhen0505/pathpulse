@@ -16,7 +16,7 @@ Linux host
 │          │ fixed-width events                                       │
 │          v                                                          │
 │ Go agent: decode -> enrich -> bounded windows                        │
-│          ├── local Unix socket: live/top                            │
+│          ├── local Unix socket: live/top/windows/census             │
 │          ├── 127.0.0.1:PORT: health/readiness/metrics/top JSON      │
 │          └── bounded summary batches                                │
 └───────────────────────────────────────┬─────────────────────────────┘
@@ -154,6 +154,11 @@ Aggregation keys begin with:
 ```text
 (cgroup_id, tgid/command, address_family, destination_address, destination_port)
 ```
+
+The agent also keeps the last 24 completed windows (at most 20,000 edges in
+total) in memory and serves them read-only on the Unix socket (`windows`
+request). It is always on and costs one append per window; the benchmark reads
+it as the ground truth for CPU arms.
 
 The human/JSON view may show these high-cardinality keys. Prometheus exposes
 agent health only by default—events, drops, misses, queue depth, attach status,

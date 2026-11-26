@@ -335,6 +335,8 @@ func TestHealthSnapshotJSON(t *testing.T) {
 		DecodeErrors:               10,
 		RingReadErrors:             11,
 		RingPollIntervalMS:         50,
+		WindowHistoryEdges:         12,
+		WindowHistoryDropped:       13,
 		BPFStats: map[string]uint64{
 			"ring_reserve_failed": 7,
 			"outcome_dropped":     8,
@@ -373,6 +375,8 @@ func TestHealthSnapshotJSON(t *testing.T) {
 		"go_run_stats_read_errors":        0,
 		"go_internal_inconsistency":       0,
 		"ring_poll_interval_ms":           50,
+		"go_window_history_edges":         12,
+		"go_window_history_dropped":       13,
 		"uptime_seconds":                  42,
 		"live_subscribers":                3,
 	}

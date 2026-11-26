@@ -54,6 +54,12 @@ type HealthSnapshot struct {
 	// counts events no hook sequence can produce.
 	OutcomeCounts         map[string]uint64
 	InternalInconsistency uint64
+	// WindowHistoryEdges is a gauge: the edges held across the retained
+	// completed windows. WindowHistoryDropped counts windows evicted from the
+	// history by its window or edge cap. Both are on /metrics only, not in
+	// CounterMap, so batches' agent_counters keep their shape.
+	WindowHistoryEdges   uint64
+	WindowHistoryDropped uint64
 }
 
 // CounterMap returns the cumulative go_* and bpf_* counters keyed by their
@@ -111,13 +117,15 @@ func (h HealthSnapshot) Occupancy() (occupancy int64, ok bool) {
 // documented /metrics shape.
 func (h HealthSnapshot) MarshalJSON() ([]byte, error) {
 	counters := h.CounterMap()
-	flat := make(map[string]any, len(counters)+len(h.BPFRunStats)+6)
+	flat := make(map[string]any, len(counters)+len(h.BPFRunStats)+8)
 	for k, v := range counters {
 		flat[k] = v
 	}
 	flat["uptime_seconds"] = h.UptimeSeconds
 	flat["live_subscribers"] = uint64(h.LiveSubscribers)
 	flat["ring_poll_interval_ms"] = h.RingPollIntervalMS
+	flat["go_window_history_edges"] = h.WindowHistoryEdges
+	flat["go_window_history_dropped"] = h.WindowHistoryDropped
 	if occ, ok := h.Occupancy(); ok {
 		flat["bpf_occupancy"] = occ
 	}

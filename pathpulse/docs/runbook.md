@@ -73,6 +73,8 @@ JSON keys (`internal/agent/health.go`).
 | `go_enrichment_misses` | cgroup-to-unit-name resolution failed (both `/proc` and `/sys/fs/cgroup` fallback) | Process exited before enrichment, or cgroup ID reuse raced the cache TTL | Informational; numeric cgroup ID remains authoritative (ADR 0005) |
 | `go_edge_cardinality_overflow` | A new `EdgeKey` was rejected because the current window already holds `DefaultMaxEdges` unique edges | Destination cardinality exceeded the bound; existing edges keep accumulating, new ones are dropped for the rest of the window | Investigate if sustained (see section 3, "high destination cardinality") |
 | `go_aggregator_windows_completed` | A 5s aggregation window rotated | Informational; expected steady climb (~1 every 5s) | Informational |
+| `go_window_history_edges` | Gauge, `/metrics` only: edges held across the completed windows in the window history (see "Reading the window history") | Memory in use by the history, at most 20,000 edges (about 4 MB, 200 bytes per edge measured) | Informational |
+| `go_window_history_dropped` | Counter, `/metrics` only: completed windows evicted from the history because it held 24 windows or would exceed 20,000 edges | A consumer that reads the history less than every two minutes at the default window, or windows with many edges (two full windows of 10,000 fill it) | Informational; a reader that needs a dropped window gets `dropped: true` |
 | `go_recursion_read_errors` | A read of the per-program recursion-miss counters failed, so that snapshot has no `bpf_recursion_misses_*` keys | The kernel refused the program-info read | Expected 0; investigate if it climbs |
 | `go_ring_polls` | readerG drain passes, including ones that ended in a read error | Informational; with pacing it should run at about min(events/s, 1000/`ring_poll_interval_ms` + synced queries/s) (see section 3, "pacing health") | Informational |
 | `go_decode_errors` | Ring records that did not decode (skipped, never delivered) | An ABI mismatch between the BPF object and the Go decoder, or a corrupt record | Urgent: expected 0. Do not trust the rest of the counters until it is explained |
@@ -411,6 +413,53 @@ host is quiet, never inside a measurement window, and not in a loop.
 - **`stat_sums_error` set.** An impossible counter: a count was lost or double
   counted. Do not rely on the counters until explained.
 
+### Reading the window history
+
+The agent keeps the last 24 completed aggregation windows (two minutes at the
+default 5 s window) in memory, always on and with no flag, within a total of
+20,000 edges across the retained windows. A window completes when the first
+event after its end arrives (or at shutdown), and is appended to the history
+then; nothing else runs per event. When a new window would exceed either cap the
+oldest windows are dropped first and counted in `go_window_history_dropped`;
+`go_window_history_edges` is the edges currently held. Its memory and CPU are
+part of the measured agent.
+
+It is served on the Unix socket only, read-only, as one JSON line (no TCP
+endpoint, no live subscriber):
+
+```sh
+echo '{"type":"windows","since_ns":0}' | socat - UNIX-CONNECT:/run/pathpulse/pathpulse.sock | jq .
+```
+
+`since_ns` selects the windows whose `end_ns` is greater than it. The response:
+
+```json
+{"windows": [{"start_ns": 0, "end_ns": 0, "edge_cardinality_overflow": 0,
+              "edges": [{"cgroup_id": 0, "tgid": 0, "command": "", "destination_addr": "",
+                         "destination_port": 0, "address_family": 2, "attempts": 0,
+                         "established": 0, "failed": 0, "retransmits": 0, "duration_min_ns": 0,
+                         "duration_max_ns": 0, "duration_sum_ns": 0, "duration_count": 0}]}],
+ "dropped": false, "dropped_total": 0}
+```
+
+- Times are `CLOCK_MONOTONIC` nanoseconds (the base of an event's
+  `observed_at_ns`), not wall-clock. `start_ns` is the first event's time and
+  `end_ns` is `start_ns` plus the window length; a window cut short by shutdown
+  keeps its nominal end. Windows are not contiguous: one starts at the first
+  event after the previous one ended.
+- `dropped` is true when an evicted window ended after `since_ns`, so the list
+  may lack part of the span asked for. `dropped_total` is the evictions since
+  start. A reader must treat `dropped: true` as missing data.
+- `edge_cardinality_overflow` is the number of events of that window that were
+  not recorded because it already held the maximum number of edges.
+- A window that alone holds more than 20,000 edges (possible only with a larger
+  per-window limit) is not retained and counts as one drop.
+- The agent never closes a window on a timer. Quiet host, no event, no
+  completion: to read the window that holds a given instant, wait until the
+  in-progress window (`top`'s `window.start_ns`) started after that instant;
+  any connection event, such as an HTTP request to the daemon, closes the old
+  window once its end has passed.
+
 ### Generator ground truth
 
 `pathpulse-bench` checks the agent's attribution against its own record of what
@@ -448,10 +497,27 @@ measurement. CPU blocks read no live stream. Their check is in
 `groundtruth_cpu.go`: the edge stats of every completed window of the arm, summed
 per (tgid, comm, destination), with no foreign-identity edge to the target,
 `Failed == 0` and exact count completeness against the arm's attempts and
-successes. It has no input source yet: the daemon keeps no history of completed
-windows, `/api/v1/top` answers from the window in progress, and the one path
-that exports completed windows (`--collector-url`) is one a claim run must not
-enable. It is therefore not wired into the overhead arms.
+successes. Its input is the daemon's window history (see "Reading the window
+history"), which needs no collector. Each overhead on arm, after its load has
+drained and its census is taken (outside the measurement window), does this:
+
+1. polls `/api/v1/top` every 250 ms until the in-progress window started after
+   the drain end, for at most one window length plus 5 s (each poll's connection
+   to the daemon is the event that closes the old window);
+2. reads the windows once on the Unix socket with `since_ns` at the load start;
+3. keeps the windows that overlap `[load start, drain end]` (monotonic ns taken
+   just before the load starts and just after it drains), sums the generator's
+   edges and runs the check with the arm's own successes and attempts.
+
+The result is `ground_truth_cpu` on the arm: the status, the check, and the
+window counts. The inputs are missing (status `inputs_missing`, the check not
+run) when the daemon returns an error, the history reports a dropped window of
+the span, the last window did not complete in time, a used window also overlaps
+another arm's load interval (every arm's interval is recorded; settle keeps
+them apart, this asserts it), or the load had not drained. An off arm has no
+agent and records `not_applicable`. This is recorded only; nothing gates on it
+yet. An arm longer than 24 windows (two minutes at 5 s) loses its first windows
+to the cap and is inputs missing.
 
 **Pre-fix negative control.** The pre-fix agent (`e3525a7`) lost 680 and 548
 outcomes at closed load with 0 counted losses, so the completeness check must

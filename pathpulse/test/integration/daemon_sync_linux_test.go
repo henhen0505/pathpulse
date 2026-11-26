@@ -32,13 +32,18 @@ type syncedDaemon struct {
 
 func startSyncedDaemon(t *testing.T, interval time.Duration) *syncedDaemon {
 	t.Helper()
+	return startSyncedDaemonWindow(t, interval, 30*time.Second)
+}
+
+func startSyncedDaemonWindow(t *testing.T, interval, window time.Duration) *syncedDaemon {
+	t.Helper()
 	source, err := pathbpf.Open()
 	if err != nil {
 		t.Fatalf("open eBPF source (run as root): %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	enricher := enrich.NewCachingEnricher(&noopResolver{}, 60*time.Second, 100)
-	engine := agent.NewEngine(source, enricher, 30*time.Second, aggregate.DefaultMaxEdges, agent.WithRingPollInterval(interval))
+	engine := agent.NewEngine(source, enricher, window, aggregate.DefaultMaxEdges, agent.WithRingPollInterval(interval))
 
 	d := &syncedDaemon{
 		engine:     engine,

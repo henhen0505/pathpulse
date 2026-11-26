@@ -129,6 +129,13 @@ type overheadEnv struct {
 	// censusFor returns the census source for a daemon socket path; nil gives
 	// a source that records not_taken.
 	censusFor func(socketPath string) censusSource
+	// monoNow reads CLOCK_MONOTONIC in ns, the base of the agent's window
+	// bounds; windowTruth reads the daemon's completed windows; intervals holds
+	// every arm's load span. Any left nil makes an on arm's window ground truth
+	// inputs missing.
+	monoNow     func() uint64
+	windowTruth windowTruthSource
+	intervals   *intervalLog
 }
 
 // census is the census source for the daemon listening on socketPath.
@@ -182,6 +189,10 @@ func liveOverheadEnv(clkTck int64) *overheadEnv {
 		identityOK: verifyAgent,
 		now:        time.Now,
 		censusFor:  liveCensusSource,
+
+		monoNow:     monoNowNS,
+		windowTruth: liveWindowTruthSource(),
+		intervals:   &intervalLog{},
 	}
 }
 
@@ -313,6 +324,11 @@ type armResult struct {
 
 	AgentAbsentVerified bool         `json:"agent_absent_verified"`
 	Agent               *onArmResult `json:"agent,omitempty"`
+
+	// GroundTruthCPU is the arm's generator counts checked against the daemon's
+	// completed windows (groundtruth_cpu.go): not_applicable for an arm with no
+	// agent. Recorded only; nothing gates on it here.
+	GroundTruthCPU *cpuArmGroundTruth `json:"ground_truth_cpu,omitempty"`
 
 	// Incomplete is set only on an arm a fatal error cut short: the phase it
 	// was in and the error. The arm keeps every reason and reading collected
@@ -469,6 +485,14 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	if err != nil {
 		return ctxFail(codeLoadCreate, "%v", err)
 	}
+	var loadStartNS uint64
+	if env.monoNow != nil {
+		loadStartNS = env.monoNow()
+	}
+	intervalID := -1
+	if env.intervals != nil {
+		intervalID = env.intervals.add(loadInterval{Label: label, Block: blockIdx, Position: position, StartNS: loadStartNS})
+	}
 	stopLoad := load.Start(ctx)
 	defer stopLoad()
 
@@ -519,6 +543,13 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 	phase = phaseDrain
 	stopLoad()
 	arm.LoadDrained = load.Wait(dialWaitLimit)
+	var loadEndNS uint64
+	if env.monoNow != nil {
+		loadEndNS = env.monoNow()
+		if env.intervals != nil {
+			env.intervals.setEnd(intervalID, loadEndNS)
+		}
+	}
 	if !arm.LoadDrained {
 		arm.invalidate(codeLoadNotDrained, "the load generator had not drained after %v", dialWaitLimit)
 	}
@@ -538,10 +569,15 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 
 	if withAgent {
 		phase = phasePost
-		if err := arm.finishOn(ctx, env, handle, base, spec, m0, censusPre); err != nil {
+		truth := cpuTruthInput{
+			Target: target, NumIPs: cfg.Load.NumIPs, IntervalID: intervalID,
+			LoadStartNS: loadStartNS, LoadEndNS: loadEndNS, Drained: arm.LoadDrained, Final: final,
+		}
+		if err := arm.finishOn(ctx, env, handle, base, spec, m0, censusPre, truth); err != nil {
 			return arm, err
 		}
 	} else {
+		arm.GroundTruthCPU = notApplicableCPUTruth()
 		phase = phaseAbsentCheck
 		if err := requireAgentAbsent(ctx, env); err != nil {
 			if ctx.Err() != nil {
@@ -603,7 +639,7 @@ func (a *armResult) measure(env *overheadEnv, cfg overheadConfig, t0, t1 time.Ti
 
 // finishOn drains the daemon, reads its memory and counters, stops it and
 // applies the treatment check. A non-nil error is fatal (context ended).
-func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemonHandle, base string, spec daemonSpec, m0 map[string]uint64, censusPre *censusRecord) error {
+func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemonHandle, base string, spec daemonSpec, m0 map[string]uint64, censusPre *censusRecord, truth cpuTruthInput) error {
 	on := &onArmResult{PID: handle.PID(), LogPath: spec.LogPath, MetricsPre: m0}
 	on.CensusPre = censusPre
 	a.Agent = on
@@ -636,6 +672,16 @@ func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemo
 	// census, dump; then H and R from the two censuses. Taken even when the
 	// drain failed, so the report shows what the census saw.
 	on.closeAccounting(ctx, env.census(spec.SocketPath))
+
+	// After the census, so the nudges the wait makes cannot touch the exact
+	// accounting, and before the memory read, so VmHWM includes the history at
+	// its size at the end of the arm.
+	truth.Socket, truth.Base, truth.Window = spec.SocketPath, base, spec.Window
+	gt, err := env.cpuArmTruth(ctx, truth)
+	if err != nil {
+		return err
+	}
+	a.GroundTruthCPU = gt
 
 	if mem, err := env.status(handle.PID()); err != nil {
 		a.invalidate(codeVMStatusRead, "%v", err)

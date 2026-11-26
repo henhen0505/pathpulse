@@ -5,12 +5,9 @@ package main
 // checked against the generator's own counts. There is no live tap and no
 // window change.
 //
-// This file is the checking half only. It takes the arm's windows as input.
-// The daemon keeps no history of completed windows and /api/v1/top answers
-// from the window in progress, so nothing in the bench can produce that input
-// for a claim-configuration arm yet (see the runbook, "Generator ground
-// truth"). The one path the daemon has, the collector batch output, needs
-// --collector-url, which a claim run must not set.
+// This file is the checking half. It takes the arm's windows as input;
+// groundtruth_cpu_history.go gets them from the daemon's window history (see
+// the runbook, "Generator ground truth").
 //
 // Checks, with the arm's identity (comm, and tgid where the pid namespace
 // makes it checkable):

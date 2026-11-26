@@ -99,6 +99,8 @@ func handleUnixConn(ctx context.Context, conn net.Conn, engine *Engine) {
 		serveTopUnix(ctx, conn, engine, req.WindowNS, req.Limit)
 	case RequestTypeCensus:
 		serveCensusUnix(ctx, conn, engine)
+	case RequestTypeWindows:
+		_ = json.NewEncoder(conn).Encode(engine.Windows(req.SinceNS))
 	default:
 		_ = json.NewEncoder(conn).Encode(map[string]string{"error": fmt.Sprintf("unknown request type %q", req.Type)})
 	}
@@ -186,4 +188,33 @@ func QueryCensus(ctx context.Context, socketPath string) (bpf.CensusResult, erro
 		return bpf.CensusResult{}, fmt.Errorf("census: %s", raw.Error)
 	}
 	return raw.CensusResult, nil
+}
+
+// QueryWindows asks the daemon listening on socketPath for its retained
+// completed windows that ended after sinceNS (monotonic clock, see
+// WindowsResponse). It is a single read: no live subscriber is registered.
+func QueryWindows(ctx context.Context, socketPath string, sinceNS uint64) (WindowsResponse, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", socketPath)
+	if err != nil {
+		return WindowsResponse{}, fmt.Errorf("dial %s: %w", socketPath, err)
+	}
+	defer conn.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	if err := json.NewEncoder(conn).Encode(Request{Type: RequestTypeWindows, SinceNS: sinceNS}); err != nil {
+		return WindowsResponse{}, fmt.Errorf("send windows request: %w", err)
+	}
+	var raw struct {
+		WindowsResponse
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(conn).Decode(&raw); err != nil {
+		return WindowsResponse{}, fmt.Errorf("read windows response: %w", err)
+	}
+	if raw.Error != "" {
+		return WindowsResponse{}, fmt.Errorf("windows: %s", raw.Error)
+	}
+	return raw.WindowsResponse, nil
 }
