@@ -2,6 +2,7 @@ package main
 
 import (
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -64,15 +65,39 @@ func TestReplacementVerdictMustMatchLedger(t *testing.T) {
 		{Role: roleFixedOnOff, SHA256: good[roleFixedOnOff]},
 		{Role: roleFixedAA, SHA256: good[roleFixedAA]},
 	}}
-	if ps := verdictLedgerProblems("w", "v.json", v, good); len(ps) != 0 {
+	if ps := verdictLedgerProblems("w", "v.json", v, good, false); len(ps) != 0 {
 		t.Errorf("matching verdict refused: %q", ps)
 	}
 	rerun := v
 	rerun.Inputs = []inputRecord{{Role: roleFixedOnOff, SHA256: strings.Repeat("c", 64)}, v.Inputs[1]}
-	wantRefusal(t, "verdict over a rerun", verdictLedgerProblems("w", "v.json", rerun, good), "is over another run")
+	wantRefusal(t, "verdict over a rerun", verdictLedgerProblems("w", "v.json", rerun, good, false), "is over another run")
 	missing := v
 	missing.Inputs = v.Inputs[:1]
-	wantRefusal(t, "verdict without the A/A", verdictLedgerProblems("w", "v.json", missing, good), "has no "+roleFixedAA+" input")
+	wantRefusal(t, "verdict without the A/A", verdictLedgerProblems("w", "v.json", missing, good, false), "has no "+roleFixedAA+" input")
+
+	// A loss-run input when the ledger has no complete loss run is another run's.
+	loss := v
+	loss.Inputs = append(slices.Clone(v.Inputs), inputRecord{Role: roleLossRun, SHA256: strings.Repeat("d", 64)})
+	wantRefusal(t, "verdict with a loss run the ledger lacks", verdictLedgerProblems("w", "v.json", loss, good, false), "is over another run")
+
+	// A closed-load input when the setup has no closed reports is refused, accurately.
+	closed := v
+	closed.Inputs = append(slices.Clone(v.Inputs), inputRecord{Role: roleClosedOnOff, SHA256: strings.Repeat("e", 64)})
+	wantRefusal(t, "closed input without closed reports", verdictLedgerProblems("w", "v.json", closed, good, false), "have no closed reports")
+}
+
+// A verdict file whose path imitates the loss_run_missing reason text cannot
+// exempt the anomaly in it: the exemption is by code, not by text.
+func TestLedgerVerdictPathCannotExemptAnomaly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file names with quotes")
+	}
+	x, v, idx := ledgerVerdictFixtureWith(t, exceedsDeltas, ohrAADeltas, lossPartialRun)
+	addReason(&v, roleFixedOnOff, reasonAnomalyNegativeCPU+": resolved negative delta", false)
+	x.f.entries[idx].Evidence = append(x.f.entries[idx].Evidence,
+		x.f.writeEvidence(evidenceVerdict, `ev reason "loss_run_missing".json`, mustJSON(x.t, v)),
+		x.f.writeEvidence(evidenceAWSRecord, "aws.json", mustJSON(x.t, goodAWS())))
+	wantRefusal(t, "anomaly with a crafted path", x.f.refusals(), "class anomaly")
 }
 
 // A favorable verdict that carries a result-dependent reason cannot be dropped:
@@ -335,7 +360,8 @@ func TestReplacementRefusesLossRunAtAnotherTolerance(t *testing.T) {
 
 // onOffCrossoverDeltas finds deterministic on-off deltas whose t interval is
 // below the budget while the crossover adjusted bound is not (breach), or for
-// which no cross-check fires (control). It returns them with the budget.
+// which no cross-check fires (control). In the breach case the only reason
+// is crossover_disagrees. It returns them with the budget.
 func onOffCrossoverDeltas(t *testing.T, budget float64, breach bool) []float64 {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(7, 11))
@@ -378,8 +404,20 @@ func onOffCrossoverDeltas(t *testing.T, budget float64, breach bool) []float64 {
 		if err != nil || !favorableCPU(cpu.VerdictCode, *cpu.AdjustedCIHigh, budget) {
 			continue
 		}
-		if breach == (len(extra.texts) > 0) {
+		if !breach && len(extra.texts) == 0 {
 			return d
+		}
+		if breach && len(extra.texts) > 0 {
+			// The cross-check that fires must be the crossover disagreement.
+			only := true
+			for _, tx := range extra.texts {
+				if code, _ := parseReasonCode(tx); code != codeCrossoverDisagrees || verdictReasons[code].Class != classF {
+					only = false
+				}
+			}
+			if only {
+				return d
+			}
 		}
 	}
 	t.Fatalf("no on-off deltas with breach = %v found", breach)

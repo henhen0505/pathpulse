@@ -449,11 +449,13 @@ func withinRowChecks(path string, v overheadVerdict, budget float64) []string {
 // replacement evidence: F, anomaly, agent_result and protocol codes, and
 // unregistered ones. The verdict's lists are checked to be consistent first.
 func reasonClassProblems(path string, v overheadVerdict) []string {
-	return reasonClassProblemsFor(path, v, classF, classAnomaly, classAgentResult, classProtocol)
+	return reasonClassProblemsFor(path, v, nil, classF, classAnomaly, classAgentResult, classProtocol)
 }
 
 // reasonClassProblemsFor is reasonClassProblems for the given refused classes.
-func reasonClassProblemsFor(path string, v overheadVerdict, refused ...string) []string {
+// Reasons whose code is in exempt are skipped by code before any text is built.
+// The consistency check is never exempt.
+func reasonClassProblemsFor(path string, v overheadVerdict, exempt map[string]bool, refused ...string) []string {
 	if err := checkVerdictReasons(v); err != nil {
 		return []string{fmt.Sprintf("%s: %v", path, err)}
 	}
@@ -461,6 +463,9 @@ func reasonClassProblemsFor(path string, v overheadVerdict, refused ...string) [
 	check := func(where string, texts []string) {
 		for _, t := range texts {
 			code, _ := parseReasonCode(t)
+			if exempt[code] {
+				continue
+			}
 			if slices.Contains(refused, verdictReasons[code].Class) {
 				out = append(out, fmt.Sprintf("%s: the %s reason %q is class %s: never acceptable in replacement evidence", path, where, code, verdictReasons[code].Class))
 			}
@@ -818,14 +823,15 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 		v, rs := evidenceVerdictChecks(where, e, vs[0], host, ctx)
 		r = append(r, rs...)
 		if len(rs) == 0 || v.SchemaVersion != 0 {
-			for _, p := range reasonClassProblemsFor(vs[0].Ref.Path, v, classAnomaly, classAgentResult) {
-				// With no complete loss run in the ledger, the verdict cannot have one.
-				if _, lossDone := completeSHA[roleLossRun]; !lossDone && strings.Contains(p, fmt.Sprintf("reason %q", codeLossRunMissing)) {
-					continue
-				}
+			// With no complete loss run in the ledger, the verdict cannot have one.
+			var exempt map[string]bool
+			if _, lossDone := completeSHA[roleLossRun]; !lossDone {
+				exempt = map[string]bool{codeLossRunMissing: true}
+			}
+			for _, p := range reasonClassProblemsFor(vs[0].Ref.Path, v, exempt, classAnomaly, classAgentResult) {
 				r.add("%s: %s", where, p)
 			}
-			for _, p := range verdictLedgerProblems(where, vs[0].Ref.Path, v, completeSHA) {
+			for _, p := range verdictLedgerProblems(where, vs[0].Ref.Path, v, completeSHA, ctx.ClosedPresent) {
 				r.add("%s", p)
 			}
 			cv := carryVerdict(e.InstanceID, v, ctx)
@@ -971,7 +977,7 @@ func loadLossRunBytes(path string, raw []byte) (lossRunInput, error) {
 func carryOnOffReport(inst string, g regateResult, budget float64) (cpu *carriedCPU, note string, problems []string) {
 	an, err := analyzeOverheadReport(g.Input, seriesBusyDelta)
 	if err != nil {
-		return nil, "", []string{err.Error()}
+		return nil, "", []string{fmt.Sprintf("crossover: %s", err)}
 	}
 	if !an.hasStats() || an.Valid < minPublishBlocks {
 		return nil, "the fixed on-off report has no valid CPU section", nil
@@ -1027,7 +1033,7 @@ var claimInputRoles = []string{roleFixedOnOff, roleFixedAA, roleClosedOnOff, rol
 
 // verdictLedgerProblems requires a supplied verdict's inputs to be the ledger's
 // complete runs of their roles, by hash.
-func verdictLedgerProblems(where, path string, v overheadVerdict, completeSHA map[string]string) []string {
+func verdictLedgerProblems(where, path string, v overheadVerdict, completeSHA map[string]string, closedPresent bool) []string {
 	var out []string
 	seen := map[string]bool{}
 	for _, in := range v.Inputs {
@@ -1035,7 +1041,9 @@ func verdictLedgerProblems(where, path string, v overheadVerdict, completeSHA ma
 		if !ok {
 			// An input of a claim role with no complete run in the ledger is
 			// another run's.
-			if slices.Contains(claimInputRoles, in.Role) {
+			if !closedPresent && (in.Role == roleClosedOnOff || in.Role == roleClosedAA) {
+				out = append(out, fmt.Sprintf("%s: verdict %s has a closed-load input %s but the setup's used verdicts have no closed reports", where, path, in.Role))
+			} else if slices.Contains(claimInputRoles, in.Role) {
 				out = append(out, fmt.Sprintf("%s: verdict %s input %s has no complete %s run in the ledger: the verdict is over another run", where, path, in.Role, in.Role))
 			}
 			continue
