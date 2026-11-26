@@ -322,6 +322,11 @@ type runResult struct {
 	// exact_accounting). Recorded only; no claim blocker reads it yet.
 	accountingEvidence
 
+	// GroundTruth is the generator ground-truth check of a loss run (a run with
+	// --loss-tolerance): the live stream joined to the generator's own dial
+	// records. Recorded only; nothing reads its status yet. Other runs omit it.
+	GroundTruth *groundTruthResult `json:"ground_truth,omitempty"`
+
 	// NoUnexplainedLossSupported is true only when every listed condition
 	// holds; NoUnexplainedLossBlockers names the ones that failed.
 	NoUnexplainedLossSupported bool     `json:"no_unexplained_loss_supported"`
@@ -639,8 +644,25 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	var evidence accountingEvidence
 	evidence.CensusPre = censusSrc.pre(ctx)
 
+	// A loss run subscribes to the live stream before the generator starts and
+	// records every dial. The subscriber is an extra consumer on the daemon, so
+	// the run's CPU figures are not a CPU measurement.
+	var gtSess *gtSession
+	if cfg.HasLossTolerance {
+		gtSess = startGTSession(ctx, gtOptions{
+			Socket: cfg.DaemonSocket, Comm: cfg.Comm, Targets: []string{cfg.Target},
+			DialCap:   gtDialCapFor(rate, cfg.Warmup+cfg.Steady+cfg.Cooldown),
+			MaxEvents: gtMaxEventsFor(rate, cfg.Warmup+cfg.Steady+cfg.Cooldown),
+		}, fetch)
+		defer gtSess.abort()
+		if err := gtSess.Err(); err != nil {
+			fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: ground truth unavailable: %v\n", rate, runIndex, err)
+		}
+	}
+
 	twStart := readTWCounters(os.ReadFile)
 	gen := newRateGenerator(cfg.Target)
+	gen.log = gtSess.Log()
 	stopGen := startDialer(ctx, func(c context.Context) { gen.Run(c, rate) })
 	defer stopGen()
 
@@ -786,6 +808,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	if !drainStable {
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: pipeline counters still changing after %v drain limit\n", rate, runIndex, drainLimit)
 	}
+	gtSess.quiesce(ctx)
 	outerPost, err := fetch()
 	if err != nil {
 		return runResult{}, fmt.Errorf("outer-post metrics fetch: %w", err)
@@ -794,6 +817,13 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	// Quiescent point: generator stopped and pipeline drained. Dump, census,
 	// dump; then H and R from the two censuses.
 	evidence.closeAccounting(ctx, censusSrc)
+	var groundTruth *groundTruthResult
+	if gtSess != nil {
+		groundTruth = gtSess.finish(gtFinish{
+			MetricsPre: outerPre, MetricsPost: outerPost, Accounting: evidence.Accounting,
+			Drained: genDrained, RunSeconds: outerElapsed.Seconds(),
+		})
+	}
 	var tw twDeltas
 	tw.recordTWDeltas(os.ReadFile, twStart)
 	observerConnects := int64(observer.Count() - observerAtPre)
@@ -890,6 +920,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		cleanResult:                    clean,
 		recursionResult:                recursion,
 		accountingEvidence:             evidence,
+		GroundTruth:                    groundTruth,
 		throughput:                     tp,
 		NoUnexplainedLossSupported:     len(blockers) == 0,
 		NoUnexplainedLossBlockers:      blockers,
@@ -905,6 +936,19 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		BPFKernelMemWarning:            bpfWarning,
 		Steal:                          stealBetween(stealStart, stealEnd),
 	}, nil
+}
+
+// gtDialCapFor sizes a fixed-rate run's dial log: the dials the rate schedules
+// over the whole run, with headroom, so a run that stays on schedule never
+// truncates.
+func gtDialCapFor(rate int, total time.Duration) int {
+	return int(float64(rate)*total.Seconds()*1.5) + 4096
+}
+
+// gtMaxEventsFor bounds the buffered stream: a started and an outcome per
+// dial, retransmits, and other traffic on the host.
+func gtMaxEventsFor(rate int, total time.Duration) int {
+	return gtDialCapFor(rate, total)*4 + 1<<20
 }
 
 // minSteady and minWarmup are the shortest measured and warmup phases the

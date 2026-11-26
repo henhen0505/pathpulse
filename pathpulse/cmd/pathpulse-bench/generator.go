@@ -40,6 +40,12 @@ type rateGenerator struct {
 	now     func() time.Time
 	newWake func(period time.Duration) (wake <-chan time.Time, stop func())
 	dial    func(addr string, timeout time.Duration) (net.Conn, error)
+
+	// log, when set, records every successful dial (see dialLog). dialStamp is
+	// the dial it uses: it also returns the raw monotonic reading taken before
+	// connect(2). With no log the generator dials exactly as before.
+	log       *dialLog
+	dialStamp func(addr string, timeout time.Duration) (net.Conn, uint64, error)
 }
 
 // isPreConnectError reports whether a dial error came from socket(2), i.e.
@@ -66,6 +72,7 @@ func newRateGenerator(target string) *rateGenerator {
 		dial: func(addr string, timeout time.Duration) (net.Conn, error) {
 			return net.DialTimeout("tcp4", addr, timeout)
 		},
+		dialStamp: dialStamped,
 	}
 }
 
@@ -189,13 +196,25 @@ func (g *rateGenerator) Run(ctx context.Context, ratePerSec int) {
 
 func (g *rateGenerator) dialOnce() {
 	defer g.wg.Done()
-	conn, err := g.dial(g.target, 2*time.Second)
+	var conn net.Conn
+	var err error
+	var start, end uint64
+	if g.log != nil {
+		conn, start, err = g.dialStamp(g.target, 2*time.Second)
+		end = monoNowNS()
+	} else {
+		conn, err = g.dial(g.target, 2*time.Second)
+	}
 	if err != nil {
+		g.log.noteError()
 		g.errors.Add(1)
 		if isPreConnectError(err) {
 			g.preconnect.Add(1)
 		}
 		return
+	}
+	if g.log != nil {
+		g.log.addSuccess(conn, start, end, 0)
 	}
 	_ = conn.Close()
 }

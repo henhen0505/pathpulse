@@ -411,6 +411,69 @@ host is quiet, never inside a measurement window, and not in a loop.
 - **`stat_sums_error` set.** An impossible counter: a count was lost or double
   counted. Do not rely on the counters until explained.
 
+### Generator ground truth
+
+`pathpulse-bench` checks the agent's attribution against its own record of what
+it dialed. Each successful dial of a loss run (`rate-sweep --loss-tolerance`)
+and of `ground-truth` leaves a 24-byte record: local source address and port,
+and raw `CLOCK_MONOTONIC` readings before `connect(2)` and after the dial
+returned. The run subscribes to the agent's live stream (Unix socket, so pass
+`--daemon-socket`) and joins every event, whatever its destination or tgid, to
+the dial with the same source address and port whose window contains the
+event's start time. The `ground_truth` section of the report records:
+
+- misattribution: an event on a generator port under another comm, tgid or
+  destination, or a generator-looking event with no containing dial;
+- one-to-one violations: more than one started or outcome per dial, one event
+  in two dials, or a dial's started and outcome disagreeing;
+- misclassification: a matched outcome that is not `established`;
+- completeness: dials that succeeded minus dials with a matched established
+  outcome, against the counted losses (`outcome_dropped`, `stale_outcome_lost`,
+  `insert_fail_e2big`, `go_queue_overflow`, `go_decode_errors`,
+  `go_ring_read_errors`, and the census's change in unclaimed entries);
+- `go_live_subscriber_drops` over the run, which must be 0, and whether the dial
+  records or the buffered events were truncated.
+
+Status is `pass`, `fail` or `inputs_missing`. A short or broken stream (drops,
+truncation, a stream error) makes completeness unreadable, so it is reported
+as inputs missing rather than as a failed check. The tgid is compared only when
+`/proc/self/ns/pid` is the init namespace (`pid:[4026531836]`); a single-level
+NSpid is not enough (WSL shows one level and still differs from the kernel).
+Otherwise the result is `inputs_missing` with reason `pid_namespace`, and an
+event-against-event cross-check (the share of generator-comm events whose tgid
+differs from the most common one) is recorded as a diagnostic.
+
+The live subscriber costs the agent CPU, so a run that has one is not a CPU
+measurement. CPU blocks read no live stream. Their check is in
+`groundtruth_cpu.go`: the edge stats of every completed window of the arm, summed
+per (tgid, comm, destination), with no foreign-identity edge to the target,
+`Failed == 0` and exact count completeness against the arm's attempts and
+successes. It has no input source yet: the daemon keeps no history of completed
+windows, `/api/v1/top` answers from the window in progress, and the one path
+that exports completed windows (`--collector-url`) is one a claim run must not
+enable. It is therefore not wired into the overhead arms.
+
+**Pre-fix negative control.** The pre-fix agent (`e3525a7`) lost 680 and 548
+outcomes at closed load with 0 counted losses, so the completeness check must
+fail against it. Build it and run the diagnostic:
+
+```sh
+mkdir -p /tmp/pp-prefix
+git worktree add ../../pp-prefix e3525a7
+(cd ../../pp-prefix/pathpulse && CGO_ENABLED=0 go build -trimpath -o /tmp/pp-prefix/pathpulse ./cmd/pathpulse)
+sudo /tmp/pp-prefix/pathpulse run --socket /tmp/pp-prefix/pp.sock --http 127.0.0.1:7791 &
+sudo ./bin/pathpulse-bench ground-truth --agent-pid "$(pgrep -nx pathpulse)" \
+    --http http://127.0.0.1:7791 --daemon-socket /tmp/pp-prefix/pp.sock --workers 32 --duration 30s
+```
+
+The binary must be named `pathpulse` (the identity check matches the comm). The
+command exits non-zero unless the status is `pass`; against the pre-fix agent
+the expected result is status `fail` with `completeness` in `failures`. The
+pre-fix metrics lack `stale_outcome_lost` and `insert_fail_e2big` and it has no
+census; this mode records those terms as missing and counts them 0, which is the
+pre-fix state, and marks the result `diagnostic: true` so it is never a claim
+input. Run the same command against the fixed agent for the post-fix reading.
+
 ### Counters that should stay 0, and ones that may move
 
 Should stay 0 on a healthy host: `bpf_metadata_insert_fail` and its three

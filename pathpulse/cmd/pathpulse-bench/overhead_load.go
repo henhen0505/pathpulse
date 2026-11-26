@@ -182,6 +182,8 @@ type closedLoopDialer struct {
 	errors     atomic.Uint64
 	preconnect atomic.Uint64
 	wg         sync.WaitGroup
+	// log, when set, records every successful dial. Overhead arms never set it.
+	log *dialLog
 }
 
 func newClosedLoopDialer(targets []string, workers int) *closedLoopDialer {
@@ -213,13 +215,25 @@ func (c *closedLoopDialer) worker(ctx context.Context, w int) {
 			return
 		}
 		c.attempts.Add(1)
-		conn, err := net.DialTimeout("tcp4", c.targets[i%len(c.targets)], 2*time.Second)
+		var conn net.Conn
+		var err error
+		var start, end uint64
+		if c.log != nil {
+			conn, start, err = dialStamped(c.targets[i%len(c.targets)], 2*time.Second)
+			end = monoNowNS()
+		} else {
+			conn, err = net.DialTimeout("tcp4", c.targets[i%len(c.targets)], 2*time.Second)
+		}
 		if err != nil {
+			c.log.noteError()
 			c.errors.Add(1)
 			if isPreConnectError(err) {
 				c.preconnect.Add(1)
 			}
 			continue
+		}
+		if c.log != nil {
+			c.log.addSuccess(conn, start, end, uint16(i%len(c.targets)))
 		}
 		_ = conn.Close()
 	}
