@@ -59,10 +59,17 @@ func reserveClosedPorts(t *testing.T, n int) []string {
 // Process A dials in a tight loop while the agent attaches, then is killed.
 // The kernel reuses freed socket structs quickly, so if the agent created a
 // metadata entry for one of A's sockets before the hooks that delete entries
-// were live, that entry is never cleaned up. A later connection that lands on
-// the same socket struct then finds the entry already there, fails the insert,
-// and its outcome is reported as A. Process B dials after A is gone; any
-// connect_outcome carrying A's command after that point is the bug.
+// were live, that entry is never cleaned up. Process B dials after A is gone;
+// any event carrying A's command after that point is misattribution.
+//
+// Since the cookie checks (ADR 0008) a leftover entry no longer fails the
+// next insert or lends its identity: a connect on its pointer replaces it
+// (stale_replaced), another hook discards it on a cookie mismatch
+// (stale_mismatch_*), and the discard records that it never claimed an
+// outcome (stale_outcome_lost) or never saw its fexit (fexit_skip_evidence).
+// Those counters are how a broken attach order shows now. With fentry
+// attached last none of them can move, so each must be 0 from Open on.
+// Attaching fentry first still fails this test, through those counters.
 func TestAttachOrderPreventsIdentityInheritance(t *testing.T) {
 	const (
 		trials   = 5
@@ -85,6 +92,14 @@ func TestAttachOrderPreventsIdentityInheritance(t *testing.T) {
 	for trial := 1; trial <= trials; trial++ {
 		runAttachOrderTrial(t, trial, binA, binB, aCommand, bCommand, bDials)
 	}
+}
+
+// leftoverEvidence are the counters that move only when a metadata entry
+// outlived the connect that created it.
+var leftoverEvidence = []string{
+	"stale_replaced", "stale_replaced_same_socket",
+	"stale_mismatch_fexit", "stale_mismatch_state_change", "stale_mismatch_retransmit",
+	"stale_outcome_lost", "fexit_skip_evidence", "fexit_stale_same_socket",
 }
 
 // sentinelLimit bounds the wait for the sentinel event. It exceeds B's own
@@ -258,6 +273,18 @@ func runAttachOrderTrial(t *testing.T, trial int, binA, binB, aCommand, bCommand
 
 	t.Logf("trial %d: A_outcomes_after_death=%d A_other_events=%d insert_fail=%d B_started=%d B_outcomes=%d ring_reserve_failed=%d outcome_dropped=%d",
 		trial, aOutcomes, aOther, insertFail, bStarted, bOutcomes, ringFailed, outcomeDropped)
+	// The source is fresh, so post holds every count since it attached,
+	// including leftovers A itself replaced before it was killed.
+	var leftovers []string
+	for _, name := range leftoverEvidence {
+		if post[name] != 0 {
+			leftovers = append(leftovers, fmt.Sprintf("%s=%d", name, post[name]))
+		}
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("trial %d: entries outlived the attach window: %s since attach, want all 0",
+			trial, strings.Join(leftovers, " "))
+	}
 
 	if aOutcomes != 0 {
 		t.Errorf("trial %d: %d connect_outcome events carry dead process %q's identity after it died; first: %s",

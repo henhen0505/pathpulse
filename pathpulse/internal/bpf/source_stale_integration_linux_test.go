@@ -59,10 +59,9 @@ func waitDelta(t *testing.T, s *Source, pre map[string]uint64, name string, want
 }
 
 // outcomesFrom drains the ring and counts connect_outcome events whose
-// command is cmd.
-func outcomesFrom(t *testing.T, s *Source, cmd string) int {
+// command is cmd, and events of any kind from another command.
+func outcomesFrom(t *testing.T, s *Source, cmd string) (outcomes, foreign int) {
 	t.Helper()
-	n := 0
 	dst := make([]Event, 0, 512)
 	for {
 		batch, err := s.ReadBatch(dst)
@@ -70,11 +69,14 @@ func outcomesFrom(t *testing.T, s *Source, cmd string) int {
 			t.Fatalf("ReadBatch: %v", err)
 		}
 		if len(batch) == 0 {
-			return n
+			return outcomes, foreign
 		}
 		for _, e := range batch {
-			if e.Kind == "connect_outcome" && e.Command == cmd {
-				n++
+			switch {
+			case e.Command != cmd:
+				foreign++
+			case e.Kind == "connect_outcome":
+				outcomes++
 			}
 		}
 	}
@@ -82,12 +84,15 @@ func outcomesFrom(t *testing.T, s *Source, cmd string) int {
 
 // churn makes n connections and returns the stat deltas once every one has
 // been deleted (so every close has been processed) and the outcome count.
-// The counters are host-wide, so a stray connection from another process
-// shows up in them; such an attempt is repeated.
+// The counters are host-wide, so other TCP activity on the host shows up in
+// them: a connect (fentry_entered moves), the outcome of a connect that began
+// before the bracket (an event from another command), the close of a
+// connection opened before it (one more delete than this churn's n), or a
+// retransmit on a socket this test does not own. Such an attempt is repeated.
 func churn(t *testing.T, s *Source, cmd string, n int) (map[string]int64, int) {
 	t.Helper()
 	addr := listenAccept(t)
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 10; attempt++ {
 		drainAll(t, s)
 		pre := readStats(t, s)
 		dialAs(t, cmd, addr, n)
@@ -95,13 +100,15 @@ func churn(t *testing.T, s *Source, cmd string, n int) (map[string]int64, int) {
 		// Let any straggler from a second program show up before sampling.
 		time.Sleep(100 * time.Millisecond)
 		d := statDelta(pre, readStats(t, s))
-		outcomes := outcomesFrom(t, s, cmd)
-		if d["fentry_entered"] == int64(n) {
+		outcomes, foreign := outcomesFrom(t, s, cmd)
+		if d["fentry_entered"] == int64(n) && d["metadata_delete_ok"] == int64(n) && foreign == 0 &&
+			d["metadata_miss_retransmit"] == 0 && d["retransmit_emitted"] == 0 {
 			return d, outcomes
 		}
-		t.Logf("attempt %d: %d connects seen for %d dialed (another process connected); retrying", attempt, d["fentry_entered"], n)
+		t.Logf("attempt %d: %d connects and %d deletes for %d dialed, %d foreign events, %d+%d retransmits (other host traffic); retrying",
+			attempt, d["fentry_entered"], d["metadata_delete_ok"], n, foreign, d["metadata_miss_retransmit"], d["retransmit_emitted"])
 	}
-	t.Fatal("host connect traffic never quiesced")
+	t.Fatal("host TCP traffic never quiesced")
 	return nil, 0
 }
 
