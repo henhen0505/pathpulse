@@ -15,7 +15,7 @@ import (
 
 // lossBase is the outer-bracket movement every computeLoss case starts from:
 // 100 started, 50 outcome, 10 retransmit, 160 processed, 100 inserts ok and
-// 100 generator attempts. Every loss item is zero except the denominator.
+// 100 generator attempts (so fentryRuns is 100). Every loss item is zero except the denominator.
 var lossBase = map[string]uint64{
 	"bpf_connect_started_emitted": 100,
 	"bpf_outcome_emitted":         50,
@@ -32,7 +32,7 @@ func lossMaps(extra map[string]uint64) (pre, post map[string]uint64) {
 		"bpf_connect_started_emitted", "bpf_outcome_emitted", "bpf_retransmit_emitted",
 		"bpf_ring_reserve_failed", "bpf_outcome_dropped", "go_queue_overflow",
 		"go_events_processed", "bpf_metadata_insert_ok", "bpf_metadata_insert_fail",
-		"go_decode_errors", "go_ring_read_errors",
+		"go_decode_errors", "go_ring_read_errors", "bpf_started_reserve_failed",
 	} {
 		pre[k] = 7
 		post[k] = 7 + lossBase[k] + extra[k]
@@ -59,14 +59,17 @@ func TestComputeLoss(t *testing.T) {
 		{name: "ring reserve failed", outer: map[string]uint64{"bpf_ring_reserve_failed": 3}, gen: 100, wantNum: 3, wantDen: 163},
 		{name: "outcome dropped", outer: map[string]uint64{"bpf_outcome_dropped": 2}, gen: 100, wantNum: 2, wantDen: 162},
 		{name: "queue overflow", outer: map[string]uint64{"go_queue_overflow": 4}, gen: 100, wantNum: 4, wantDen: 160, wantResid: -4},
-		{name: "extra started", outer: map[string]uint64{"bpf_connect_started_emitted": 7}, gen: 100, wantDen: 167, wantResid: 7},
+		{name: "extra started", outer: map[string]uint64{"bpf_connect_started_emitted": 7}, gen: 100, wantDen: 167, wantResid: 7, wantGap: -7},
+		{name: "started reserve failed is a fentry run", outer: map[string]uint64{"bpf_started_reserve_failed": 3}, gen: 103, wantDen: 160},
+		{name: "started reserve failed moves the gap", outer: map[string]uint64{"bpf_started_reserve_failed": 3}, gen: 100, wantDen: 160, wantGap: -3},
 		{name: "extra outcome", outer: map[string]uint64{"bpf_outcome_emitted": 1}, gen: 100, wantDen: 161, wantResid: 1},
 		{name: "extra retransmit", outer: map[string]uint64{"bpf_retransmit_emitted": 2}, gen: 100, wantDen: 162, wantResid: 2},
 		{name: "extra processed", outer: map[string]uint64{"go_events_processed": 5}, gen: 100, wantDen: 160, wantResid: -5},
 		{name: "decode errors", outer: map[string]uint64{"go_decode_errors": 3}, gen: 100, wantDen: 160, wantResid: -3, wantDecode: 3},
 		{name: "ring read errors", outer: map[string]uint64{"go_ring_read_errors": 2}, gen: 100, wantDen: 160, wantRingErr: 2},
-		{name: "insert fail", outer: map[string]uint64{"bpf_metadata_insert_fail": 6}, gen: 100, wantDen: 160, wantGap: -6, wantFail: 6},
-		{name: "insert ok", outer: map[string]uint64{"bpf_metadata_insert_ok": 3}, gen: 100, wantDen: 160, wantGap: -3},
+		// The hook gap counts fentry runs, not inserts: insert counters move H, not it.
+		{name: "insert fail", outer: map[string]uint64{"bpf_metadata_insert_fail": 6}, gen: 100, wantDen: 160, wantFail: 6},
+		{name: "insert ok", outer: map[string]uint64{"bpf_metadata_insert_ok": 3}, gen: 100, wantDen: 160},
 		{name: "generator ahead of hook", gen: 120, wantDen: 160, wantGap: 20},
 		{name: "pre-connect errors close the gap", gen: 120, pre: 20, wantDen: 160},
 		{name: "backlog grows", inner: map[string]uint64{
@@ -134,6 +137,12 @@ func TestComputeLossErrors(t *testing.T) {
 			mutate:  func(_, post, _, _ map[string]uint64) { delete(post, "bpf_metadata_insert_fail") },
 			gen:     100,
 			wantErr: "bpf_metadata_insert_fail",
+		},
+		{
+			name:    "outer post missing started reserve failed",
+			mutate:  func(_, post, _, _ map[string]uint64) { delete(post, "bpf_started_reserve_failed") },
+			gen:     100,
+			wantErr: "bpf_started_reserve_failed",
 		},
 		{
 			name:    "outer post missing decode errors",

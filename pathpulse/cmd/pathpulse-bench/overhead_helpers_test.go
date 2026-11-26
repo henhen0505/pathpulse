@@ -215,11 +215,11 @@ func (h *fakeHost) metrics() map[string]uint64 {
 	}
 	return map[string]uint64{
 		"bpf_connect_started_emitted": att, "bpf_outcome_emitted": att, "bpf_retransmit_emitted": 0,
-		"bpf_ring_reserve_failed": 0, "bpf_outcome_dropped": 0, "go_queue_overflow": 0,
+		"bpf_ring_reserve_failed": 0, "bpf_started_reserve_failed": 0, "bpf_outcome_dropped": 0, "go_queue_overflow": 0,
 		"go_events_processed": 2 * att, "bpf_metadata_insert_ok": att, "bpf_metadata_insert_fail": 0,
 		"go_decode_errors": 0, "go_ring_read_errors": 0,
 		"bpf_recursion_misses_connect_entry": 0, "bpf_recursion_misses_connect_exit": 0,
-		"bpf_recursion_misses_state_change": 0, "bpf_recursion_misses_retransmit": 0,
+		"bpf_recursion_misses_state_change": 0, "bpf_recursion_misses_state_change_b": 0, "bpf_recursion_misses_retransmit": 0,
 		"go_recursion_read_errors": 0, "uptime_seconds": 100, "ring_poll_interval_ms": 1,
 	}
 }

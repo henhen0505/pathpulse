@@ -293,14 +293,16 @@ func TestReconcileResidualFields(t *testing.T) {
 func TestComputeReconcileDeltas(t *testing.T) {
 	pre := allCounters(map[string]uint64{"bpf_metadata_miss": 3})
 	post := allCounters(map[string]uint64{
-		"bpf_connect_started_emitted": 98, "bpf_metadata_insert_ok": 99, "bpf_metadata_insert_fail": 1,
+		"bpf_connect_started_emitted": 98, "bpf_started_reserve_failed": 2, "bpf_metadata_insert_ok": 99, "bpf_metadata_insert_fail": 1,
 		"bpf_metadata_miss": 10, "go_aggregator_windows_completed": 1,
 	})
 	d, err := computeReconcileDeltas(pre, post)
 	if err != nil {
 		t.Fatalf("computeReconcileDeltas: %v", err)
 	}
-	if d.ConnectPathRingFailures != 2 || d.MetadataMiss != 7 || d.MetadataInsertFail != 1 || d.WindowsCompleted != 1 {
+	// Every fentry run ends in one of started_emitted/started_reserve_failed,
+	// and the connect-path ring failures are the second.
+	if d.StartedReserveFailed != 2 || d.ConnectPathRingFailures != 2 || d.MetadataMiss != 7 || d.MetadataInsertFail != 1 || d.WindowsCompleted != 1 {
 		t.Errorf("deltas = %+v, want connect-path 2, miss 7, insert_fail 1, windows 1", d)
 	}
 

@@ -10,7 +10,7 @@ package main
 //
 // A shortfall is explained only by counters that show an event was dropped:
 //
-//	attempts: connect-path ring failures (d(insert_ok + insert_fail) -
+//	attempts: connect-path ring failures (fentryRuns -
 //	          d(connect_started_emitted)), go_queue_overflow,
 //	          go_edge_cardinality_overflow
 //	outcomes: bpf_outcome_dropped, go_queue_overflow,
@@ -74,6 +74,7 @@ type reconcileDeltas struct {
 	MetadataInsertFail      int64 `json:"metadata_insert_fail"`
 	MetadataMiss            int64 `json:"metadata_miss"`
 	RingReserveFailed       int64 `json:"ring_reserve_failed"`
+	StartedReserveFailed    int64 `json:"started_reserve_failed"`
 	ConnectPathRingFailures int64 `json:"connect_path_ring_failures"`
 	OutcomeDropped          int64 `json:"outcome_dropped"`
 	QueueOverflow           int64 `json:"queue_overflow"`
@@ -85,7 +86,7 @@ type reconcileDeltas struct {
 
 var reconcileDeltaKeys = []string{
 	"bpf_connect_started_emitted", "bpf_metadata_insert_ok", "bpf_metadata_insert_fail",
-	"bpf_metadata_miss", "bpf_ring_reserve_failed", "bpf_outcome_dropped",
+	"bpf_metadata_miss", "bpf_ring_reserve_failed", "bpf_outcome_dropped", "bpf_started_reserve_failed",
 	"go_queue_overflow", "go_edge_cardinality_overflow", "go_decode_errors",
 	"go_ring_read_errors", "go_aggregator_windows_completed",
 }
@@ -97,19 +98,24 @@ func computeReconcileDeltas(pre, post map[string]uint64) (reconcileDeltas, error
 	if err != nil {
 		return reconcileDeltas{}, err
 	}
+	runs, err := fentryRuns(statDeltas{statStartedEmitted: d[0], statStartedReserveFail: d[6]})
+	if err != nil {
+		return reconcileDeltas{}, err
+	}
 	return reconcileDeltas{
 		StartedEmitted:          d[0],
 		MetadataInsertOk:        d[1],
 		MetadataInsertFail:      d[2],
 		MetadataMiss:            d[3],
 		RingReserveFailed:       d[4],
-		ConnectPathRingFailures: d[1] + d[2] - d[0],
+		StartedReserveFailed:    d[6],
+		ConnectPathRingFailures: runs - d[0],
 		OutcomeDropped:          d[5],
-		QueueOverflow:           d[6],
-		EdgeCardinalityOverflow: d[7],
-		DecodeErrors:            d[8],
-		RingReadErrors:          d[9],
-		WindowsCompleted:        d[10],
+		QueueOverflow:           d[7],
+		EdgeCardinalityOverflow: d[8],
+		DecodeErrors:            d[9],
+		RingReadErrors:          d[10],
+		WindowsCompleted:        d[11],
 	}, nil
 }
 
@@ -275,7 +281,7 @@ func reconcile(in reconcileInput) reconcileResult {
 	add(d.RingReadErrors != 0, "ring_read_errors")
 	add(preconnect != 0, "generator_preconnect_errors")
 	add(!r.Available, "recursion_unavailable")
-	add(r.Available && (r.MissesConnectEntry != 0 || r.MissesConnectExit != 0 || r.MissesStateChange != 0 || r.MissesRetransmit != 0), "recursion_misses_nonzero")
+	add(r.Available && r.anyMiss(), "recursion_misses_nonzero")
 	add(!in.DrainStable, "drain_unstable")
 	add(!in.GeneratorDrained, "generator_not_drained")
 	res.Pass = len(res.Blockers) == 0
@@ -387,6 +393,10 @@ type reconcileConfig struct {
 	RefusedAddr     string
 	Out             string
 	Provenance      provenance
+	// DaemonSocket is the daemon's --socket path for the census; empty
+	// records not_taken censuses. censusFor nil means the live source.
+	DaemonSocket string
+	censusFor    func(socketPath string) censusSource
 
 	// runTrial runs one trial; nil means runReconcileTrial.
 	runTrial func(ctx context.Context, cfg reconcileConfig, index int, plan []string) (reconcileTrial, error)
@@ -412,6 +422,10 @@ type reconcileTrial struct {
 
 	// Steal is the /proc/stat steal-time delta over the whole trial.
 	Steal stealResult `json:"steal"`
+
+	// The census at the trial's start and end, the dead-entry join, and H and
+	// R from the two censuses. Recorded only.
+	accountingEvidence
 }
 
 type reconcileReport struct {
@@ -452,6 +466,13 @@ var reconcileScopeLimitations = []string{
 	"Dials that fail at socket(2) never reach the connect hook; any such error fails the trial instead of being subtracted silently.",
 }
 
+func (cfg reconcileConfig) census() censusSource {
+	if cfg.censusFor != nil {
+		return cfg.censusFor(cfg.DaemonSocket)
+	}
+	return liveCensusSource(cfg.DaemonSocket)
+}
+
 func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan []string) (reconcileTrial, error) {
 	client, base := cfg.Client, cfg.MetricsBase
 	seed := cfg.Seed + int64(index)
@@ -464,6 +485,10 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 	if err != nil {
 		return reconcileTrial{}, err
 	}
+	// Quiescent point: the dialer has not started.
+	censusSrc := cfg.census()
+	var evidence accountingEvidence
+	evidence.CensusPre = censusSrc.pre(ctx)
 	t0, err := fetchTop(client, base, reconcileWindow)
 	if err != nil {
 		return reconcileTrial{}, fmt.Errorf("T0: %w", err)
@@ -512,6 +537,8 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 	if err := requireUptimeAdvanced(m0, m1, time.Since(startedAt)); err != nil {
 		return reconcileTrial{}, err
 	}
+	// Quiescent point: dialer done and pipeline drained.
+	evidence.closeAccounting(ctx, censusSrc)
 
 	d, err := computeReconcileDeltas(m0, m1)
 	if err != nil {
@@ -520,20 +547,21 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 	tally := dialer.Tally()
 	genN, genErrs := dialer.Snapshot()
 	trial := reconcileTrial{
-		Index:             index,
-		Seed:              seed,
-		GeneratorN:        genN,
-		GeneratorDialErrs: genErrs,
-		GeneratorPreconn:  dialer.PreconnectErrors(),
-		DialSeconds:       dialSeconds,
-		AchievedPerSecond: float64(genN) / dialSeconds,
-		DrainStable:       stable,
-		GeneratorDrained:  generatorDrained,
-		UptimeSecondsPre:  m0["uptime_seconds"],
-		UptimeSecondsPost: m1["uptime_seconds"],
-		MetricsPre:        m0,
-		MetricsPost:       m1,
-		Steal:             stealBetween(stealStart, stealEnd),
+		Index:              index,
+		Seed:               seed,
+		GeneratorN:         genN,
+		GeneratorDialErrs:  genErrs,
+		GeneratorPreconn:   dialer.PreconnectErrors(),
+		DialSeconds:        dialSeconds,
+		AchievedPerSecond:  float64(genN) / dialSeconds,
+		DrainStable:        stable,
+		GeneratorDrained:   generatorDrained,
+		UptimeSecondsPre:   m0["uptime_seconds"],
+		UptimeSecondsPost:  m1["uptime_seconds"],
+		MetricsPre:         m0,
+		MetricsPost:        m1,
+		Steal:              stealBetween(stealStart, stealEnd),
+		accountingEvidence: evidence,
 	}
 	trial.TopWindowRotated = t0.Window.StartNS != 0 && t1.Window.StartNS != t0.Window.StartNS
 
@@ -644,9 +672,10 @@ func runReconcileCmd(ctx context.Context, args []string) error {
 	refused := flags.Float64("refused-fraction", 0.1, "fraction of dials aimed at a closed loopback port")
 	trials := flags.Int("trials", 10, "number of trials")
 	seed := flags.Int64("seed", 1, "seed for the destination interleave; trial i uses seed+i")
+	daemonSocket := flags.String("daemon-socket", "", "the daemon's --socket path; the census (exact accounting) is requested on it. Without it H and R are recorded as inputs missing")
 	instanceType := flags.String("instance-type", "", "instance type of this host, recorded verbatim in the report provenance")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-reconcile-<timestamp>.json)")
-	const usage = "usage: pathpulse-bench reconcile --agent-pid PID [--http url] [--n N] [--rate N] [--refused-fraction F] [--trials N] [--seed N] [--instance-type s] [--out path]"
+	const usage = "usage: pathpulse-bench reconcile --agent-pid PID [--http url] [--daemon-socket path] [--n N] [--rate N] [--refused-fraction F] [--trials N] [--seed N] [--instance-type s] [--out path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -702,6 +731,7 @@ func runReconcileCmd(ctx context.Context, args []string) error {
 		"trials":           *trials,
 		"seed":             *seed,
 		"http":             base,
+		"daemon_socket":    *daemonSocket,
 		"top_window":       reconcileWindow.String(),
 		"success_target":   successAddr,
 		"refused_target":   refusedAddr,
@@ -719,6 +749,7 @@ func runReconcileCmd(ctx context.Context, args []string) error {
 		Seed:            *seed,
 		SuccessAddr:     successAddr,
 		RefusedAddr:     refusedAddr,
+		DaemonSocket:    *daemonSocket,
 		Out:             *out,
 		Provenance:      collectProvenance(liveProvenance, *agentPID, daemonMetrics, *instanceType, benchConfig),
 	}

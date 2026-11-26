@@ -199,11 +199,11 @@ func TestClaimBlockers(t *testing.T) {
 
 func TestComputeClean(t *testing.T) {
 	pre := map[string]uint64{
-		"bpf_metadata_insert_ok": 100, "bpf_metadata_insert_fail": 0, "bpf_connect_started_emitted": 100,
+		"bpf_started_reserve_failed": 0, "bpf_connect_started_emitted": 100,
 		"go_queue_overflow": 0, "go_edge_cardinality_overflow": 0, "go_aggregator_windows_completed": 5,
 	}
 	post := map[string]uint64{
-		"bpf_metadata_insert_ok": 1100, "bpf_metadata_insert_fail": 2, "bpf_connect_started_emitted": 1097,
+		"bpf_started_reserve_failed": 5, "bpf_connect_started_emitted": 1097,
 		"go_queue_overflow": 4, "go_edge_cardinality_overflow": 1, "go_aggregator_windows_completed": 6,
 	}
 	own := foldState{SumClean: 900, GenClean: 950, Rotations: 1}
@@ -264,7 +264,8 @@ func TestComputeClean(t *testing.T) {
 func TestComputeRecursion(t *testing.T) {
 	keys := []string{
 		"bpf_recursion_misses_connect_entry", "bpf_recursion_misses_connect_exit",
-		"bpf_recursion_misses_state_change", "bpf_recursion_misses_retransmit", "go_recursion_read_errors",
+		"bpf_recursion_misses_state_change", "bpf_recursion_misses_state_change_b",
+		"bpf_recursion_misses_retransmit", "go_recursion_read_errors",
 	}
 	mk := func(v uint64) map[string]uint64 {
 		m := map[string]uint64{}
@@ -278,6 +279,23 @@ func TestComputeRecursion(t *testing.T) {
 	r := computeRecursion(mk(10), post)
 	if !r.Available || r.MissesStateChange != 3 || r.MissesConnectEntry != 0 {
 		t.Errorf("got %+v", r)
+	}
+
+	// The second close handler is summed too, and its absence makes the counters
+	// unavailable rather than zero.
+	postB := mk(10)
+	postB["bpf_recursion_misses_state_change_b"] = 12
+	rb := computeRecursion(mk(10), postB)
+	if !rb.Available || rb.MissesStateChangeB != 2 || rb.MissesStateChange != 0 || !rb.anyMiss() {
+		t.Errorf("state_change_b: got %+v", rb)
+	}
+	if computeRecursion(mk(10), mk(10)).anyMiss() {
+		t.Error("no misses reported as a miss")
+	}
+	noB := mk(10)
+	delete(noB, "bpf_recursion_misses_state_change_b")
+	if computeRecursion(mk(10), noB).Available {
+		t.Error("missing state_change_b still available")
 	}
 
 	withErr := mk(10)

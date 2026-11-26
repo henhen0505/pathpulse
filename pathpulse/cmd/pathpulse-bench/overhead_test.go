@@ -123,7 +123,13 @@ func computeUS(sys sysCPU) (float64, error) { return cpuMicrosPerSuccess(sys.Bus
 
 func TestComputeTreatment(t *testing.T) {
 	m := func(ok, fail uint64) map[string]uint64 {
-		return map[string]uint64{"bpf_metadata_insert_ok": ok, "bpf_metadata_insert_fail": fail}
+		return map[string]uint64{"bpf_metadata_insert_ok": ok, "bpf_metadata_insert_fail": fail,
+			"bpf_connect_started_emitted": ok + fail, "bpf_started_reserve_failed": 0}
+	}
+	// runs builds a bracket by fentry run counts alone, with no inserts.
+	runs := func(started, reserveFailed uint64) map[string]uint64 {
+		return map[string]uint64{"bpf_metadata_insert_ok": 0, "bpf_metadata_insert_fail": 0,
+			"bpf_connect_started_emitted": started, "bpf_started_reserve_failed": reserveFailed}
 	}
 	tests := []struct {
 		name               string
@@ -138,6 +144,9 @@ func TestComputeTreatment(t *testing.T) {
 		{name: "detached agent saw nothing", pre: m(0, 0), post: m(0, 0), attempts: 1000},
 		{name: "insert_fail counts and warns", pre: m(0, 0), post: m(990, 10), attempts: 1000, wantPass: true, wantWarn: true},
 		{name: "no dial reached connect", pre: m(0, 0), post: m(0, 0), attempts: 5, preconn: 5},
+		{name: "reserve failures are fentry runs", pre: runs(0, 0), post: runs(600, 400), attempts: 1000, wantPass: true},
+		{name: "inserts without fentry runs do not pass", pre: runs(0, 0), post: map[string]uint64{"bpf_metadata_insert_ok": 1000, "bpf_metadata_insert_fail": 0, "bpf_connect_started_emitted": 0, "bpf_started_reserve_failed": 0}, attempts: 1000},
+		{name: "missing started_reserve_failed", pre: map[string]uint64{"bpf_metadata_insert_ok": 0, "bpf_metadata_insert_fail": 0, "bpf_connect_started_emitted": 0}, post: m(1, 0), attempts: 1, wantErr: true},
 		{name: "preconnect above attempts", pre: m(0, 0), post: m(0, 0), attempts: 5, preconn: 6, wantErr: true},
 		{name: "counter went down", pre: m(10, 0), post: m(5, 0), attempts: 1, wantErr: true},
 		{name: "missing key", pre: map[string]uint64{}, post: m(1, 0), attempts: 1, wantErr: true},

@@ -497,7 +497,8 @@ func recursionFailures(pre string, r recursionResult) []string {
 		n    int64
 	}{
 		{"connect_entry", r.MissesConnectEntry}, {"connect_exit", r.MissesConnectExit},
-		{"state_change", r.MissesStateChange}, {"retransmit", r.MissesRetransmit},
+		{"state_change", r.MissesStateChange}, {"state_change_b", r.MissesStateChangeB},
+		{"retransmit", r.MissesRetransmit},
 	} {
 		if m.n != 0 {
 			out = append(out, fmt.Sprintf("%srecursion_misses_%s %d != 0", pre, m.name, m.n))

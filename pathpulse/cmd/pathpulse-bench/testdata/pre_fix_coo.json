@@ -1,0 +1,792 @@
+{
+  "ledger_path": "/var/lib/pathpulse-bench/ledger.jsonl",
+  "ledger_id": "e1d8ff46e157bcc0cf9e05127182ed86",
+  "run_id": "44bf56815461f6881c1361aa331ace59",
+  "complete": true,
+  "provenance": {
+    "started_at": "2026-11-15T06:48:18Z",
+    "ended_at": "2026-11-15T06:57:59Z",
+    "bench_binary": {
+      "vcs": {
+        "revision": "unknown",
+        "modified": "unknown"
+      },
+      "go_version": "go1.27.1",
+      "race": "false"
+    },
+    "daemon_binary": {
+      "vcs": {
+        "revision": "unknown",
+        "modified": "unknown"
+      },
+      "go_version": "go1.27.1",
+      "race": "false"
+    },
+    "host": {
+      "kernel_release": "6.6.87.2-microsoft-standard-WSL2",
+      "vcpus": 16,
+      "cpu_model": "AMD Ryzen 7 8840U w/ Radeon 780M Graphics",
+      "preempt_mode": "none",
+      "preempt_mode_source": "debugfs",
+      "lockdown": "unavailable: open /sys/kernel/security/lockdown: no such file or directory",
+      "lockdown_raw": "unavailable: open /sys/kernel/security/lockdown: no such file or directory",
+      "bpf_stats_enabled": "0",
+      "mem_total": "7751872 kB",
+      "hypervisor": "true",
+      "ip_local_port_range": "32768\t60999",
+      "tcp_tw_reuse": "2",
+      "somaxconn": "4096",
+      "boot_id": "707594fa-8a82-4507-a0be-6804e6b11cc8",
+      "boot_id_end": "707594fa-8a82-4507-a0be-6804e6b11cc8",
+      "machine_id": "bbdf95118cce42af9e99afd423a275e2",
+      "instance_id": "unavailable: open /sys/devices/virtual/dmi/id/board_asset_tag: no such file or directory",
+      "kconfig_source": "proc-config.gz",
+      "config_hz": "250",
+      "config_irq_time_accounting": "not set",
+      "config_virt_cpu_accounting_gen": "not set",
+      "config_no_hz_full": "not set",
+      "nohz_full": "unavailable: open /sys/devices/system/cpu/nohz_full: no such file or directory",
+      "cmdline": "initrd=\\initrd.img WSL_ROOT_INIT=1 panic=-1 nr_cpus=16 hv_utils.timesync_implicit=1 console=hvc0 debug pty.legacy_count=0 WSL_ENABLE_CRASH_DUMP=1",
+      "tcp_max_tw_buckets": "131072",
+      "tcp_max_tw_buckets_end": "131072",
+      "tcp_tw_reuse_end": "2",
+      "ip_local_port_range_end": "32768\t60999"
+    },
+    "daemon_config": {
+      "flags": [
+        "run",
+        "--http",
+        "\u003cprivate loopback\u003e",
+        "--socket",
+        "\u003ctemp dir\u003e"
+      ],
+      "collector_enabled": false,
+      "ring_poll_interval_ms": null,
+      "ring_poll_interval_note": "recorded per on arm from the daemon's ring_poll_interval_ms gauge"
+    },
+    "instance_type": "wsl-cpb",
+    "bench_config": {
+      "agent_bin": "/var/tmp/pp-cpb2/pathpulse",
+      "block_order": [
+        [
+          "on",
+          "off"
+        ],
+        [
+          "off",
+          "on"
+        ],
+        [
+          "off",
+          "on"
+        ],
+        [
+          "on",
+          "off"
+        ]
+      ],
+      "blocks": 4,
+      "collector_enabled": false,
+      "collector_url": "default",
+      "load": "closed:8",
+      "max_connect_error_frac": 0,
+      "max_idle_pct": 50,
+      "mode": "on-off",
+      "num_ips": 1,
+      "ring_poll_interval": "default",
+      "seed": 16121062702785591778,
+      "seed_method": "pathpulse-bench/overhead/v1",
+      "seed_source": "derived",
+      "settle_max": "2m0s",
+      "settle_tw": 100,
+      "steady": "30s",
+      "steal_limit_pct": 50,
+      "top_polling": false,
+      "warmup": "2s",
+      "window": "default",
+      "worker_list": null
+    }
+  },
+  "schema_version": 2,
+  "mode": "overhead",
+  "overhead_mode": "on-off",
+  "load": "closed:8",
+  "clk_tck": 100,
+  "generated_at": "2026-11-15T01:48:18-05:00",
+  "seed": 16121062702785591778,
+  "seed_source": "derived",
+  "seed_method": "pathpulse-bench/overhead/v1",
+  "block_order": [
+    [
+      "on",
+      "off"
+    ],
+    [
+      "off",
+      "on"
+    ],
+    [
+      "off",
+      "on"
+    ],
+    [
+      "on",
+      "off"
+    ]
+  ],
+  "steal_limit_pct": 50,
+  "gates": {
+    "fixed_rate_tolerance": 0.01,
+    "fixed_max_dial_errors": 0,
+    "closed_max_idle_pct": 50,
+    "closed_max_connect_error_frac": 0,
+    "steal_limit_pct": 50,
+    "settle_tw": 100,
+    "settle_max_seconds": 120
+  },
+  "protocol_gates": {
+    "fixed_rate_tolerance": 0.01,
+    "fixed_max_dial_errors": 0,
+    "closed_max_idle_pct": 1,
+    "closed_max_connect_error_frac": 0,
+    "steal_limit_pct": 0,
+    "settle_tw": 100,
+    "settle_max_seconds": 90
+  },
+  "blocks_requested": 4,
+  "blocks_valid": 0,
+  "blocks_excluded_steal": 0,
+  "blocks_excluded_environment": 4,
+  "blocks_invalid": 0,
+  "blocks": [
+    {
+      "index": 0,
+      "order": [
+        "on",
+        "off"
+      ],
+      "status": "excluded_environment",
+      "reason": "arm on: settle_limit: tw 581 still above 100 after 2m0s; arm off not run",
+      "invalid_reasons": [
+        {
+          "code": "settle_limit",
+          "arm": "on",
+          "agent_present": true,
+          "cause": "environment",
+          "detail": "tw 581 still above 100 after 2m0s"
+        }
+      ],
+      "arms": [
+        {
+          "label": "on",
+          "position_in_block": 0,
+          "agent_present": true,
+          "agent_provenance": "agent present; daemon build info under agent.daemon_binary",
+          "invalid_reasons": [
+            {
+              "code": "settle_limit",
+              "arm": "on",
+              "agent_present": true,
+              "cause": "environment",
+              "detail": "tw 581 still above 100 after 2m0s"
+            }
+          ],
+          "settle": {
+            "tw_before_settle": 18631,
+            "tw_start": 581,
+            "settle_wait": "2m0.231s",
+            "settle_timed_out": true
+          },
+          "tw_end": null,
+          "tcp_tw_overflow_delta": null,
+          "tcp_tw_recycled_delta": null,
+          "tcp_tw_killed_delta": null,
+          "window_seconds": 0,
+          "system_cpu": null,
+          "process_cpu": null,
+          "cpu_us_per_success": null,
+          "window_attempts": 0,
+          "window_successes": 0,
+          "window_dial_errors_preconnect": 0,
+          "window_dial_errors_connect": 0,
+          "attempts_per_sec": 0,
+          "successes_per_sec": 0,
+          "arm_total_attempts": 0,
+          "arm_total_preconnect_errors": 0,
+          "load_drained": false,
+          "agent_absent_verified": false
+        }
+      ]
+    },
+    {
+      "index": 1,
+      "order": [
+        "off",
+        "on"
+      ],
+      "status": "excluded_environment",
+      "reason": "arm off: settle_limit: tw 2845 still above 100 after 2m0s; arm on not run",
+      "invalid_reasons": [
+        {
+          "code": "settle_limit",
+          "arm": "off",
+          "agent_present": false,
+          "cause": "environment",
+          "detail": "tw 2845 still above 100 after 2m0s"
+        }
+      ],
+      "arms": [
+        {
+          "label": "off",
+          "position_in_block": 0,
+          "agent_present": false,
+          "agent_provenance": "agent absent",
+          "invalid_reasons": [
+            {
+              "code": "settle_limit",
+              "arm": "off",
+              "agent_present": false,
+              "cause": "environment",
+              "detail": "tw 2845 still above 100 after 2m0s"
+            }
+          ],
+          "settle": {
+            "tw_before_settle": 581,
+            "tw_start": 2845,
+            "settle_wait": "2m0.16s",
+            "settle_timed_out": true
+          },
+          "tw_end": null,
+          "tcp_tw_overflow_delta": null,
+          "tcp_tw_recycled_delta": null,
+          "tcp_tw_killed_delta": null,
+          "window_seconds": 0,
+          "system_cpu": null,
+          "process_cpu": null,
+          "cpu_us_per_success": null,
+          "window_attempts": 0,
+          "window_successes": 0,
+          "window_dial_errors_preconnect": 0,
+          "window_dial_errors_connect": 0,
+          "attempts_per_sec": 0,
+          "successes_per_sec": 0,
+          "arm_total_attempts": 0,
+          "arm_total_preconnect_errors": 0,
+          "load_drained": false,
+          "agent_absent_verified": false
+        }
+      ]
+    },
+    {
+      "index": 2,
+      "order": [
+        "off",
+        "on"
+      ],
+      "status": "excluded_environment",
+      "reason": "arm off: not_saturated: off-arm idle 84.6% is not below the limit 50",
+      "invalid_reasons": [
+        {
+          "code": "not_saturated",
+          "arm": "off",
+          "agent_present": false,
+          "cause": "environment",
+          "detail": "off-arm idle 84.6% is not below the limit 50"
+        }
+      ],
+      "arms": [
+        {
+          "label": "off",
+          "position_in_block": 0,
+          "agent_present": false,
+          "agent_provenance": "agent absent",
+          "invalid_reasons": [],
+          "settle": {
+            "tw_before_settle": 2845,
+            "tw_start": 1,
+            "settle_wait": "24.042s",
+            "settle_timed_out": false
+          },
+          "tw_end": 16405,
+          "tcp_tw_overflow_delta": 0,
+          "tcp_tw_recycled_delta": 307002,
+          "tcp_tw_killed_delta": 0,
+          "window_seconds": 30.000743544,
+          "system_cpu": {
+            "elapsed_seconds": 30.000743544,
+            "busy_jiffies": 7305,
+            "steal_jiffies": 0,
+            "idle_jiffies": 40260,
+            "iowait_jiffies": 1,
+            "total_jiffies": 47566,
+            "busy_pct_of_one_cpu": 243.49396505077505,
+            "steal_pct_of_one_cpu": 0,
+            "iowait_pct_of_one_cpu": 0.03333250719380904,
+            "steal_pct_of_total": 0,
+            "idle_pct_of_total": 84.64028928226044
+          },
+          "process_cpu": {
+            "workload_ticks": 6829,
+            "agent_ticks": 0,
+            "remainder_ticks": 476,
+            "workload_pct_of_one_cpu": 227.62769162652194,
+            "agent_pct_of_one_cpu": 0,
+            "remainder_pct_of_one_cpu": 15.866273424253103,
+            "agent_present": false
+          },
+          "cpu_us_per_success": 241.4820152922081,
+          "window_attempts": 302507,
+          "window_successes": 302507,
+          "window_dial_errors_preconnect": 0,
+          "window_dial_errors_connect": 0,
+          "attempts_per_sec": 10083.31675367759,
+          "successes_per_sec": 10083.31675367759,
+          "arm_total_attempts": 336461,
+          "arm_total_preconnect_errors": 0,
+          "load_drained": true,
+          "agent_absent_verified": true
+        },
+        {
+          "label": "on",
+          "position_in_block": 1,
+          "agent_present": true,
+          "agent_provenance": "agent present; daemon build info under agent.daemon_binary",
+          "invalid_reasons": [],
+          "settle": {
+            "tw_before_settle": 16407,
+            "tw_start": 10,
+            "settle_wait": "1m0.166s",
+            "settle_timed_out": false
+          },
+          "tw_end": 17256,
+          "tcp_tw_overflow_delta": 0,
+          "tcp_tw_recycled_delta": 362687,
+          "tcp_tw_killed_delta": 0,
+          "window_seconds": 30.000459696,
+          "system_cpu": {
+            "elapsed_seconds": 30.000459696,
+            "busy_jiffies": 8661,
+            "steal_jiffies": 0,
+            "idle_jiffies": 38671,
+            "iowait_jiffies": 2,
+            "total_jiffies": 47334,
+            "busy_pct_of_one_cpu": 288.6955762599459,
+            "steal_pct_of_one_cpu": 0,
+            "iowait_pct_of_one_cpu": 0.06666564513565312,
+            "steal_pct_of_total": 0,
+            "idle_pct_of_total": 81.69814509654793
+          },
+          "process_cpu": {
+            "workload_ticks": 8131,
+            "agent_ticks": 142,
+            "remainder_ticks": 388,
+            "workload_pct_of_one_cpu": 271.0291802989978,
+            "agent_pct_of_one_cpu": 4.733260804631372,
+            "remainder_pct_of_one_cpu": 12.933135156316707,
+            "agent_present": true
+          },
+          "cpu_us_per_success": 227.29658517126632,
+          "window_attempts": 381044,
+          "window_successes": 381044,
+          "window_dial_errors_preconnect": 0,
+          "window_dial_errors_connect": 0,
+          "attempts_per_sec": 12701.272042534905,
+          "successes_per_sec": 12701.272042534905,
+          "arm_total_attempts": 401346,
+          "arm_total_preconnect_errors": 0,
+          "load_drained": true,
+          "agent_absent_verified": false,
+          "agent": {
+            "pid": 1656,
+            "log_path": "/var/tmp/pp-cpb2/coo.json.block2-on.daemon.log",
+            "daemon_binary": {
+              "vcs": {
+                "revision": "unknown",
+                "modified": "unknown"
+              },
+              "go_version": "go1.27.1",
+              "race": "false"
+            },
+            "daemon_config": {
+              "flags": [
+                "run",
+                "--http",
+                "127.0.0.1:42623",
+                "--socket",
+                "/tmp/pathpulse-bench-1375168733/pathpulse.sock"
+              ],
+              "collector_enabled": false,
+              "ring_poll_interval_ms": 50
+            },
+            "treatment_check": {
+              "pass": true,
+              "attempts": 401346,
+              "preconnect_errors": 0,
+              "required_inserts": 401346,
+              "metadata_insert_ok_delta": 400666,
+              "metadata_insert_fail_delta": 680,
+              "observed_inserts": 401346,
+              "insert_fail_warning": true
+            },
+            "loss": {
+              "event_loss_numerator": 0,
+              "event_loss_denominator": 802215,
+              "event_loss_fraction": 0,
+              "pipeline_residual": 0,
+              "decode_errors_delta": 0,
+              "ring_read_errors_delta": 0,
+              "hook_gap": 0,
+              "metadata_insert_ok_delta": 400666,
+              "metadata_insert_fail_delta": 680
+            },
+            "recursion": {
+              "recursion_available": true,
+              "recursion_misses_connect_entry": 0,
+              "recursion_misses_connect_exit": 0,
+              "recursion_misses_state_change": 2818,
+              "recursion_misses_retransmit": 0
+            },
+            "drain_stable": true,
+            "vm_rss_bytes": 21663744,
+            "vm_hwm_bytes": 64094208,
+            "bpf_kernel_mem_bytes": 10507608,
+            "bpf_kernel_mem_source": "fdinfo",
+            "exit_clean": true,
+            "metrics_pre": {
+              "bpf_connect_started_emitted": 1,
+              "bpf_metadata_insert_fail": 0,
+              "bpf_metadata_insert_ok": 1,
+              "bpf_metadata_miss": 1,
+              "bpf_outcome_dropped": 0,
+              "bpf_outcome_emitted": 1,
+              "bpf_recursion_misses_connect_entry": 0,
+              "bpf_recursion_misses_connect_exit": 0,
+              "bpf_recursion_misses_retransmit": 0,
+              "bpf_recursion_misses_state_change": 0,
+              "bpf_retransmit_emitted": 0,
+              "bpf_ring_reserve_failed": 0,
+              "go_aggregator_windows_completed": 0,
+              "go_batches_convert_errors": 0,
+              "go_batches_drain_abandoned": 0,
+              "go_batches_dropped": 0,
+              "go_batches_failed": 0,
+              "go_batches_sent": 0,
+              "go_decode_errors": 0,
+              "go_edge_cardinality_overflow": 0,
+              "go_enrichment_misses": 2,
+              "go_events_processed": 2,
+              "go_live_subscriber_drops": 0,
+              "go_queue_overflow": 0,
+              "go_recursion_read_errors": 0,
+              "go_ring_polls": 3,
+              "go_ring_read_errors": 0,
+              "go_sender_retries": 0,
+              "live_subscribers": 0,
+              "ring_poll_interval_ms": 50,
+              "uptime_seconds": 0
+            },
+            "metrics_post": {
+              "bpf_connect_started_emitted": 401347,
+              "bpf_metadata_insert_fail": 680,
+              "bpf_metadata_insert_ok": 400667,
+              "bpf_metadata_miss": 11,
+              "bpf_outcome_dropped": 0,
+              "bpf_outcome_emitted": 400667,
+              "bpf_recursion_misses_connect_entry": 0,
+              "bpf_recursion_misses_connect_exit": 0,
+              "bpf_recursion_misses_retransmit": 0,
+              "bpf_recursion_misses_state_change": 2818,
+              "bpf_retransmit_emitted": 203,
+              "bpf_ring_reserve_failed": 0,
+              "go_aggregator_windows_completed": 6,
+              "go_batches_convert_errors": 0,
+              "go_batches_drain_abandoned": 0,
+              "go_batches_dropped": 0,
+              "go_batches_failed": 0,
+              "go_batches_sent": 0,
+              "go_decode_errors": 0,
+              "go_edge_cardinality_overflow": 0,
+              "go_enrichment_misses": 802217,
+              "go_events_processed": 802217,
+              "go_live_subscriber_drops": 0,
+              "go_queue_overflow": 0,
+              "go_recursion_read_errors": 0,
+              "go_ring_polls": 2541,
+              "go_ring_read_errors": 0,
+              "go_sender_retries": 0,
+              "live_subscribers": 0,
+              "ring_poll_interval_ms": 50,
+              "uptime_seconds": 32
+            }
+          }
+        }
+      ]
+    },
+    {
+      "index": 3,
+      "order": [
+        "on",
+        "off"
+      ],
+      "status": "excluded_environment",
+      "reason": "arm off: not_saturated: off-arm idle 77.0% is not below the limit 50",
+      "invalid_reasons": [
+        {
+          "code": "not_saturated",
+          "arm": "off",
+          "agent_present": false,
+          "cause": "environment",
+          "detail": "off-arm idle 77.0% is not below the limit 50"
+        }
+      ],
+      "arms": [
+        {
+          "label": "on",
+          "position_in_block": 0,
+          "agent_present": true,
+          "agent_provenance": "agent present; daemon build info under agent.daemon_binary",
+          "invalid_reasons": [],
+          "settle": {
+            "tw_before_settle": 17262,
+            "tw_start": 1,
+            "settle_wait": "1m0.128s",
+            "settle_timed_out": false
+          },
+          "tw_end": 18618,
+          "tcp_tw_overflow_delta": 0,
+          "tcp_tw_recycled_delta": 367109,
+          "tcp_tw_killed_delta": 0,
+          "window_seconds": 30.0011377,
+          "system_cpu": {
+            "elapsed_seconds": 30.0011377,
+            "busy_jiffies": 9698,
+            "steal_jiffies": 0,
+            "idle_jiffies": 37684,
+            "iowait_jiffies": 1,
+            "total_jiffies": 47383,
+            "busy_pct_of_one_cpu": 323.2544077820089,
+            "steal_pct_of_one_cpu": 0,
+            "iowait_pct_of_one_cpu": 0.03333206927015971,
+            "steal_pct_of_total": 0,
+            "idle_pct_of_total": 79.53063334951354
+          },
+          "process_cpu": {
+            "workload_ticks": 9229,
+            "agent_ticks": 140,
+            "remainder_ticks": 329,
+            "workload_pct_of_one_cpu": 307.62166729430396,
+            "agent_pct_of_one_cpu": 4.666489697822359,
+            "remainder_pct_of_one_cpu": 10.966250789882546,
+            "agent_present": true
+          },
+          "cpu_us_per_success": 252.2807501307188,
+          "window_attempts": 384413,
+          "window_successes": 384413,
+          "window_dial_errors_preconnect": 0,
+          "window_dial_errors_connect": 0,
+          "attempts_per_sec": 12813.280744349904,
+          "successes_per_sec": 12813.280744349904,
+          "arm_total_attempts": 399208,
+          "arm_total_preconnect_errors": 0,
+          "load_drained": true,
+          "agent_absent_verified": false,
+          "agent": {
+            "pid": 1717,
+            "log_path": "/var/tmp/pp-cpb2/coo.json.block3-on.daemon.log",
+            "daemon_binary": {
+              "vcs": {
+                "revision": "unknown",
+                "modified": "unknown"
+              },
+              "go_version": "go1.27.1",
+              "race": "false"
+            },
+            "daemon_config": {
+              "flags": [
+                "run",
+                "--http",
+                "127.0.0.1:41347",
+                "--socket",
+                "/tmp/pathpulse-bench-1269205658/pathpulse.sock"
+              ],
+              "collector_enabled": false,
+              "ring_poll_interval_ms": 50
+            },
+            "treatment_check": {
+              "pass": true,
+              "attempts": 399208,
+              "preconnect_errors": 0,
+              "required_inserts": 399208,
+              "metadata_insert_ok_delta": 398661,
+              "metadata_insert_fail_delta": 548,
+              "observed_inserts": 399209,
+              "insert_fail_warning": true
+            },
+            "loss": {
+              "event_loss_numerator": 0,
+              "event_loss_denominator": 798075,
+              "event_loss_fraction": 0,
+              "pipeline_residual": 0,
+              "decode_errors_delta": 0,
+              "ring_read_errors_delta": 0,
+              "hook_gap": -1,
+              "metadata_insert_ok_delta": 398661,
+              "metadata_insert_fail_delta": 548
+            },
+            "recursion": {
+              "recursion_available": true,
+              "recursion_misses_connect_entry": 0,
+              "recursion_misses_connect_exit": 0,
+              "recursion_misses_state_change": 2314,
+              "recursion_misses_retransmit": 0
+            },
+            "drain_stable": true,
+            "vm_rss_bytes": 21254144,
+            "vm_hwm_bytes": 65273856,
+            "bpf_kernel_mem_bytes": 10507608,
+            "bpf_kernel_mem_source": "fdinfo",
+            "exit_clean": true,
+            "metrics_pre": {
+              "bpf_connect_started_emitted": 1,
+              "bpf_metadata_insert_fail": 0,
+              "bpf_metadata_insert_ok": 1,
+              "bpf_metadata_miss": 1,
+              "bpf_outcome_dropped": 0,
+              "bpf_outcome_emitted": 1,
+              "bpf_recursion_misses_connect_entry": 0,
+              "bpf_recursion_misses_connect_exit": 0,
+              "bpf_recursion_misses_retransmit": 0,
+              "bpf_recursion_misses_state_change": 0,
+              "bpf_retransmit_emitted": 0,
+              "bpf_ring_reserve_failed": 0,
+              "go_aggregator_windows_completed": 0,
+              "go_batches_convert_errors": 0,
+              "go_batches_drain_abandoned": 0,
+              "go_batches_dropped": 0,
+              "go_batches_failed": 0,
+              "go_batches_sent": 0,
+              "go_decode_errors": 0,
+              "go_edge_cardinality_overflow": 0,
+              "go_enrichment_misses": 0,
+              "go_events_processed": 2,
+              "go_live_subscriber_drops": 0,
+              "go_queue_overflow": 0,
+              "go_recursion_read_errors": 0,
+              "go_ring_polls": 3,
+              "go_ring_read_errors": 0,
+              "go_sender_retries": 0,
+              "live_subscribers": 0,
+              "ring_poll_interval_ms": 50,
+              "uptime_seconds": 0
+            },
+            "metrics_post": {
+              "bpf_connect_started_emitted": 399210,
+              "bpf_metadata_insert_fail": 548,
+              "bpf_metadata_insert_ok": 398662,
+              "bpf_metadata_miss": 16,
+              "bpf_outcome_dropped": 0,
+              "bpf_outcome_emitted": 398662,
+              "bpf_recursion_misses_connect_entry": 0,
+              "bpf_recursion_misses_connect_exit": 0,
+              "bpf_recursion_misses_retransmit": 0,
+              "bpf_recursion_misses_state_change": 2314,
+              "bpf_retransmit_emitted": 205,
+              "bpf_ring_reserve_failed": 0,
+              "go_aggregator_windows_completed": 6,
+              "go_batches_convert_errors": 0,
+              "go_batches_drain_abandoned": 0,
+              "go_batches_dropped": 0,
+              "go_batches_failed": 0,
+              "go_batches_sent": 0,
+              "go_decode_errors": 0,
+              "go_edge_cardinality_overflow": 0,
+              "go_enrichment_misses": 0,
+              "go_events_processed": 798077,
+              "go_live_subscriber_drops": 0,
+              "go_queue_overflow": 0,
+              "go_recursion_read_errors": 0,
+              "go_ring_polls": 2539,
+              "go_ring_read_errors": 0,
+              "go_sender_retries": 0,
+              "live_subscribers": 0,
+              "ring_poll_interval_ms": 50,
+              "uptime_seconds": 33
+            }
+          }
+        },
+        {
+          "label": "off",
+          "position_in_block": 1,
+          "agent_present": false,
+          "agent_provenance": "agent absent",
+          "invalid_reasons": [],
+          "settle": {
+            "tw_before_settle": 18619,
+            "tw_start": 1,
+            "settle_wait": "1m1.148s",
+            "settle_timed_out": false
+          },
+          "tw_end": 31003,
+          "tcp_tw_overflow_delta": 0,
+          "tcp_tw_recycled_delta": 363545,
+          "tcp_tw_killed_delta": 0,
+          "window_seconds": 30.000595085,
+          "system_cpu": {
+            "elapsed_seconds": 30.000595085,
+            "busy_jiffies": 10864,
+            "steal_jiffies": 0,
+            "idle_jiffies": 36333,
+            "iowait_jiffies": 4,
+            "total_jiffies": 47201,
+            "busy_pct_of_one_cpu": 362.1261501386648,
+            "steal_pct_of_one_cpu": 0,
+            "iowait_pct_of_one_cpu": 0.13333068856357322,
+            "steal_pct_of_total": 0,
+            "idle_pct_of_total": 76.97506408762526
+          },
+          "process_cpu": {
+            "workload_ticks": 8366,
+            "agent_ticks": 0,
+            "remainder_ticks": 2498,
+            "workload_pct_of_one_cpu": 278.86113513071336,
+            "agent_pct_of_one_cpu": 0,
+            "remainder_pct_of_one_cpu": 83.26501500795146,
+            "agent_present": false
+          },
+          "cpu_us_per_success": 295.1564350840587,
+          "window_attempts": 368076,
+          "window_successes": 368076,
+          "window_dial_errors_preconnect": 0,
+          "window_dial_errors_connect": 0,
+          "attempts_per_sec": 12268.956630931443,
+          "successes_per_sec": 12268.956630931443,
+          "arm_total_attempts": 391060,
+          "arm_total_preconnect_errors": 0,
+          "load_drained": true,
+          "agent_absent_verified": true
+        }
+      ]
+    }
+  ],
+  "notable_processes": {
+    "start": {
+      "found": [
+        {
+          "pid": 233,
+          "comm": "unattended-upgr"
+        }
+      ]
+    },
+    "end": {
+      "found": [
+        {
+          "pid": 233,
+          "comm": "unattended-upgr"
+        }
+      ]
+    }
+  },
+  "num_ips": 1,
+  "max_idle_pct": 50,
+  "max_connect_error_frac": 0
+}

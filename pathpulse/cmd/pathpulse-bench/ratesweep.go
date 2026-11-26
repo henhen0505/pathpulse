@@ -56,6 +56,19 @@ type rateSweepConfig struct {
 	// healthRead is the one-shot daemon read taken when the sweep fails; nil
 	// means a /metrics fetch from MetricsAddr.
 	healthRead func() error
+	// DaemonSocket is the daemon's --socket path, which the census is requested
+	// on. Empty records not_taken censuses, so H and R are inputs missing.
+	DaemonSocket string
+	// censusFor returns the census source for a socket path; nil means the
+	// live one.
+	censusFor func(socketPath string) censusSource
+}
+
+func (cfg rateSweepConfig) census() censusSource {
+	if cfg.censusFor != nil {
+		return cfg.censusFor(cfg.DaemonSocket)
+	}
+	return liveCensusSource(cfg.DaemonSocket)
 }
 
 // failHealthTimeout bounds the daemon read taken on the failure path.
@@ -88,6 +101,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("rate-sweep", flag.ContinueOnError)
 	agentPID := flags.Int("agent-pid", 0, "PID of the running `pathpulse run` daemon (required)")
 	metricsAddr := flags.String("http", "http://127.0.0.1:7780", "pathpulse run's HTTP base URL")
+	daemonSocket := flags.String("daemon-socket", "", "the daemon's --socket path; the census (exact accounting) is requested on it. Without it H and R are recorded as inputs missing")
 	target := flags.String("target", "", "TCP target ip:port to dial; if empty, pathpulse-bench starts its own accept-and-close listener on 127.0.0.1")
 	ratesFlag := flags.String("rates", intsToCSV(defaultRates), "comma-separated conn/s rate points")
 	repeats := flags.Int("repeats", 3, "repeats per rate point (median of per-run medians is reported)")
@@ -98,7 +112,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	lossTol := flags.Int64("loss-tolerance", 0, "pre-set loss threshold in attempts (no default; without it loss_status is not_evaluated)")
 	instanceType := flags.String("instance-type", "", "instance type of this host, recorded verbatim in the report provenance")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-rate-sweep-<timestamp>.json)")
-	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--instance-type s] [--out path]"
+	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--daemon-socket path] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--instance-type s] [--out path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -113,6 +127,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	cfg := rateSweepConfig{
 		AgentPID:         *agentPID,
 		MetricsAddr:      strings.TrimRight(*metricsAddr, "/"),
+		DaemonSocket:     *daemonSocket,
 		Target:           *target,
 		Repeats:          *repeats,
 		Warmup:           *warmup,
@@ -209,6 +224,7 @@ func rateBenchConfig(cfg rateSweepConfig) map[string]any {
 		"quick":            cfg.Quick,
 		"target":           cfg.Target,
 		"http":             cfg.MetricsAddr,
+		"daemon_socket":    cfg.DaemonSocket,
 	}
 	// The observer's poll interval is recorded because a published loss run
 	// must have run with the 10 Hz /top observer.
@@ -301,6 +317,10 @@ type runResult struct {
 	cleanResult
 	recursionResult
 	throughput
+	// The census at the outer bracket's start and end, the dead-entry join, and
+	// H and R from the two censuses (census_pre, census_post, dead_join,
+	// exact_accounting). Recorded only; no claim blocker reads it yet.
+	accountingEvidence
 
 	// NoUnexplainedLossSupported is true only when every listed condition
 	// holds; NoUnexplainedLossBlockers names the ones that failed.
@@ -613,6 +633,12 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, err
 	}
 
+	// Quiescent point: the generator has not started. Never taken at the inner
+	// bracket.
+	censusSrc := cfg.census()
+	var evidence accountingEvidence
+	evidence.CensusPre = censusSrc.pre(ctx)
+
 	twStart := readTWCounters(os.ReadFile)
 	gen := newRateGenerator(cfg.Target)
 	stopGen := startDialer(ctx, func(c context.Context) { gen.Run(c, rate) })
@@ -765,6 +791,9 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		return runResult{}, fmt.Errorf("outer-post metrics fetch: %w", err)
 	}
 	outerElapsed := time.Since(outerPreAt)
+	// Quiescent point: generator stopped and pipeline drained. Dump, census,
+	// dump; then H and R from the two censuses.
+	evidence.closeAccounting(ctx, censusSrc)
 	var tw twDeltas
 	tw.recordTWDeltas(os.ReadFile, twStart)
 	observerConnects := int64(observer.Count() - observerAtPre)
@@ -860,6 +889,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		lossResult:                     loss,
 		cleanResult:                    clean,
 		recursionResult:                recursion,
+		accountingEvidence:             evidence,
 		throughput:                     tp,
 		NoUnexplainedLossSupported:     len(blockers) == 0,
 		NoUnexplainedLossBlockers:      blockers,

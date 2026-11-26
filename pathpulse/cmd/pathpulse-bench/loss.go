@@ -46,9 +46,9 @@ type lossResult struct {
 	DecodeErrorsDelta   int64 `json:"decode_errors_delta"`
 	RingReadErrorsDelta int64 `json:"ring_read_errors_delta"`
 
-	// Item 3: generator attempts - pre-connect dial errors - (insert_ok +
-	// insert_fail), outer bracket. Expected <= 0. The insert sum only shows
-	// that the fentry hook ran; it explains nothing.
+	// Item 3: generator attempts - pre-connect dial errors - fentryRuns,
+	// outer bracket. Expected <= 0. The fentry-run count only shows that the
+	// hook ran; it explains nothing.
 	HookGap int64 `json:"hook_gap"`
 
 	// MetadataInsertFailDelta is a first-class loss field, not an
@@ -96,6 +96,10 @@ func computeLoss(outerPre, outerPost, innerPre, innerPost map[string]uint64, gen
 	ringFail, outcomeDropped, queueOverflow := o[3], o[4], o[5]
 	processed, insertOk, insertFail := o[6], o[7], o[8]
 	decodeErrors, ringReadErrors := o[9], o[10]
+	runs, err := metricsFentryRuns(outerPre, outerPost)
+	if err != nil {
+		return lossResult{}, fmt.Errorf("outer bracket: %w", err)
+	}
 
 	in, err := deltas(innerPre, innerPost,
 		emittedKeys[0], emittedKeys[1], emittedKeys[2], "go_events_processed", "go_queue_overflow")
@@ -113,7 +117,7 @@ func computeLoss(outerPre, outerPost, innerPre, innerPost map[string]uint64, gen
 		PipelineResidual:          started + outcome + retransmit - processed - queueOverflow - decodeErrors,
 		DecodeErrorsDelta:         decodeErrors,
 		RingReadErrorsDelta:       ringReadErrors,
-		HookGap:                   int64(generatorN) - int64(preconnectErrors) - (insertOk + insertFail),
+		HookGap:                   int64(generatorN) - int64(preconnectErrors) - runs,
 		MetadataInsertOkDelta:     insertOk,
 		MetadataInsertFailDelta:   insertFail,
 		BacklogChangeEventsSteady: in[0] + in[1] + in[2] - in[3] - in[4],

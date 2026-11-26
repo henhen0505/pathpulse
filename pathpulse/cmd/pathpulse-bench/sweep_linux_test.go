@@ -104,11 +104,13 @@ func counterSet(started, outcome, retransmit, ringFail, outcomeDropped, queueOve
 		"bpf_outcome_emitted":         outcome,
 		"bpf_retransmit_emitted":      retransmit,
 		"bpf_ring_reserve_failed":     ringFail,
-		"bpf_outcome_dropped":         outcomeDropped,
-		"go_queue_overflow":           queueOverflow,
-		"go_events_processed":         processed,
-		"bpf_metadata_insert_ok":      insertOk,
-		"bpf_metadata_insert_fail":    insertFail,
+		// Every scripted ring failure is a connect_started one.
+		"bpf_started_reserve_failed": ringFail,
+		"bpf_outcome_dropped":        outcomeDropped,
+		"go_queue_overflow":          queueOverflow,
+		"go_events_processed":        processed,
+		"bpf_metadata_insert_ok":     insertOk,
+		"bpf_metadata_insert_fail":   insertFail,
 	})
 }
 
@@ -205,8 +207,10 @@ func TestRunRatePointAccounting(t *testing.T) {
 	if res.GeneratorTotalAttempts < res.GeneratorN {
 		t.Errorf("GeneratorTotalAttempts = %d below the steady-phase GeneratorN = %d", res.GeneratorTotalAttempts, res.GeneratorN)
 	}
-	if want := int64(res.GeneratorTotalAttempts) - 207; res.HookGap != want {
-		t.Errorf("HookGap = %d, want G_total(%d) - 0 - 207 = %d", res.HookGap, res.GeneratorTotalAttempts, want)
+	// fentryRuns = started +113 and started_reserve_failed +4; the insert
+	// counters (+207) are not part of it.
+	if want := int64(res.GeneratorTotalAttempts) - 117; res.HookGap != want {
+		t.Errorf("HookGap = %d, want G_total(%d) - 0 - 117 = %d", res.HookGap, res.GeneratorTotalAttempts, want)
 	}
 	if res.DecodeErrorsDelta != 2 || res.RingReadErrorsDelta != 1 {
 		t.Errorf("error deltas = (decode %d, ring read %d), want (2, 1)", res.DecodeErrorsDelta, res.RingReadErrorsDelta)
@@ -252,12 +256,12 @@ func TestRunRatePointAccounting(t *testing.T) {
 	if want := int64(res.GeneratorN) - observed; res.MissingAttemptsClean != want {
 		t.Errorf("MissingAttemptsClean = %d, want %d", res.MissingAttemptsClean, want)
 	}
-	// Inner bracket: insert ok+fail +102, started +100, queue overflow +4.
-	if res.ConnectPathRingFailures != 2 || res.DeltaGoQueueOverflow != 4 || res.DeltaGoEdgeCardOverflow != 0 || res.ExplainedClean != 6 {
-		t.Errorf("connect-path %d queue %d edge %d explained %d, want 2 4 0 6",
+	// Inner bracket: started_reserve_failed +3, queue overflow +4.
+	if res.ConnectPathRingFailures != 3 || res.DeltaGoQueueOverflow != 4 || res.DeltaGoEdgeCardOverflow != 0 || res.ExplainedClean != 7 {
+		t.Errorf("connect-path %d queue %d edge %d explained %d, want 3 4 0 7",
 			res.ConnectPathRingFailures, res.DeltaGoQueueOverflow, res.DeltaGoEdgeCardOverflow, res.ExplainedClean)
 	}
-	if want := res.MissingAttemptsClean - 6; res.UnexplainedCleanLowerBound != want {
+	if want := res.MissingAttemptsClean - 7; res.UnexplainedCleanLowerBound != want {
 		t.Errorf("UnexplainedCleanLowerBound = %d, want %d", res.UnexplainedCleanLowerBound, want)
 	}
 	if res.LossStatus != lossNotEvaluated {

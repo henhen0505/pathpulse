@@ -140,8 +140,11 @@ func runConnectionReconciliation(t *testing.T, n int) {
 	if d := delta("outcome_emitted"); d < int64(goConnectOutcome) {
 		t.Errorf("delta(outcome_emitted) = %d, want >= go_connect_outcome (%d)", d, goConnectOutcome)
 	}
-	if d := delta("metadata_insert_ok"); d < int64(n) {
-		t.Errorf("delta(metadata_insert_ok) = %d, want >= N (%d)", d, n)
+	// fentryRuns = d(connect_started_emitted) + d(started_reserve_failed): every
+	// AF_INET fentry run ends in exactly one of the two, so it counts the hook
+	// runs whatever happened to the metadata insert.
+	if runs := delta("connect_started_emitted") + delta("started_reserve_failed"); runs < int64(n) {
+		t.Errorf("fentry runs = %d, want >= N (%d)", runs, n)
 	}
 }
 

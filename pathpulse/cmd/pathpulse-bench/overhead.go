@@ -21,10 +21,15 @@ package main
 //
 // and every block is recorded, with its reason.
 //
-// The treatment check requires d(insert_ok + insert_fail) >= attempts -
-// pre-connect errors over the whole arm, so a daemon that is running but
-// not attached cannot pass as zero overhead. d(insert_fail) is recorded
-// separately as a warning.
+// The treatment check requires fentryRuns (d(connect_started_emitted) +
+// d(started_reserve_failed)) >= attempts - pre-connect errors over the whole
+// arm, so a daemon that is running but not attached cannot pass as zero
+// overhead. d(insert_fail) is recorded separately as a warning.
+//
+// Each on arm also records the exact accounting (accounting.go): the daemon
+// census before the load starts and after the drain, the dead-entry join, and
+// H and R from the two censuses. The census is never taken inside the load
+// window. Recording only; the gates read it elsewhere.
 
 import (
 	"context"
@@ -121,6 +126,17 @@ type overheadEnv struct {
 	freeAddr   func() (string, error)
 	identityOK func(client *http.Client, base string, pid int, clkTck int64) (map[string]uint64, error)
 	now        func() time.Time
+	// censusFor returns the census source for a daemon socket path; nil gives
+	// a source that records not_taken.
+	censusFor func(socketPath string) censusSource
+}
+
+// census is the census source for the daemon listening on socketPath.
+func (e *overheadEnv) census(socketPath string) censusSource {
+	if e.censusFor == nil {
+		return censusSource{Socket: socketPath}
+	}
+	return e.censusFor(socketPath)
 }
 
 // provenanceSource is the live provenance sources reading through the env's
@@ -165,18 +181,23 @@ func liveOverheadEnv(clkTck int64) *overheadEnv {
 		freeAddr:   freeLoopbackAddr,
 		identityOK: verifyAgent,
 		now:        time.Now,
+		censusFor:  liveCensusSource,
 	}
 }
 
 // treatmentCheck is the on arm's proof that the agent was attached: the
 // insert counters advanced by at least the dials that reached connect.
 type treatmentCheck struct {
-	Pass              bool   `json:"pass"`
-	Attempts          uint64 `json:"attempts"`
-	PreconnectErrors  uint64 `json:"preconnect_errors"`
-	Required          uint64 `json:"required_inserts"`
-	InsertOkDelta     int64  `json:"metadata_insert_ok_delta"`
-	InsertFailDelta   int64  `json:"metadata_insert_fail_delta"`
+	Pass             bool   `json:"pass"`
+	Attempts         uint64 `json:"attempts"`
+	PreconnectErrors uint64 `json:"preconnect_errors"`
+	Required         uint64 `json:"required_inserts"`
+	InsertOkDelta    int64  `json:"metadata_insert_ok_delta"`
+	InsertFailDelta  int64  `json:"metadata_insert_fail_delta"`
+	// FentryRuns is d(connect_started_emitted) + d(started_reserve_failed),
+	// the figure the check compares; ObservedInserts is d(insert_ok +
+	// insert_fail), kept as a diagnostic (H = FentryRuns - ObservedInserts).
+	FentryRuns        int64  `json:"fentry_runs"`
 	ObservedInserts   int64  `json:"observed_inserts"`
 	InsertFailWarning bool   `json:"insert_fail_warning"`
 	Reason            string `json:"reason,omitempty"`
@@ -191,20 +212,25 @@ func computeTreatment(pre, post map[string]uint64, attempts, preconnect uint64) 
 	if err != nil {
 		return treatmentCheck{}, err
 	}
+	runs, err := metricsFentryRuns(pre, post)
+	if err != nil {
+		return treatmentCheck{}, err
+	}
 	t := treatmentCheck{
 		Attempts:          attempts,
 		PreconnectErrors:  preconnect,
 		Required:          attempts - preconnect,
 		InsertOkDelta:     d[0],
 		InsertFailDelta:   d[1],
+		FentryRuns:        runs,
 		ObservedInserts:   d[0] + d[1],
 		InsertFailWarning: d[1] > 0,
 	}
 	switch {
 	case t.Required == 0:
 		t.Reason = "no dial reached connect, so attachment cannot be shown"
-	case t.ObservedInserts < int64(t.Required):
-		t.Reason = fmt.Sprintf("the hook saw %d connects, fewer than the %d dials that reached connect; the agent was not attached for the whole arm", t.ObservedInserts, t.Required)
+	case t.FentryRuns < int64(t.Required):
+		t.Reason = fmt.Sprintf("the hook saw %d connects, fewer than the %d dials that reached connect; the agent was not attached for the whole arm", t.FentryRuns, t.Required)
 	default:
 		t.Pass = true
 	}
@@ -243,6 +269,9 @@ type onArmResult struct {
 	ExitError     string            `json:"exit_error,omitempty"`
 	MetricsPre    map[string]uint64 `json:"metrics_pre,omitempty"`
 	MetricsPost   map[string]uint64 `json:"metrics_post,omitempty"`
+	// The census before the load started and after the drain, the dead-entry
+	// join, and H and R from the two censuses.
+	accountingEvidence
 }
 
 // armResult is one arm. The numeric measurement fields are nil when the arm
@@ -392,6 +421,8 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		base   string
 		spec   daemonSpec
 		m0     map[string]uint64
+		// censusPre is the census at m0.
+		censusPre *censusRecord
 	)
 	if withAgent {
 		phase = phaseDaemonStart
@@ -424,6 +455,8 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		if m0, err = env.identityOK(env.client, base, handle.PID(), env.clkTck); err != nil {
 			return ctxFail(codeDaemonIdentity, "%v", err)
 		}
+		// Quiescent point: the daemon is up and no load has started.
+		censusPre = env.census(spec.SocketPath).pre(ctx)
 	}
 
 	phase = phaseLoadStart
@@ -505,7 +538,7 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 
 	if withAgent {
 		phase = phasePost
-		if err := arm.finishOn(ctx, env, handle, base, spec, m0); err != nil {
+		if err := arm.finishOn(ctx, env, handle, base, spec, m0, censusPre); err != nil {
 			return arm, err
 		}
 	} else {
@@ -570,8 +603,9 @@ func (a *armResult) measure(env *overheadEnv, cfg overheadConfig, t0, t1 time.Ti
 
 // finishOn drains the daemon, reads its memory and counters, stops it and
 // applies the treatment check. A non-nil error is fatal (context ended).
-func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemonHandle, base string, spec daemonSpec, m0 map[string]uint64) error {
+func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemonHandle, base string, spec daemonSpec, m0 map[string]uint64, censusPre *censusRecord) error {
 	on := &onArmResult{PID: handle.PID(), LogPath: spec.LogPath, MetricsPre: m0}
+	on.CensusPre = censusPre
 	a.Agent = on
 	on.Build = binaryInfoFor(env.buildInfo, fmt.Sprintf("/proc/%d/exe", handle.PID()))
 	on.Config = daemonConfig{Flags: spec.args(), CollectorEnabled: spec.CollectorURL != ""}
@@ -598,6 +632,10 @@ func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemo
 		}
 	}
 	on.MetricsPost = m1
+	// Quiescent point: the load has drained and so has the pipeline. Dump,
+	// census, dump; then H and R from the two censuses. Taken even when the
+	// drain failed, so the report shows what the census saw.
+	on.closeAccounting(ctx, env.census(spec.SocketPath))
 
 	if mem, err := env.status(handle.PID()); err != nil {
 		a.invalidate(codeVMStatusRead, "%v", err)

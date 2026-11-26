@@ -37,8 +37,8 @@ type cleanResult struct {
 	// MissingAttemptsClean is generator_n_clean - observed_attempts_clean,
 	// signed and not clamped.
 	MissingAttemptsClean int64 `json:"missing_attempts_clean"`
-	// ConnectPathRingFailures is delta(insert_ok + insert_fail) -
-	// delta(connect_started_emitted) over the steady phase.
+	// ConnectPathRingFailures is fentryRuns - delta(connect_started_emitted),
+	// which is delta(started_reserve_failed), over the steady phase.
 	ConnectPathRingFailures int64 `json:"connect_path_ring_failures_steady"`
 	DeltaGoQueueOverflow    int64 `json:"delta_go_queue_overflow_steady"`
 	DeltaGoEdgeCardOverflow int64 `json:"delta_go_edge_cardinality_overflow_steady"`
@@ -98,8 +98,15 @@ func computeClean(own, foreign foldState, generatorN uint64, innerPre, innerPost
 		return cleanResult{}, fmt.Errorf("generator counts out of range: steady %d, clean %d", generatorN, own.GenClean)
 	}
 	d, err := deltas(innerPre, innerPost,
-		"bpf_metadata_insert_ok", "bpf_metadata_insert_fail", "bpf_connect_started_emitted",
 		"go_queue_overflow", "go_edge_cardinality_overflow", "go_aggregator_windows_completed")
+	if err != nil {
+		return cleanResult{}, fmt.Errorf("inner bracket: %w", err)
+	}
+	runs, err := metricsStatDeltas(innerPre, innerPost, statStartedEmitted, statStartedReserveFail)
+	if err != nil {
+		return cleanResult{}, fmt.Errorf("inner bracket: %w", err)
+	}
+	fentry, err := fentryRuns(runs)
 	if err != nil {
 		return cleanResult{}, fmt.Errorf("inner bracket: %w", err)
 	}
@@ -108,12 +115,12 @@ func computeClean(own, foreign foldState, generatorN uint64, innerPre, innerPost
 		ObservedAttemptsClean:   own.SumClean,
 		ForeignAttemptsClean:    foreign.SumClean,
 		WindowRotations:         own.Rotations,
-		WindowsCompletedDelta:   d[5],
+		WindowsCompletedDelta:   d[2],
 		Coverage:                float64(own.GenClean) / float64(generatorN),
 		MissingAttemptsClean:    int64(own.GenClean) - int64(own.SumClean),
-		ConnectPathRingFailures: d[0] + d[1] - d[2],
-		DeltaGoQueueOverflow:    d[3],
-		DeltaGoEdgeCardOverflow: d[4],
+		ConnectPathRingFailures: fentry - runs[statStartedEmitted],
+		DeltaGoQueueOverflow:    d[0],
+		DeltaGoEdgeCardOverflow: d[1],
 	}
 	diff := res.WindowRotations - res.WindowsCompletedDelta
 	res.RotationMismatch = diff > 1 || diff < -1
@@ -123,26 +130,34 @@ func computeClean(own, foreign foldState, generatorN uint64, innerPre, innerPost
 }
 
 // recursionResult holds the BPF recursion-guard miss counts over the outer
-// bracket. They are only meaningful when Available.
+// bracket. state_change and state_change_b are the two identical close
+// handlers; a close is lost only if both skip, but each miss is reported. They are only meaningful when Available.
 type recursionResult struct {
 	Available          bool  `json:"recursion_available"`
 	MissesConnectEntry int64 `json:"recursion_misses_connect_entry"`
 	MissesConnectExit  int64 `json:"recursion_misses_connect_exit"`
 	MissesStateChange  int64 `json:"recursion_misses_state_change"`
+	MissesStateChangeB int64 `json:"recursion_misses_state_change_b"`
 	MissesRetransmit   int64 `json:"recursion_misses_retransmit"`
 }
 
-// computeRecursion reads the four miss counters. A missing key, a counter
+// anyMiss reports whether any program recorded a recursion-guard miss.
+func (r recursionResult) anyMiss() bool {
+	return r.MissesConnectEntry != 0 || r.MissesConnectExit != 0 || r.MissesStateChange != 0 ||
+		r.MissesStateChangeB != 0 || r.MissesRetransmit != 0
+}
+
+// computeRecursion reads the five miss counters. A missing key, a counter
 // that went down, or any go_recursion_read_errors makes it unavailable.
 func computeRecursion(outerPre, outerPost map[string]uint64) recursionResult {
 	d, err := deltas(outerPre, outerPost,
 		"bpf_recursion_misses_connect_entry", "bpf_recursion_misses_connect_exit",
-		"bpf_recursion_misses_state_change", "bpf_recursion_misses_retransmit",
+		"bpf_recursion_misses_state_change", "bpf_recursion_misses_state_change_b", "bpf_recursion_misses_retransmit",
 		"go_recursion_read_errors")
-	if err != nil || d[4] > 0 {
+	if err != nil || d[5] > 0 {
 		return recursionResult{}
 	}
-	return recursionResult{Available: true, MissesConnectEntry: d[0], MissesConnectExit: d[1], MissesStateChange: d[2], MissesRetransmit: d[3]}
+	return recursionResult{Available: true, MissesConnectEntry: d[0], MissesConnectExit: d[1], MissesStateChange: d[2], MissesStateChangeB: d[3], MissesRetransmit: d[4]}
 }
 
 // claimInputs are the values the no-unexplained-loss flag reads.
@@ -185,7 +200,7 @@ func claimBlockers(in claimInputs) []string {
 	add(math.IsNaN(in.Coverage) || in.Coverage < coverageFloor, "coverage_below_floor")
 	add(in.RotationMismatch, "rotation_mismatch")
 	add(!r.Available, "recursion_unavailable")
-	add(r.Available && (r.MissesConnectEntry != 0 || r.MissesConnectExit != 0 || r.MissesStateChange != 0 || r.MissesRetransmit != 0), "recursion_misses_nonzero")
+	add(r.Available && r.anyMiss(), "recursion_misses_nonzero")
 	return blockers
 }
 
