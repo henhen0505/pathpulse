@@ -46,6 +46,8 @@ func TestStatNamesConsistency(t *testing.T) {
 		30: "cookie_zero",
 		31: "fentry_entered",
 		32: "listen_discard",
+		33: "connect_repair_skipped",
+		34: "insert_lookup_vanished",
 	}
 	if len(want) != statCount {
 		t.Fatalf("expectation has %d entries, statCount = %d", len(want), statCount)

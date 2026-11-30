@@ -2,9 +2,9 @@ package classify
 
 // This file is the pure-Go model of the BPF programs' per-socket state
 // machine: the metadata map keyed by socket pointer, cookie ownership, the one
-// discard path, replacement of a stale entry, establishment inference, the
-// winner-only close handling, the same-socket fexit checks and the LISTEN
-// discard. The hooks mirror connect.bpf.c statement for statement, so a model
+// discard path, eviction of a stale entry, establishment inference, the
+// winner-only close handling, the same-socket fexit checks, the LISTEN
+// discard and the repair-mode filter. The hooks mirror connect.bpf.c statement for statement, so a model
 // check over skip patterns says something about the C. It proves the design,
 // not the compiled program: model/implementation parity rests on the
 // privileged tests.
@@ -76,10 +76,12 @@ func ConsistentOutcome(outcome string, oldState uint8) bool {
 }
 
 // Sock is a model socket. Key is the socket pointer the map is keyed by;
-// Cookie is 0 until the fentry hook generates one.
+// Cookie is 0 until the fentry hook generates one. Repair is the socket's
+// TCP_REPAIR bit: a repair connect sends no SYN and is left untracked.
 type Sock struct {
 	Key    uint64
 	Cookie uint64
+	Repair bool
 }
 
 // Entry is one metadata map value. Owner is test bookkeeping, not part of the
@@ -111,6 +113,9 @@ type Counters struct {
 	DeleteOK                uint64
 	DeleteContended         uint64
 	ListenDiscard           uint64
+	ConnectRepairSkipped    uint64
+	InsertLookupVanished    uint64
+	InsertFailOther         uint64
 }
 
 // Emitted is one connection outcome event. Owner is the entry's creator, the
@@ -129,6 +134,11 @@ type Map struct {
 	C      Counters
 	Events []Emitted
 
+	// VanishBeforeLookup is a test hook: the next insert that meets an
+	// existing entry finds it gone at the lookup, as if another CPU had
+	// deleted it between the EEXIST update and the lookup.
+	VanishBeforeLookup bool
+
 	nextCookie uint64
 }
 
@@ -142,13 +152,14 @@ func owns(sk *Sock, e *Entry) bool {
 }
 
 // Discard mirrors discard(): the only delete path. It is winner-only; a second
-// call for an entry already being deleted counts delete_contended and returns.
-func (m *Map) Discard(e *Entry) {
+// call for an entry already being deleted counts delete_contended and returns
+// false. It returns true when this call won the delete claim.
+func (m *Map) Discard(e *Entry) bool {
 	prev := e.State
 	e.State |= DeleteClaimed
 	if prev.Has(DeleteClaimed) {
 		m.C.DeleteContended++
-		return
+		return false
 	}
 	if !prev.Has(OutcomeClaimed) {
 		m.C.StaleOutcomeLost++
@@ -160,6 +171,49 @@ func (m *Map) Discard(e *Entry) {
 		m.Entry = nil
 	}
 	m.C.DeleteOK++
+	return true
+}
+
+// evictStale mirrors evict_stale(). sameSocket is decided by the caller from
+// the old entry before the call. It counts only when Discard won the claim.
+func (m *Map) evictStale(old *Entry, sameSocket bool) bool {
+	if !m.Discard(old) {
+		return false
+	}
+	m.C.StaleReplaced++
+	if sameSocket {
+		m.C.StaleReplacedSameSocket++
+	}
+	return true
+}
+
+// insert mirrors insert_entry(): a NOEXIST update, and on EEXIST an eviction
+// of the old entry and one retry. A claim that is stuck leaves the old entry
+// in place, so the retry fails.
+func (m *Map) insert(fresh *Entry) {
+	if m.Entry == nil {
+		m.Entry = fresh
+		m.C.InsertOK++
+		return
+	}
+	if m.VanishBeforeLookup {
+		m.VanishBeforeLookup = false
+		m.Entry = nil
+	}
+	old := m.Entry
+	if old == nil {
+		m.C.InsertLookupVanished++
+		m.Entry = fresh
+		m.C.InsertOK++
+		return
+	}
+	m.evictStale(old, old.Cookie == fresh.Cookie)
+	if m.Entry != nil {
+		m.C.InsertFailOther++
+		return
+	}
+	m.Entry = fresh
+	m.C.InsertOK++
 }
 
 // tryEmit mirrors try_emit_outcome(), without the recycle path (the model has
@@ -188,8 +242,16 @@ func errnoOf(e *Entry) uint32 {
 }
 
 // Fentry mirrors pathpulse_connect_entry for an AF_INET TCP socket. owner,
-// tid and dest identify the connect call.
+// tid and dest identify the connect call. A repair connect evicts whatever
+// entry is at its key and returns before FentryEntered: it is not tracked.
 func (m *Map) Fentry(sk *Sock, owner int, tid, dest uint32) {
+	if sk.Repair {
+		m.C.ConnectRepairSkipped++
+		if old := m.Entry; old != nil {
+			m.evictStale(old, owns(sk, old))
+		}
+		return
+	}
 	m.C.FentryEntered++
 	if sk.Cookie == 0 {
 		sk.Cookie = m.nextCookie // the helper generates one
@@ -197,15 +259,7 @@ func (m *Map) Fentry(sk *Sock, owner int, tid, dest uint32) {
 	}
 	fresh := &Entry{Cookie: sk.Cookie, Owner: owner, TID: tid, Dest: dest}
 
-	if old := m.Entry; old != nil {
-		m.C.StaleReplaced++
-		if old.Cookie == fresh.Cookie {
-			m.C.StaleReplacedSameSocket++
-		}
-		m.Discard(old)
-	}
-	m.Entry = fresh
-	m.C.InsertOK++
+	m.insert(fresh)
 	m.C.StartedEmitted++
 }
 
@@ -213,7 +267,9 @@ func (m *Map) Fentry(sk *Sock, owner int, tid, dest uint32) {
 func (m *Map) Fexit(sk *Sock, trigger int, tid, dest uint32, ret int) {
 	e := m.Entry
 	if e == nil {
-		m.C.MetadataMissFexit++
+		if !sk.Repair {
+			m.C.MetadataMissFexit++
+		}
 		return
 	}
 	if !owns(sk, e) {
@@ -224,8 +280,9 @@ func (m *Map) Fexit(sk *Sock, trigger int, tid, dest uint32, ret int) {
 	st := e.State
 	if tid != e.TID || st.Has(FexitReady) || st.Has(EstablishedReady) ||
 		(st.Has(CloseReady) && ret >= 0) || dest != e.Dest {
-		m.C.FexitStaleSameSocket++
-		m.Discard(e)
+		if m.Discard(e) {
+			m.C.FexitStaleSameSocket++
+		}
 		return
 	}
 	e.FexitRet = ret

@@ -61,7 +61,7 @@ func blockKindForHarm(b overheadBlock, load loadSpec, stealLimitPct float64) str
 	var kept []invalidReason
 	for _, r := range b.InvalidReasons {
 		switch r.Code {
-		case codeAgentResidual, codeAgentImpossible, codeAgentHarmUnlisted, codeGroundTruthMismatch, codeAgentInputsMissing:
+		case codeAgentResidual, codeAgentImpossible, codeAgentHarmUnlisted, codeGroundTruthMismatch, codeAgentInputsMissing, codeHostTCPRepair:
 			continue
 		}
 		kept = append(kept, r)

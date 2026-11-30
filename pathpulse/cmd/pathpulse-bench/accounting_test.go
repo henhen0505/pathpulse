@@ -21,7 +21,7 @@ var allStatNames = []string{
 	"metadata_miss_fexit", "metadata_miss_retransmit", "started_reserve_failed", "retransmit_reserve_failed",
 	"metadata_delete_ok", "metadata_delete_fail", "delete_contended", "entry_recycled_during_read",
 	"connect_v4mapped_skipped", "retransmit_failed_ignored", "cookie_zero", "fentry_entered",
-	"listen_discard",
+	"listen_discard", "connect_repair_skipped", "insert_lookup_vanished",
 }
 
 // fullCensus is an ok census with every stat present (all 0 except set) and

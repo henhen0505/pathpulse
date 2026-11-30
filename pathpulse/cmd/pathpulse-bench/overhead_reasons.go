@@ -70,6 +70,10 @@ const (
 	codeGroundTruthMismatch = "ground_truth_mismatch"
 	// codeAgentInputsMissing is a gate input that is absent or unusable.
 	codeAgentInputsMissing = "agent_inputs_missing"
+	// codeHostTCPRepair is a TCP_REPAIR connect on the bench host. The agent
+	// leaves those untracked by design, and the protocol excludes CRIU and
+	// TCP_REPAIR.
+	codeHostTCPRepair = "host_tcp_repair"
 )
 
 // fixedReasonCauses maps each code whose cause does not depend on the arm.
@@ -102,6 +106,7 @@ var fixedReasonCauses = map[string]string{
 	codeAgentHarmUnlisted:           causeAgent,
 	codeGroundTruthMismatch:         causeAgent,
 	codeAgentInputsMissing:          causeAgent,
+	codeHostTCPRepair:               causeAgent,
 	codeSystemCPU:                   causeHarness,
 	codeGateInputsMissing:           causeHarness,
 	codeProcessCPU:                  causeHarness,

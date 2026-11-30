@@ -156,6 +156,58 @@ func TestIntegrationStuckDeleteClaimIsNotCountedAgain(t *testing.T) {
 		}
 	})
 
+	// A connect onto an entry whose claim is stuck evicts nothing: no
+	// replacement is counted, the contended claim is, and the insert fails.
+	// The socket owns the entry, so its fexit finds the same-socket stale
+	// check true and must not count it either. A repair connect does the same
+	// through its own eviction. Later hooks of the same connect find the entry
+	// too, so delete_contended rises by at least one.
+	for _, tc := range []struct {
+		name   string
+		repair bool
+	}{{name: "connect"}, {name: "repair connect", repair: true}} {
+		t.Run(tc.name+" onto a stuck entry", func(t *testing.T) {
+			s := openSourceWith(t, openOptions{})
+			srv := newHoldServer(t)
+			fd, key, cookie := closedSocketWithKey(t, s, srv)
+			meta := deadMeta(1, stuck)
+			meta.Cookie = cookie
+			if err := s.objects.Connections.Update(key, meta, ebpf.UpdateNoExist); err != nil {
+				t.Fatalf("inject: %v", err)
+			}
+			if tc.repair {
+				setRepair(t, fd)
+			}
+			pre := readStats(t, s)
+			if err := unix.Connect(fd, srv.sa); err != nil {
+				t.Fatalf("connect: %v", err)
+			}
+			waitDelta(t, s, pre, "delete_contended", 1)
+			time.Sleep(100 * time.Millisecond)
+			d := statDelta(pre, readStats(t, s))
+			for _, name := range []string{"stale_replaced", "stale_replaced_same_socket", "fexit_stale_same_socket", "metadata_delete_ok"} {
+				if d[name] != 0 {
+					t.Errorf("%s delta = %d, want 0", name, d[name])
+				}
+			}
+			if tc.repair {
+				if d["connect_repair_skipped"] != 1 || d["insert_fail_other"] != 0 {
+					t.Errorf("connect_repair_skipped %d insert_fail_other %d, want 1 and 0",
+						d["connect_repair_skipped"], d["insert_fail_other"])
+				}
+			} else if d["insert_fail_other"] != 1 {
+				t.Errorf("insert_fail_other delta = %d, want 1", d["insert_fail_other"])
+			}
+			var cur connectSockMetadata
+			if err := s.objects.Connections.Lookup(key, &cur); err != nil || cur.StateWord&flagDeleteClaimed == 0 {
+				t.Errorf("stuck entry changed: err=%v state=%#x", err, cur.StateWord)
+			}
+			if err := CheckStatSums(readStats(t, s)); err != nil {
+				t.Errorf("stat sums: %v", err)
+			}
+		})
+	}
+
 	t.Run("state change mismatch", func(t *testing.T) {
 		s := openSourceWith(t, openOptions{})
 		fd, key, _ := connectedSocketWithKey(t, s, newHoldServer(t))

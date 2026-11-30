@@ -111,11 +111,15 @@ func TestRuleMapperTable(t *testing.T) {
 		{"delete_contended", statDeleteContended, mutStat(statDeleteContended, 3), xBlock(imp), xBlock(imp)},
 		{"entry_recycled_during_read", statEntryRecycled, mutStat(statEntryRecycled, 3), xBlock(imp), xBlock(imp)},
 		{"cookie_zero", statCookieZero, mutStat(statCookieZero, 3), xBlock(imp), xBlock(imp)},
+		{"insert_lookup_vanished", statInsertLookupVanished, mutStat(statInsertLookupVanished, 1), xBlock(imp), xBlock(imp)},
 		{"fexit_stale_same_socket", statFexitStaleSameSocket, mutStat(statFexitStaleSameSocket, 3), xBlock(imp), xBlock(imp)},
 		{"go_internal_inconsistency", itemInternalInconsi, func(r *agentRecord, _ string) { r.MetricsPost["go_internal_inconsistency"] = 2 }, xBlock(imp), xBlock(imp)},
 		{"pipeline_residual", "pipeline_residual", func(r *agentRecord, _ string) { r.Loss.PipelineResidual = 2 }, xBlock(imp), xBlock(imp)},
 		{"decode errors", "decode_errors", func(r *agentRecord, _ string) { r.Loss.DecodeErrorsDelta = 1 }, xBlock(imp), xBlock(imp)},
 		{"ring read errors", "ring_read_errors", func(r *agentRecord, _ string) { r.Loss.RingReadErrorsDelta = 1 }, xBlock(imp), xBlock(imp)},
+
+		// A repair connect on the host breaks a pre-registered exclusion.
+		{"connect_repair_skipped", statConnectRepairSkipped, mutStat(statConnectRepairSkipped, 1), xBlock(codeHostTCPRepair), xBlock(codeHostTCPRepair)},
 
 		// Harm that is not on the counted list.
 		{"fexit_skip_evidence", statFexitSkipEvidence, mutStat(statFexitSkipEvidence, 3), xBlock(unl), xBlock(unl)},
@@ -170,6 +174,21 @@ func TestRuleMapperTable(t *testing.T) {
 				checkMapper(t, k.kind, want, c.item, agentGateReasons(k.kind, rec))
 			}
 		})
+	}
+}
+
+// The host_tcp_repair finding carries the count and says why it blocks.
+func TestRepairConnectFindingDetail(t *testing.T) {
+	for _, k := range mapperKinds {
+		rec := recWithStats(k.kind, map[string]uint64{statConnectRepairSkipped: 2})
+		f := findingFor(agentGateReasons(k.kind, rec), codeHostTCPRepair)
+		if f == nil {
+			t.Fatalf("%s: no host_tcp_repair finding", k.kind)
+		}
+		if !strings.HasPrefix(f.Detail, "2 TCP_REPAIR connects on the bench host") ||
+			!strings.Contains(f.Detail, "untracked by design") {
+			t.Errorf("%s: detail %q", k.kind, f.Detail)
+		}
 	}
 }
 

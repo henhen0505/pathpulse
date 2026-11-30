@@ -93,6 +93,7 @@ var verdictReasons = map[string]reasonInfo{
 	codeAgentHarmUnlisted:   {classAgentResult, false},
 	codeGroundTruthMismatch: {classAgentResult, false},
 	codeAgentInputsMissing:  {classAgentResult, false},
+	codeHostTCPRepair:       {classAgentResult, false},
 
 	// E: a verdict that does not have these is possible without any new result.
 	codeTooFewValidBlocks:        {classE, false},

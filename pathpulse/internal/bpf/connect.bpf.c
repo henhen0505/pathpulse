@@ -97,7 +97,14 @@ enum pathpulse_stat {
     /* A tracked socket that moved to LISTEN: it keeps its cookie, so the
      * entry would otherwise outlive the connect it described. */
     PATHPULSE_STAT_LISTEN_DISCARD              = 32,
-    PATHPULSE_STAT_COUNT                       = 33,
+    /* A connect on a socket in TCP_REPAIR mode: no SYN goes out and the
+     * connect is left untracked. */
+    PATHPULSE_STAT_CONNECT_REPAIR_SKIPPED      = 33,
+    /* The entry that made the insert fail with EEXIST was gone by the
+     * lookup. Nothing should delete an entry between the two, so this
+     * must stay 0. */
+    PATHPULSE_STAT_INSERT_LOOKUP_VANISHED      = 34,
+    PATHPULSE_STAT_COUNT                       = 35,
 };
 
 /* M1 wire ABI (ADR 0004). 80 bytes, all u64 fields 8-byte aligned. */
@@ -371,6 +378,22 @@ static __always_inline void count_insert_fail(long err)
 }
 
 /*
+ * Evict a stale entry. The caller decides same_socket from old before this
+ * call, because old is not valid after it. Counts only when discard() won the
+ * delete claim, so an entry whose delete is stuck is not counted again.
+ */
+static __always_inline int evict_stale(
+    __u64 sk_key, struct sock_metadata *old, int same_socket)
+{
+    if (!discard(sk_key, old))
+        return 0;
+    increment_stat(PATHPULSE_STAT_STALE_REPLACED);
+    if (same_socket)
+        increment_stat(PATHPULSE_STAT_STALE_REPLACED_SAME_SOCKET);
+    return 1;
+}
+
+/*
  * Insert the new entry. Any entry already under this key is stale (ADR 0003:
  * tcp_v4_connect is entered once per live socket), so it is looked up and
  * discarded, then the insert is tried once more. A lookup that finds nothing
@@ -385,16 +408,15 @@ static __always_inline long insert_entry(__u64 sk_key, struct sock_metadata *met
         return err;
 
     struct sock_metadata *old = bpf_map_lookup_elem(&connections, &sk_key);
-    if (!old)
+    if (!old) {
+        increment_stat(PATHPULSE_STAT_INSERT_LOOKUP_VANISHED);
         return bpf_map_update_elem(&connections, &sk_key, meta, BPF_NOEXIST);
+    }
 
-    /* Read what is needed from old before discard(); it is not valid after. */
+    /* Read what is needed from old before evict_stale(); it is not valid after. */
     int same_socket = old->cookie == meta->cookie;
 
-    increment_stat(PATHPULSE_STAT_STALE_REPLACED);
-    if (same_socket)
-        increment_stat(PATHPULSE_STAT_STALE_REPLACED_SAME_SOCKET);
-    discard(sk_key, old);
+    evict_stale(sk_key, old, same_socket);
 
     return bpf_map_update_elem(&connections, &sk_key, meta, BPF_NOEXIST);
 }
@@ -425,11 +447,23 @@ int BPF_PROG(pathpulse_connect_entry, struct sock *sk, void *uaddr, int addr_len
     if (family != PATHPULSE_AF_INET)
         return 0;
 
+    sk_key = (__u64)(unsigned long)sk;
+    struct tcp_sock *tp = (struct tcp_sock *)sk;
+    if (BPF_CORE_READ_BITFIELD_PROBED(tp, repair)) {
+        /* A repair connect sends no SYN and is not tracked. Evict any entry
+         * left at this key, so the connect boundary still clears stale state;
+         * a NULL lookup here is the normal case and moves nothing. */
+        increment_stat(PATHPULSE_STAT_CONNECT_REPAIR_SKIPPED);
+        struct sock_metadata *old = bpf_map_lookup_elem(&connections, &sk_key);
+        if (old)
+            evict_stale(sk_key, old, owns(sk, old));
+        return 0;
+    }
+
     /* Leads every other fentry stat. Nothing below may return before the
      * started event is emitted or its reservation failure is counted. */
     increment_stat(PATHPULSE_STAT_FENTRY_ENTERED);
 
-    sk_key = (__u64)(unsigned long)sk;
     pid_tgid = bpf_get_current_pid_tgid();
 
     /*
@@ -507,8 +541,12 @@ int BPF_PROG(pathpulse_connect_exit, struct sock *sk,
     struct sock_metadata *meta = bpf_map_lookup_elem(
         &connections, &sk_key);
     if (!meta) {
-        increment_stat(PATHPULSE_STAT_METADATA_MISS);
-        increment_stat(PATHPULSE_STAT_METADATA_MISS_FEXIT);
+        /* A repair connect is left untracked on purpose, so its miss is not
+         * a lost entry. */
+        if (!BPF_CORE_READ_BITFIELD_PROBED((struct tcp_sock *)sk, repair)) {
+            increment_stat(PATHPULSE_STAT_METADATA_MISS);
+            increment_stat(PATHPULSE_STAT_METADATA_MISS_FEXIT);
+        }
         return 0;
     }
 
@@ -533,8 +571,8 @@ int BPF_PROG(pathpulse_connect_exit, struct sock *sk,
         BPF_CORE_READ(usin, sin_addr.s_addr) != meta->destination_addr ||
         BPF_CORE_READ(usin, sin_port) != meta->destination_port;
     if (stale) {
-        increment_stat(PATHPULSE_STAT_FEXIT_STALE_SAME_SOCKET);
-        discard(sk_key, meta);
+        if (discard(sk_key, meta))
+            increment_stat(PATHPULSE_STAT_FEXIT_STALE_SAME_SOCKET);
         return 0;
     }
 

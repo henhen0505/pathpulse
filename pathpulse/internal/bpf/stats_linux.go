@@ -41,6 +41,8 @@ const (
 	statCookieZero
 	statFentryEntered
 	statListenDiscard
+	statConnectRepairSkipped
+	statInsertLookupVanished
 	statCount
 )
 
@@ -81,6 +83,8 @@ var statNames = [statCount]string{
 	statCookieZero:               "cookie_zero",
 	statFentryEntered:            "fentry_entered",
 	statListenDiscard:            "listen_discard",
+	statConnectRepairSkipped:     "connect_repair_skipped",
+	statInsertLookupVanished:     "insert_lookup_vanished",
 }
 
 // CheckStatSums verifies the identities the kernel program maintains between

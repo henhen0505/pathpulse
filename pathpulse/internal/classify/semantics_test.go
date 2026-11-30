@@ -110,3 +110,104 @@ func TestModelDifferentSocketNeverInherits(t *testing.T) {
 		t.Errorf("events %+v, want none", m.Events)
 	}
 }
+
+// The entry vanishing between the EEXIST update and the lookup moves
+// insert_lookup_vanished, and the retry then lands exactly one insert result.
+func TestModelInsertLookupVanished(t *testing.T) {
+	m := NewMap()
+	m.Fentry(&Sock{Key: 1}, 1, 100, 10) // entry left behind
+	m.VanishBeforeLookup = true
+	m.Fentry(&Sock{Key: 1}, 2, 101, 10)
+	if m.C.InsertLookupVanished != 1 {
+		t.Errorf("insert_lookup_vanished = %d, want 1", m.C.InsertLookupVanished)
+	}
+	if m.C.InsertOK != 2 || m.C.InsertFailOther != 0 {
+		t.Errorf("insert_ok %d insert_fail_other %d, want 2 and 0", m.C.InsertOK, m.C.InsertFailOther)
+	}
+	if m.C.StaleReplaced != 0 || m.C.DeleteOK != 0 {
+		t.Errorf("counters %+v: the vanished entry is not an eviction of this call", m.C)
+	}
+	if m.Entry == nil || m.Entry.Owner != 2 {
+		t.Errorf("entry %+v, want the new connect's", m.Entry)
+	}
+	if m.VanishBeforeLookup {
+		t.Error("the hook stays armed after it fired")
+	}
+}
+
+// A repair connect is not tracked: it moves only connect_repair_skipped on a
+// clean key, and its fexit miss counts nothing.
+func TestModelRepairConnectIsUntracked(t *testing.T) {
+	m := NewMap()
+	sk := &Sock{Key: 1, Repair: true}
+	m.Fentry(sk, 1, 100, 10)
+	m.Fexit(sk, 1, 100, 10, 0)
+	m.StateChange(sk, 1, TCPSynSent, TCPEstablished, 0)
+	m.StateChange(sk, 1, TCPEstablished, TCPClose, 0)
+	want := Counters{ConnectRepairSkipped: 1}
+	if m.C != want || m.Entry != nil || len(m.Events) != 0 {
+		t.Fatalf("counters %+v entry %v events %v, want only connect_repair_skipped", m.C, m.Entry, m.Events)
+	}
+}
+
+// A repair connect still clears an entry left at its key, and counts the
+// eviction by who owned it.
+func TestModelRepairConnectEvictsStaleEntry(t *testing.T) {
+	m := NewMap()
+	m.Fentry(&Sock{Key: 1}, 1, 100, 10) // foreign entry
+	m.Fentry(&Sock{Key: 1, Repair: true}, 2, 101, 10)
+	if m.Entry != nil || m.C.StaleReplaced != 1 || m.C.StaleReplacedSameSocket != 0 || m.C.StaleOutcomeLost != 1 {
+		t.Fatalf("entry %v counters %+v, want one foreign eviction", m.Entry, m.C)
+	}
+	if m.C.FentryEntered != 1 || m.C.InsertOK != 1 {
+		t.Errorf("counters %+v, the repair connect must not enter fentry or insert", m.C)
+	}
+
+	m = NewMap()
+	sk := &Sock{Key: 1}
+	m.Fentry(sk, 1, 100, 10)
+	sk.Repair = true
+	m.Fentry(sk, 2, 101, 10)
+	if m.Entry != nil || m.C.StaleReplaced != 1 || m.C.StaleReplacedSameSocket != 1 {
+		t.Errorf("entry %v counters %+v, want one same-socket eviction", m.Entry, m.C)
+	}
+	if m.Residual() != 0 {
+		t.Errorf("residual %d, want 0", m.Residual())
+	}
+}
+
+// Evictions count only when the call won the delete claim. A stuck claim
+// leaves the entry, counts delete_contended, and fails the new insert.
+func TestModelEvictionIsWinOnly(t *testing.T) {
+	stuck := func() *Map {
+		m := NewMap()
+		m.Fentry(&Sock{Key: 1}, 1, 100, 10)
+		m.Entry.State |= DeleteClaimed
+		return m
+	}
+
+	m := stuck()
+	m.Fentry(&Sock{Key: 1}, 2, 101, 10)
+	if m.C.StaleReplaced != 0 || m.C.StaleReplacedSameSocket != 0 || m.C.DeleteContended != 1 || m.C.DeleteOK != 0 {
+		t.Errorf("normal connect: counters %+v, want only delete_contended", m.C)
+	}
+	if m.C.InsertFailOther != 1 || m.C.InsertOK != 1 || m.Entry == nil || m.Entry.Owner != 1 {
+		t.Errorf("normal connect: counters %+v entry %+v, want the insert refused", m.C, m.Entry)
+	}
+
+	m = stuck()
+	m.Fentry(&Sock{Key: 1, Repair: true}, 2, 101, 10)
+	if m.C.StaleReplaced != 0 || m.C.DeleteContended != 1 || m.Entry == nil {
+		t.Errorf("repair connect: counters %+v entry %v, want only delete_contended", m.C, m.Entry)
+	}
+
+	// Same-socket fexit stale: the stuck entry is not counted again.
+	m = NewMap()
+	sk := &Sock{Key: 1}
+	m.Fentry(sk, 1, 100, 10)
+	m.Entry.State |= DeleteClaimed
+	m.Fexit(sk, 1, 999, 10, 0) // different tid: stale
+	if m.C.FexitStaleSameSocket != 0 || m.C.DeleteContended != 1 {
+		t.Errorf("fexit stale: counters %+v, want only delete_contended", m.C)
+	}
+}

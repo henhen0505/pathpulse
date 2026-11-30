@@ -78,7 +78,7 @@ or visible to a census.
    looks the old entry up, discards it, and inserts once more.
 3. **One delete path.** `discard()` in `connect.bpf.c` is the only caller of
    `bpf_map_delete_elem`.
-4. **Exact accounting.** 25 new stats (indices 8 to 32), three sum identities, and
+4. **Exact accounting.** 27 new stats (indices 8 to 34), three sum identities, and
    an agent-side census that returns the counter snapshot it validated.
 5. **Same-socket checks** in fexit, and **two identical state-change
    programs**.
@@ -157,9 +157,16 @@ All of this is in `internal/bpf/connect.bpf.c`.
   returns 0. Otherwise it counts `stale_outcome_lost` if the entry never claimed an
   outcome and `fexit_skip_evidence` if it never had `FEXIT_READY`, deletes the
   element, counts `metadata_delete_ok` or `metadata_delete_fail`, and returns 1.
-  Callers count `listen_discard` and `stale_mismatch_*` only on a return of 1, so
-  an entry whose failed delete left `DELETE_CLAIMED` set is not counted again by
-  every later hook that finds it.
+  Callers count `listen_discard`, `stale_mismatch_*`, `fexit_stale_same_socket`
+  and the evictions below only on a return of 1, so an entry whose failed delete
+  left `DELETE_CLAIMED` set is not counted again by every later hook that finds
+  it.
+- **`evict_stale(sk_key, old, same_socket)`** is `discard()` plus the count: on a
+  win it counts `stale_replaced` and, if `same_socket`, `stale_replaced_same_socket`.
+  The caller decides `same_socket` from `old` before the call, because `old` is
+  not valid after it. A lost claim counts only `delete_contended`. An eviction
+  with no replacement (the repair path below) reuses `stale_replaced`; the stat
+  is report-only, so it does not mean a replacement happened.
 - **Use-after-reuse rule.** Never dereference an element pointer after a delete
   or update of its key, and copy out what is needed first. A deleted element goes
   straight back to the free list of the current CPU, and the next insert on that
@@ -169,7 +176,7 @@ All of this is in `internal/bpf/connect.bpf.c`.
   a different socket, can pop the freed element and write into it. Recursion
   protection does not stop this, because it only skips the same program, and
   PathPulse runs several programs on one map. `insert_entry` reads
-  `old->cookie` into a local before it calls `discard()` for this reason.
+  `old->cookie` into a local before it calls `evict_stale()` for this reason.
 - **`try_emit_outcome` never deletes.** It reads the state word, classifies,
   claims with `fetch_or(OUTCOME_CLAIMED)`, reserves a ring record and fills it,
   then re-checks `owns()`. A recycled entry returns -1, discards the record,
@@ -193,25 +200,37 @@ All of this is in `internal/bpf/connect.bpf.c`.
 1. Not TCP: return. `AF_INET6` (a v4-mapped connect, the only IPv6 way into
    `tcp_v4_connect`): count `connect_v4mapped_skipped` and return. Any other
    family: return. A v4-mapped socket is therefore tracked in no hook.
-2. Count `fentry_entered`. Nothing after this may return before either the
+2. **Repair filter.** If the socket is in `TCP_REPAIR` mode (`tcp_sock.repair`,
+   read as a bitfield with `BPF_CORE_READ_BITFIELD_PROBED`), count
+   `connect_repair_skipped`, evict any entry at this key with `evict_stale()`
+   (the same-socket flag comes from `owns()`), and return. A repair connect runs
+   fentry, then `SYN_SENT` and `ESTABLISHED` inside `tcp_v4_connect` (`tcp_connect`
+   calls `tcp_finish_connect` and returns), then fexit with `ret` 0. No SYN is
+   sent, so there is no handshake to measure, and the connect is left untracked.
+   It is still a connect boundary, so it clears stale state. A NULL lookup is the
+   normal case and moves nothing; it never counts `insert_lookup_vanished`.
+3. Count `fentry_entered`. Nothing after this may return before either the
    started event is emitted or `started_reserve_failed` is counted.
-3. Build the entry on the stack: start time, cgroup, tgid and tid, uid, command,
+4. Build the entry on the stack: start time, cgroup, tgid and tid, uid, command,
    and the destination read through the `uaddr` argument (the kernel has not yet
    copied it onto the socket). `uaddr` is declared `void *` and read with
    `BPF_CORE_READ`, so the 7.0 prototype change does not matter.
-4. Generate the cookie. 0: count `cookie_zero` and the insert-failure total in the
+5. Generate the cookie. 0: count `cookie_zero` and the insert-failure total in the
    "other" bucket, and skip the insert.
-5. Insert (`insert_entry`): `BPF_NOEXIST`. On `EEXIST`, look the entry up. If it
-   is gone, retry the insert exactly once. Otherwise count `stale_replaced` (and
-   `stale_replaced_same_socket` if the cookies are equal), `discard()` it, and
-   insert once more. The run ends in exactly one of `metadata_insert_ok` or an
+6. Insert (`insert_entry`): `BPF_NOEXIST`. On `EEXIST`, look the entry up. If it
+   is gone, count `insert_lookup_vanished` and retry the insert exactly once,
+   whatever the retry returns. Otherwise `evict_stale()` it (`stale_replaced`, and
+   `stale_replaced_same_socket` if the cookies are equal, counted only when this
+   call won the delete claim) and insert once more. When the claim is stuck the
+   eviction counts nothing but `delete_contended`, the retry fails with `EEXIST`,
+   and the run lands in `insert_fail_other`. The run ends in exactly one of `metadata_insert_ok` or an
    insert-failure bucket: `insert_fail_e2big` (capacity), `insert_fail_lock`
    (`-EBUSY`, `-EDEADLK` or `-ETIMEDOUT`: the bucket lock was not taken; 7.0 uses
    a resilient spinlock that can return an error, kernel facts memo R5) or
    `insert_fail_other`. `metadata_insert_fail` (index 3) is the total.
    `stale_replaced` is an event on the old entry, not an outcome of this fentry
    run.
-6. Emit `connect_started`, or count `started_reserve_failed` and
+7. Emit `connect_started`, or count `started_reserve_failed` and
    `ring_reserve_failed`. The started event is emitted whether or not the insert
    worked.
 
@@ -225,11 +244,12 @@ same cookie; that is the same-socket case below.
 ### fexit (`pathpulse_connect_exit`)
 
 1. Not tracked: return. Lookup miss: count `metadata_miss` and
-   `metadata_miss_fexit`.
+   `metadata_miss_fexit`, unless the socket is in repair mode: a repair connect
+   is untracked by design, so its miss is not a lost entry and counts nothing.
 2. `owns()` false: discard and, if this call won the delete claim, count
    `stale_mismatch_fexit`; return.
-3. Same-socket checks. The entry is stale, and is counted as
-   `fexit_stale_same_socket` and discarded, if any of these holds:
+3. Same-socket checks. The entry is stale, and is discarded and, if this call won
+   the delete claim, counted as `fexit_stale_same_socket`, if any of these holds:
    - the entry's thread id differs from the current thread;
    - `FEXIT_READY` is already set;
    - `ESTABLISHED_READY` is set (impossible before fexit: the socket is locked,
@@ -348,7 +368,7 @@ behaviour change.
 
 ### Stats
 
-The per-CPU `stats` array grows from 8 to 33 entries; indices 0 to 7 are
+The per-CPU `stats` array grows from 8 to 35 entries; indices 0 to 7 are
 unchanged and the new ones are appended. The full table is in ADR 0004. Three
 identities hold exactly, and a violation is an impossible counter, not a loss
 (`bpf.CheckStatSums`):
@@ -377,7 +397,14 @@ R follows every fentry run to its fate: claimed (emitted, or dropped because the
 ring was full), discarded without a claim (`stale_outcome_lost`), still alive and
 unclaimed (U), or never inserted for capacity (`insert_fail_e2big`). A lock or
 other insert failure, and a `cookie_zero`, are not subtracted, so they make R
-nonzero as well as moving their own counters. v4-mapped connects are outside F.
+nonzero as well as moving their own counters. v4-mapped connects and repair
+connects are outside F: the repair path returns before `fentry_entered`, emits
+nothing and inserts nothing, so the identity `fentry_entered` =
+`connect_started_emitted` + `started_reserve_failed` and the index 1, 3 and 4
+sums hold, and a repair fexit miss moves neither index 4 nor its parts. An
+eviction is `discard()`, whose `stale_outcome_lost` is already an R term and
+whose entry leaves U, so R stays exact. `connect_repair_skipped` and
+`insert_lookup_vanished` enter no sum identity.
 A stale entry that is replaced is not a fentry outcome, so replacement does not
 disturb H. With the fault knob on, R is nonzero by construction. The model in
 `internal/classify/semantics.go` checks R = 0 for every skip pattern.
@@ -489,6 +516,15 @@ Other limits:
   `SYN_SENT -> ESTABLISHED` is inferred later and counted as
   `established_inferred`; it costs the duration, not the outcome.
 - **Skipped fentry** loses that connect entirely; it shows as `metadata_miss_fexit`.
+- **Repair connects** (`TCP_REPAIR`, as CRIU restores sockets) are untracked, by
+  design: `connect_repair_skipped` counts them. Their later state changes find no
+  entry and move nothing, and a restored socket's retransmits count
+  `metadata_miss_retransmit`, as for any untracked socket.
+- **`insert_lookup_vanished`** is the detector for an entry that disappears
+  between the `EEXIST` update and the lookup. Nothing in the design deletes an
+  entry in that window (a delete needs the claim, and the key's socket is locked
+  in `tcp_v4_connect`), so it cannot move; a nonzero value means that assumption
+  broke.
 - **Recycle detection is a check, not a lock.** `try_emit_outcome` and the
   retransmit hook re-check the cookie only after `OUTCOME_CLAIMED` or the
   retransmit count has been written, so a recycled element can have been marked

@@ -117,7 +117,7 @@ func TestRegistryClasses(t *testing.T) {
 		codeLossToleranceNotSet: classAgentResult, codeLossGateFailed: classAgentResult,
 		codeMemoryRecordMissing: classAgentResult, codeOnArmGateFailed: classAgentResult,
 		codeAgentResidual: classAgentResult, codeAgentImpossible: classAgentResult, codeAgentHarmUnlisted: classAgentResult,
-		codeGroundTruthMismatch: classAgentResult, codeAgentInputsMissing: classAgentResult,
+		codeGroundTruthMismatch: classAgentResult, codeAgentInputsMissing: classAgentResult, codeHostTCPRepair: classAgentResult,
 		// E
 		codeTooFewValidBlocks: classE, codeSysctlChanged: classE, codeTWBucketsBelowProtocol: classE,
 		codeAAExcludesZero: classE, codeGateConstantsNotProtocol: classE, codeCalibrationNoW: classE,
@@ -152,6 +152,20 @@ func TestRegistryClasses(t *testing.T) {
 		}
 		if info.FavorableOnly == (code == reasonSystemBelowAgent) {
 			t.Errorf("%s: favorable-only is %v", code, info.FavorableOnly)
+		}
+	}
+}
+
+// host_tcp_repair is a finding about the host, not about how the run was set
+// up, so no verdict may replace it: only E-class reasons can be set aside.
+func TestHostTCPRepairIsAnAgentResultAndNotReplaceable(t *testing.T) {
+	info, ok := verdictReasons[codeHostTCPRepair]
+	if !ok || info.Class != classAgentResult {
+		t.Errorf("registered %+v, want class %s", info, classAgentResult)
+	}
+	for _, agent := range []bool{true, false} {
+		if got := reasonCause(codeHostTCPRepair, agent); got != causeAgent {
+			t.Errorf("reasonCause(host_tcp_repair, %v) = %q, want agent", agent, got)
 		}
 	}
 }

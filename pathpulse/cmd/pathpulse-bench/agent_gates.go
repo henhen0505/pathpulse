@@ -76,6 +76,8 @@ const (
 	statCookieZero            = "cookie_zero"
 	statFentryEntered         = "fentry_entered"
 	statListenDiscard         = "listen_discard"
+	statConnectRepairSkipped  = "connect_repair_skipped"
+	statInsertLookupVanished  = "insert_lookup_vanished"
 	statRetransmitEmitted     = "retransmit_emitted"
 
 	// Measures that are not kernel stats.
@@ -103,7 +105,11 @@ var statRules = []statRule{
 	{statDeleteContended, codeAgentImpossible, actBlock, actBlock},
 	{statEntryRecycled, codeAgentImpossible, actBlock, actBlock},
 	{statCookieZero, codeAgentImpossible, actBlock, actBlock},
+	{statInsertLookupVanished, codeAgentImpossible, actBlock, actBlock},
 	{statFexitStaleSameSocket, codeAgentImpossible, actBlock, actBlock},
+	// A repair connect is untracked by design, so one on the bench host breaks
+	// the protocol's exclusion of CRIU and TCP_REPAIR.
+	{statConnectRepairSkipped, codeHostTCPRepair, actBlock, actBlock},
 	// Harm that is not on the counted list in a closed input, and zero-gated in
 	// a fixed-rate one.
 	{statFexitSkipEvidence, codeAgentHarmUnlisted, actBlock, actBlock},
@@ -141,6 +147,12 @@ var statRules = []statRule{
 	{statFentryEntered, "", actVolume, actVolume},
 	{statRingReserveFailed, "", actVolume, actVolume},
 	{statMetadataMiss, "", actVolume, actVolume},
+}
+
+// statDetails overrides the "%d != 0" detail of a blocking stat.
+var statDetails = map[string]string{
+	statConnectRepairSkipped: "%d TCP_REPAIR connects on the bench host: the protocol excludes CRIU and TCP_REPAIR; " +
+		"the agent leaves repair connects untracked by design, so the host broke a pre-registered exclusion",
 }
 
 // statRuleByName indexes statRules.
@@ -352,7 +364,11 @@ func agentGateReasons(kind string, rec agentRecord) agentGateResult {
 		switch a := pick(r); a {
 		case actBlock:
 			if v != 0 {
-				block(r.code, r.name, "%d != 0", v)
+				format, ok := statDetails[r.name]
+				if !ok {
+					format = "%d != 0"
+				}
+				block(r.code, r.name, format, v)
 			}
 		case actCounted:
 			res.Counted = append(res.Counted, agentMeasure{r.name, v})

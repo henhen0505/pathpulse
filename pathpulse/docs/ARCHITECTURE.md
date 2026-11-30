@@ -90,7 +90,7 @@ stats: BPF_MAP_TYPE_PERCPU_ARRAY
   connect_started_emitted, ring_reserve_failed, metadata_insert_ok,
   metadata_insert_fail, metadata_miss, outcome_emitted, outcome_dropped,
   retransmit_emitted and the stale-entry,
-  insert-failure, delete and fentry counters (33 in all; ADR 0004)
+  insert-failure, delete and fentry counters (35 in all; ADR 0004)
 ```
 
 The raw kernel pointer is an in-kernel lookup key only. A user-visible connection

@@ -1,0 +1,162 @@
+//go:build integration && linux
+
+package bpf
+
+import (
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// A connect on a socket in TCP_REPAIR mode sends no SYN: the socket goes
+// SYN_SENT and ESTABLISHED inside tcp_v4_connect. The agent leaves it
+// untracked, but still clears whatever entry sits at the socket's key.
+
+// tcpEstablished is TCP_ESTABLISHED in tcp_info.
+const tcpEstablished = 1
+
+// setRepair puts fd in TCP_REPAIR mode (CAP_NET_ADMIN, not listening).
+func setRepair(t *testing.T, fd int) {
+	t.Helper()
+	if err := unix.SetsockoptInt(fd, unix.IPPROTO_TCP, unix.TCP_REPAIR, unix.TCP_REPAIR_ON); err != nil {
+		t.Fatalf("TCP_REPAIR: %v", err)
+	}
+}
+
+// settledStats waits for connect_repair_skipped to move, gives the closing
+// hooks a moment, and returns the stat deltas since pre.
+func settledStats(t *testing.T, s *Source, pre map[string]uint64) map[string]int64 {
+	t.Helper()
+	waitDelta(t, s, pre, "connect_repair_skipped", 1)
+	time.Sleep(150 * time.Millisecond)
+	return statDelta(pre, readStats(t, s))
+}
+
+// onlyDeltas fails unless every stat moved by exactly want (absent means 0).
+func onlyDeltas(t *testing.T, d map[string]int64, want map[string]int64) {
+	t.Helper()
+	for name, got := range d {
+		if got != want[name] {
+			t.Errorf("%s delta = %d, want %d", name, got, want[name])
+		}
+	}
+	for name := range want {
+		if _, ok := d[name]; !ok {
+			t.Errorf("stat %q is not reported", name)
+		}
+	}
+}
+
+// A repair connect and close on a clean key moves connect_repair_skipped and
+// nothing else: no entry, no events, no miss counters.
+func TestIntegrationRepairConnectIsUntracked(t *testing.T) {
+	const comm = "pprepair"
+	s := openSourceWith(t, openOptions{})
+	srv := newHoldServer(t)
+	base := acceptedCensus(t, s)
+	drainAll(t, s)
+	pre := readStats(t, s)
+
+	fd := tcp4Socket(t)
+	open := true
+	t.Cleanup(func() {
+		if open {
+			_ = unix.Close(fd)
+		}
+	})
+	setRepair(t, fd)
+	var tid uint32
+	if err := onThread(comm, func() error {
+		tid = uint32(unix.Gettid())
+		return unix.Connect(fd, srv.sa)
+	}); err != nil {
+		t.Fatalf("repair connect: %v", err)
+	}
+	cookie, err := socketCookie(fd)
+	if err != nil {
+		t.Fatalf("SO_COOKIE: %v", err)
+	}
+	if st, err := tcpState(fd); err != nil || st != tcpEstablished {
+		t.Fatalf("socket state %d (err %v), want ESTABLISHED without a SYN", st, err)
+	}
+	for k, v := range mapEntries(t, s) {
+		if v.Cookie == cookie {
+			t.Errorf("entry at %#x carries the repair socket's cookie", k)
+		}
+	}
+	if err := unix.Close(fd); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	open = false
+
+	onlyDeltas(t, settledStats(t, s, pre), map[string]int64{"connect_repair_skipped": 1})
+	for _, e := range readEvents(t, s) {
+		if e.TID == tid || e.Command == comm {
+			t.Errorf("event from the repair connect: %+v", e)
+		}
+	}
+	after := acceptedCensus(t, s)
+	if got, want := conservationResidual(after), conservationResidual(base); got != want {
+		t.Errorf("R = %d after the repair connect, was %d", got, want)
+	}
+	if after.Counters["fentry_entered"] != base.Counters["fentry_entered"] {
+		t.Errorf("fentry_entered moved: %d to %d", base.Counters["fentry_entered"], after.Counters["fentry_entered"])
+	}
+}
+
+// A repair connect onto an entry left at its key evicts it, and counts the
+// eviction as same-socket only when the entry carries the socket's cookie.
+func TestIntegrationRepairConnectEvictsEntry(t *testing.T) {
+	cases := []struct {
+		name       string
+		ownCookie  bool
+		wantSameSk int64
+	}{
+		{name: "same socket", ownCookie: true, wantSameSk: 1},
+		{name: "foreign cookie"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openSourceWith(t, openOptions{})
+			srv := newHoldServer(t)
+			fd, key, cookie := closedSocketWithKey(t, s, srv)
+			base := acceptedCensus(t, s)
+
+			meta := deadMeta(1, flagFexitReady) // an unclaimed entry
+			if tc.ownCookie {
+				meta.Cookie = cookie
+			}
+			if err := s.objects.Connections.Update(key, meta, 0); err != nil {
+				t.Fatalf("inject: %v", err)
+			}
+			setRepair(t, fd)
+			pre := readStats(t, s)
+			if err := unix.Connect(fd, srv.sa); err != nil {
+				t.Fatalf("repair connect: %v", err)
+			}
+
+			onlyDeltas(t, settledStats(t, s, pre), map[string]int64{
+				"connect_repair_skipped":     1,
+				"stale_replaced":             1,
+				"stale_replaced_same_socket": tc.wantSameSk,
+				"stale_outcome_lost":         1,
+				"metadata_delete_ok":         1,
+			})
+			if _, ok := mapEntries(t, s)[key]; ok {
+				t.Error("the evicted entry is still in the map")
+			}
+			noDeadEvents(t, readEvents(t, s))
+
+			// The injected entry was never counted by a fentry run, so its
+			// eviction moves R by exactly -1; the sum identities hold.
+			after := acceptedCensus(t, s)
+			if got, want := conservationResidual(after), conservationResidual(base)-1; got != want {
+				t.Errorf("R = %d, want %d", got, want)
+			}
+			if after.Counters["fentry_entered"] != base.Counters["fentry_entered"] {
+				t.Errorf("fentry_entered moved: %d to %d", base.Counters["fentry_entered"], after.Counters["fentry_entered"])
+			}
+		})
+	}
+}

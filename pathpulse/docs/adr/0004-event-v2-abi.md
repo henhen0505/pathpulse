@@ -129,7 +129,7 @@ the old value without the bit set) wins emission rights.
 
 ## Stats counters
 
-Per-CPU array, 33 entries. Indices 0-7 are the M1 set and never move; 8-32 were
+Per-CPU array, 35 entries. Indices 0-7 are the M1 set and never move; 8-34 were
 appended by ADR 0008. All increments are atomic. The Go names are in
 `internal/bpf/stats_linux.go` and must match `enum pathpulse_stat`.
 
@@ -143,19 +143,19 @@ appended by ADR 0008. All increments are atomic. The Go names are in
 | 5 | `outcome_emitted` | `connect_outcome` events submitted to ring |
 | 6 | `outcome_dropped` | outcome ready but ring reservation failed |
 | 7 | `retransmit_emitted` | `retransmit` events submitted to ring |
-| 8 | `stale_replaced` | fentry found an entry under its key and discarded it |
+| 8 | `stale_replaced` | fentry (or a repair connect) found an entry under its key and evicted it; counted only when the eviction won the delete claim |
 | 9 | `stale_replaced_same_socket` | of 8, the old entry had the same cookie |
 | 10 | `stale_mismatch_fexit` | fexit: entry cookie is not the socket's; discarded |
 | 11 | `stale_mismatch_state_change` | state change: cookie mismatch; discarded |
 | 12 | `stale_mismatch_retransmit` | retransmit: cookie mismatch; discarded |
 | 13 | `stale_outcome_lost` | an entry was discarded before it claimed an outcome |
-| 14 | `fexit_stale_same_socket` | fexit found a same-socket leftover (thread, flags or destination check) |
+| 14 | `fexit_stale_same_socket` | fexit found a same-socket leftover (thread, flags or destination check) and won the delete claim |
 | 15 | `fexit_skip_evidence` | an entry was discarded without ever having `FEXIT_READY` |
 | 16 | `established_inferred` | `ESTABLISHED_READY` set from a later transition because the handshake one was skipped |
 | 17 | `insert_fail_e2big` | insert failed: map full |
 | 18 | `insert_fail_lock` | insert failed: bucket lock not taken (`-EBUSY`, `-EDEADLK`, `-ETIMEDOUT`) |
 | 19 | `insert_fail_other` | any other insert failure, and a zero cookie |
-| 20 | `metadata_miss_fexit` | lookup miss in fexit (its fentry was skipped or the socket predates the agent) |
+| 20 | `metadata_miss_fexit` | lookup miss in fexit (its fentry was skipped or the socket predates the agent); not counted for a socket in repair mode |
 | 21 | `metadata_miss_retransmit` | lookup miss in retransmit (inbound or pre-agent sockets; harmless) |
 | 22 | `started_reserve_failed` | `connect_started` ring reservation failed |
 | 23 | `retransmit_reserve_failed` | `retransmit` ring reservation failed |
@@ -168,6 +168,8 @@ appended by ADR 0008. All increments are atomic. The Go names are in
 | 30 | `cookie_zero` | `bpf_get_socket_cookie` returned 0; nothing inserted |
 | 31 | `fentry_entered` | incremented before the insert; leads every other fentry stat |
 | 32 | `listen_discard` | a tracked socket moved to LISTEN and its entry was discarded |
+| 33 | `connect_repair_skipped` | fentry on a socket in `TCP_REPAIR` mode; the connect is not tracked and any entry at its key is evicted |
+| 34 | `insert_lookup_vanished` | the entry that made the insert fail with `EEXIST` was gone at the lookup; the insert is retried once. Must stay 0 |
 
 Identities that must hold exactly (violation: an impossible counter):
 index 3 = 17 + 18 + 19; index 4 = 20 + 21; index 1 = 22 + 23. At a
