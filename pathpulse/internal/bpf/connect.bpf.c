@@ -260,15 +260,19 @@ static __always_inline int owns(const struct sock *sk, struct sock_metadata *met
  * program on this CPU (fentry inserting for a different socket, say) can pop
  * and overwrite it before the next instruction. Copy what you need into
  * locals first, and use only the locals afterwards.
+ *
+ * Returns 1 if this call won the delete claim and 0 if another call already
+ * held it. Callers count what they found only on a win, so an entry whose
+ * delete failed and left the claim set is not counted again by later hooks.
  */
-static __always_inline void discard(__u64 sk_key, struct sock_metadata *meta)
+static __always_inline int discard(__u64 sk_key, struct sock_metadata *meta)
 {
     __u64 prev = __sync_fetch_and_or(
         &meta->state_word, PATHPULSE_FLAG_DELETE_CLAIMED);
 
     if (prev & PATHPULSE_FLAG_DELETE_CLAIMED) {
         increment_stat(PATHPULSE_STAT_DELETE_CONTENDED);
-        return;
+        return 0;
     }
     if (!(prev & PATHPULSE_FLAG_OUTCOME_CLAIMED))
         increment_stat(PATHPULSE_STAT_STALE_OUTCOME_LOST);
@@ -279,6 +283,7 @@ static __always_inline void discard(__u64 sk_key, struct sock_metadata *meta)
         increment_stat(PATHPULSE_STAT_METADATA_DELETE_FAIL);
     else
         increment_stat(PATHPULSE_STAT_METADATA_DELETE_OK);
+    return 1;
 }
 
 /* Test-only: returns 1 when this outcome is to be dropped uncounted. */
@@ -509,8 +514,8 @@ int BPF_PROG(pathpulse_connect_exit, struct sock *sk,
 
     /* Every ownership check comes before any write to meta. */
     if (!owns(sk, meta)) {
-        increment_stat(PATHPULSE_STAT_STALE_MISMATCH_FEXIT);
-        discard(sk_key, meta);
+        if (discard(sk_key, meta))
+            increment_stat(PATHPULSE_STAT_STALE_MISMATCH_FEXIT);
         return 0;
     }
 
@@ -590,15 +595,15 @@ static __always_inline int handle_state_change(
      * the entry already gone.
      */
     if (newstate == BPF_TCP_LISTEN) {
-        increment_stat(PATHPULSE_STAT_LISTEN_DISCARD);
-        discard(sk_key, meta);
+        if (discard(sk_key, meta))
+            increment_stat(PATHPULSE_STAT_LISTEN_DISCARD);
         return 0;
     }
 
     /* Every ownership check comes before any write to meta. */
     if (!owns(sk, meta)) {
-        increment_stat(PATHPULSE_STAT_STALE_MISMATCH_STATE_CHANGE);
-        discard(sk_key, meta);
+        if (discard(sk_key, meta))
+            increment_stat(PATHPULSE_STAT_STALE_MISMATCH_STATE_CHANGE);
         return 0;
     }
 
@@ -664,8 +669,8 @@ static __always_inline int handle_retransmit(
 {
     /* Every ownership check comes before any write to meta. */
     if (!owns(sk, meta)) {
-        increment_stat(PATHPULSE_STAT_STALE_MISMATCH_RETRANSMIT);
-        discard(sk_key, meta);
+        if (discard(sk_key, meta))
+            increment_stat(PATHPULSE_STAT_STALE_MISMATCH_RETRANSMIT);
         return 0;
     }
 
@@ -702,8 +707,8 @@ static __always_inline int handle_retransmit(
 }
 
 /*
- * tcp_retransmit_skb has two tracepoint shapes. Kernels up to 6.x pass
- * (sk, skb); 7.0 adds a trailing int err. The loader reads the running
+ * tcp_retransmit_skb has two tracepoint shapes. Kernels up to v6.16 pass
+ * (sk, skb); upstream v6.17 adds a trailing int err. The loader reads the running
  * kernel's BTF and loads exactly one of these two programs.
  */
 SEC("tp_btf/tcp_retransmit_skb")

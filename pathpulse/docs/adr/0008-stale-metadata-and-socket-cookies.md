@@ -154,9 +154,12 @@ All of this is in `internal/bpf/connect.bpf.c`.
   and equals `meta->cookie`. Every hook calls it before it writes to the entry.
 - **`discard(sk_key, meta)` is the only delete path.** It sets `DELETE_CLAIMED`
   with `fetch_or`; if the bit was already set it counts `delete_contended` and
-  returns. Otherwise it counts `stale_outcome_lost` if the entry never claimed an
+  returns 0. Otherwise it counts `stale_outcome_lost` if the entry never claimed an
   outcome and `fexit_skip_evidence` if it never had `FEXIT_READY`, deletes the
-  element, and counts `metadata_delete_ok` or `metadata_delete_fail`.
+  element, counts `metadata_delete_ok` or `metadata_delete_fail`, and returns 1.
+  Callers count `listen_discard` and `stale_mismatch_*` only on a return of 1, so
+  an entry whose failed delete left `DELETE_CLAIMED` set is not counted again by
+  every later hook that finds it.
 - **Use-after-reuse rule.** Never dereference an element pointer after a delete
   or update of its key, and copy out what is needed first. A deleted element goes
   straight back to the free list of the current CPU, and the next insert on that
@@ -174,7 +177,10 @@ All of this is in `internal/bpf/connect.bpf.c`.
   including `OUTCOME_DONE`, because the write would land on another connection's
   entry. Callers that get -1 must not touch the entry again. On success the stat
   is incremented first and `OUTCOME_DONE` is set after it; the census depends on
-  that order.
+  that order. The census acceptance argument ("DONE is written after the
+  increment") holds under x86 ordering, and the BPF build targets x86 only
+  (`-D__TARGET_ARCH_x86` in `generate.go`). On arm64 the non-fetching BPF atomics
+  are relaxed, so porting needs a fresh argument.
 - **Stat increments are atomic** (`__sync_fetch_and_add`). Several stats are
   written by more than one program, for example `outcome_emitted` by fexit
   (task context) and state change (softirq), and a nested or preempted plain
@@ -220,7 +226,8 @@ same cookie; that is the same-socket case below.
 
 1. Not tracked: return. Lookup miss: count `metadata_miss` and
    `metadata_miss_fexit`.
-2. `owns()` false: count `stale_mismatch_fexit`, discard, return.
+2. `owns()` false: discard and, if this call won the delete claim, count
+   `stale_mismatch_fexit`; return.
 3. Same-socket checks. The entry is stale, and is counted as
    `fexit_stale_same_socket` and discarded, if any of these holds:
    - the entry's thread id differs from the current thread;
@@ -253,10 +260,16 @@ counters are reported per program.
    case where that event fires before the child's cookie and ports are set.
 2. Not tracked, or lookup miss: return (no counter; pre-agent sockets, inbound
    sockets and already-cleaned-up entries all miss).
-3. New state `LISTEN`: count `listen_discard` and discard. A tracked socket that
-   closed and then listens keeps its cookie, so `owns()` would still match, and
-   the entry belongs to a finished connect.
-4. `owns()` false: count `stale_mismatch_state_change`, discard, return.
+3. New state `LISTEN`: discard, and count `listen_discard` only if this call won
+   the delete claim. This runs before the ownership check and discards whatever
+   entry sits at the key. A tracked socket that closed and then listens keeps
+   its cookie, so `owns()` would still match, and the entry belongs to a
+   finished connect; but a normal close has already discarded that entry, so
+   the case is a close both programs skipped. A foreign stale entry at the
+   key of a socket that starts listening is discarded here too, and counted as
+   `listen_discard`, not `stale_mismatch_state_change`.
+4. `owns()` false: discard and, if this call won the delete claim, count
+   `stale_mismatch_state_change`; return.
 5. Establishment. `SYN_SENT -> ESTABLISHED` sets `ESTABLISHED_READY`. Otherwise,
    if the old state is in the established-or-later set and
    `ESTABLISHED_READY` was not yet set, set it and count `established_inferred`:
@@ -264,7 +277,12 @@ counters are reported per program.
    FIN_WAIT2, CLOSING, TIME_WAIT, CLOSE_WAIT, LAST_ACK}`, tested as a bit mask.
    It is never a numeric comparison: `SYN_SENT` is 2 and `ESTABLISHED` is 1.
    Because of the early filter, the inference can fire on a transition out of
-   `ESTABLISHED`, or on a close from any state in the set.
+   `ESTABLISHED`, or on a close from any state in the set. So
+   `established_inferred` is not pure skip evidence: a simultaneous open or a
+   self-connect goes `SYN_SENT -> SYN_RECV -> ESTABLISHED`, and the early filter
+   drops both transitions. Such a connection counts as `established_inferred`
+   with no skip, has no duration, and its outcome is delayed until its first
+   `ESTABLISHED -> x` transition.
 6. New state `CLOSE`: apply the `sk_err` rule (store `-sk_err` in `fexit_ret`
    if fexit recorded no error) and set `CLOSE_READY`.
 7. `try_emit_outcome` with the transition's old and new state.
@@ -275,7 +293,8 @@ counters are reported per program.
 
 ### retransmit (`handle_retransmit`)
 
-The tracepoint has two shapes: `(sk, skb)` up to 6.x and `(sk, skb, err)` from 7.0.
+The tracepoint has two shapes: `(sk, skb)` before v6.17 and `(sk, skb, err)` from
+v6.17, so the kernel release does not say which one a host has; only its BTF does.
 There are two programs, `pathpulse_retransmit` and `pathpulse_retransmit_v7`.
 `kernelRetransmitVariant` in `source_linux.go` reads the running kernel's BTF
 for `btf_trace_tcp_retransmit_skb` and counts its function-prototype
@@ -291,16 +310,17 @@ recursion misses under one key, `recursion_misses_retransmit`.
 
 Handler: lookup miss counts `metadata_miss` and `metadata_miss_retransmit`
 (untracked inbound and pre-agent sockets, indefinitely). `owns()` false counts
-`stale_mismatch_retransmit` and discards. Otherwise add to `retransmit_count`,
+`stale_mismatch_retransmit` (when this call wins the delete claim) and discards.
+Otherwise add to `retransmit_count`,
 reserve (failure counts `retransmit_reserve_failed` and `ring_reserve_failed`),
 fill, re-check `owns()` (a recycled entry counts `entry_recycled_during_read`
 and discards the record), submit and count `retransmit_emitted`. The
 retransmit hook never deletes an entry that the socket owns.
 
-On 7.0 the tracepoint fires also for failed retransmits. The v7 program counts
-any nonzero `err`, including a positive `NET_XMIT_*` code, as
-`retransmit_failed_ignored` and returns. On 6.x it fires only on success, so the
-counter stays 0 there.
+From upstream v6.17 (so on every 7.0 kernel) the tracepoint fires also for
+failed retransmits. The v7 program counts any nonzero `err`, including a
+positive `NET_XMIT_*` code, as `retransmit_failed_ignored` and returns. Before
+v6.17 it fires only on success, so the counter stays 0 there.
 
 ### Attach order and the loader
 
@@ -309,6 +329,11 @@ retransmit program, fentry last (`attachSpecs`). fentry is the only hook that
 creates entries, so it must attach after every hook that completes or deletes
 them and detach first; `Stop` closes links in reverse order, and `Open` rolls
 back in reverse.
+
+Detaching fentry updates the `tcp_v4_connect` trampoline, so a connect in flight
+at `Stop` can skip fexit. The final batch can therefore carry `fexit_skip_evidence`
+or other stale counters that no running workload caused. The benchmark reads its
+end-of-run counters before `Stop`.
 
 ### Test-only fault knob
 
@@ -385,7 +410,10 @@ an HTTP endpoint, so the request itself makes no tracked TCP connect.
    count and a truncation flag), and any stuck entries. It never returns map
    keys, which are kernel addresses. The cookie is the identifier: it equals the
    `idiag_cookie` an `inet_diag` dump reports (kernel facts memo, R7), so an
-   external tool can tell live from dead entries.
+   external tool can tell live from dead entries. The cap of 1,000
+   (`CensusMaxOldEntries`) is not calibrated. A host with more than 1,000
+   long-lived tracked connections truncates the list, and a dead-entry join
+   against it then reads as inputs missing.
 
 Conservation checks must use the counters the census returns, never counters
 read separately, because any TCP activity between two reads breaks exactness.
@@ -465,7 +493,11 @@ Other limits:
   retransmit hook re-check the cookie only after `OUTCOME_CLAIMED` or the
   retransmit count has been written, so a recycled element can have been marked
   before the check notices (the other connection's outcome is then lost, which
-  shows up as R nonzero together with `entry_recycled_during_read`). The path
+  shows up as R nonzero together with `entry_recycled_during_read`). The
+  recycle path leaves `OUTCOME_CLAIMED` set without `OUTCOME_DONE` on the foreign
+  entry, so the census reports `outcome_in_flight` for it indefinitely instead of
+  calling it stuck. That fails closed, and `entry_recycled_during_read` is
+  zero-gated. The path
   that drops an outcome for lack of ring space sets `OUTCOME_DONE` without a
   re-check. All of this rests on one socket's hooks never overlapping (kernel
   facts memo, R6 "Per-socket serialization": verified for the call sites read,

@@ -21,6 +21,19 @@ import (
 
 const staleSocketDialTimeout = 2 * time.Second
 
+// Limits on one client of the Unix socket. A client that never sends its
+// request line, or never reads its response (a windows response can be several
+// MB), would otherwise hold its goroutine and the response memory forever and
+// keep ServeUnix from returning. The write deadline restarts when the response
+// write starts, so a census may still use its own timeout first. Connections
+// over the cap get an error response instead of waiting. They are variables so
+// tests can shorten them.
+var (
+	unixReadTimeout  = 10 * time.Second
+	unixWriteTimeout = 30 * time.Second
+	maxUnixConns     = 16
+)
+
 // ServeUnix binds socketPath and serves ADR 0005's "Unix socket protocol"
 // (one request line, then either an NDJSON live stream or one top response)
 // until ctx is canceled, at which point it stops accepting new connections
@@ -44,6 +57,7 @@ func ServeUnix(ctx context.Context, socketPath string, engine *Engine) error {
 	}()
 
 	var conns sync.WaitGroup
+	slots := make(chan struct{}, maxUnixConns)
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -56,7 +70,14 @@ func ServeUnix(ctx context.Context, socketPath string, engine *Engine) error {
 		conns.Add(1)
 		go func() {
 			defer conns.Done()
-			handleUnixConn(ctx, conn, engine)
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+				handleUnixConn(ctx, conn, engine)
+			default:
+				_ = writeUnixResponse(conn, map[string]string{"error": "too many connections"})
+				_ = conn.Close()
+			}
 		}()
 	}
 }
@@ -81,6 +102,7 @@ func clearStaleSocket(socketPath string) error {
 func handleUnixConn(ctx context.Context, conn net.Conn, engine *Engine) {
 	defer conn.Close()
 
+	_ = conn.SetReadDeadline(time.Now().Add(unixReadTimeout))
 	line, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil && line == "" {
 		return
@@ -88,7 +110,7 @@ func handleUnixConn(ctx context.Context, conn net.Conn, engine *Engine) {
 
 	var req Request
 	if err := json.Unmarshal([]byte(strings.TrimRight(line, "\r\n")), &req); err != nil {
-		_ = json.NewEncoder(conn).Encode(map[string]string{"error": fmt.Sprintf("invalid request: %v", err)})
+		_ = writeUnixResponse(conn, map[string]string{"error": fmt.Sprintf("invalid request: %v", err)})
 		return
 	}
 
@@ -100,16 +122,16 @@ func handleUnixConn(ctx context.Context, conn net.Conn, engine *Engine) {
 	case RequestTypeCensus:
 		serveCensusUnix(ctx, conn, engine)
 	case RequestTypeWindows:
-		_ = json.NewEncoder(conn).Encode(engine.Windows(req.SinceNS))
+		_ = writeUnixResponse(conn, engine.Windows(req.SinceNS))
 	default:
-		_ = json.NewEncoder(conn).Encode(map[string]string{"error": fmt.Sprintf("unknown request type %q", req.Type)})
+		_ = writeUnixResponse(conn, map[string]string{"error": fmt.Sprintf("unknown request type %q", req.Type)})
 	}
 }
 
 func serveLiveUnix(ctx context.Context, conn net.Conn, engine *Engine, maxEvents uint64) {
 	events, unsubscribe, err := engine.Subscribe(ctx)
 	if err != nil {
-		_ = json.NewEncoder(conn).Encode(map[string]string{"error": err.Error()})
+		_ = writeUnixResponse(conn, map[string]string{"error": err.Error()})
 		return
 	}
 	defer unsubscribe()
@@ -126,6 +148,7 @@ func serveLiveUnix(ctx context.Context, conn net.Conn, engine *Engine, maxEvents
 		if !ok {
 			return
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(unixWriteTimeout))
 		if err := encoder.Encode(event); err != nil {
 			return
 		}
@@ -141,10 +164,10 @@ func serveTopUnix(ctx context.Context, conn net.Conn, engine *Engine, windowNS u
 	defer cancel()
 	resp, err := engine.Query(qctx, windowNS, limit)
 	if err != nil {
-		_ = json.NewEncoder(conn).Encode(map[string]string{"error": err.Error()})
+		_ = writeUnixResponse(conn, map[string]string{"error": err.Error()})
 		return
 	}
-	_ = json.NewEncoder(conn).Encode(resp)
+	_ = writeUnixResponse(conn, resp)
 }
 
 // censusRequestTimeout bounds one census: up to five scans of the map.
@@ -155,10 +178,10 @@ func serveCensusUnix(ctx context.Context, conn net.Conn, engine *Engine) {
 	defer cancel()
 	resp, err := engine.Census(cctx)
 	if err != nil {
-		_ = json.NewEncoder(conn).Encode(map[string]string{"error": err.Error()})
+		_ = writeUnixResponse(conn, map[string]string{"error": err.Error()})
 		return
 	}
-	_ = json.NewEncoder(conn).Encode(resp)
+	_ = writeUnixResponse(conn, resp)
 }
 
 // QueryCensus asks the daemon listening on socketPath for a census. An
@@ -217,4 +240,10 @@ func QueryWindows(ctx context.Context, socketPath string, sinceNS uint64) (Windo
 		return WindowsResponse{}, fmt.Errorf("windows: %s", raw.Error)
 	}
 	return raw.WindowsResponse, nil
+}
+
+// writeUnixResponse encodes v as one JSON line with a fresh write deadline.
+func writeUnixResponse(conn net.Conn, v any) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(unixWriteTimeout))
+	return json.NewEncoder(conn).Encode(v)
 }

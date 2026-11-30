@@ -7,6 +7,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"time"
 )
 
 // sourceProbe is the part of *bpf.Source the post-load checks use.
@@ -32,8 +33,8 @@ func retransmitSelectionCheck(variant func() (string, error)) Check {
 
 // sourceChecks runs against a freshly loaded source: the program the loader
 // picked matches what BTF selects, the socket cookie helper works end to end
-// (a real loopback connect produces an entry with a cookie), and the
-// per-program recursion misses are readable.
+// (a real loopback connect gets a cookie, is owned by its hooks, emits an
+// outcome and is deleted), and the per-program recursion misses are readable.
 func sourceChecks(src sourceProbe, kernelVariant func() (string, error)) []Check {
 	checks := []Check{loadedRetransmitCheck(src, kernelVariant)}
 	checks = append(checks, cookieHelperCheck(src))
@@ -57,8 +58,17 @@ func loadedRetransmitCheck(src sourceProbe, kernelVariant func() (string, error)
 	return Check{Name: "retransmit program", Detail: "loaded " + loaded, Passed: true}
 }
 
-// cookieHelperCheck makes one loopback connect and requires the fentry hook to
-// have inserted an entry without a zero cookie.
+// cookieSettle bounds how long cookieHelperCheck waits for the closing hooks
+// of its loopback connect: the entry is deleted when the client socket
+// reaches CLOSE, which can lag the Close call.
+var cookieSettle = 2 * time.Second
+
+// cookieHelperCheck makes one loopback connect and close on the freshly loaded
+// map and requires the whole path to work: the fentry hook inserted an entry
+// with a nonzero cookie, the state hook found it owned by the socket, emitted
+// the outcome and deleted it. A fresh map holds no stale entries, so any
+// mismatch counter moving means the skc_cookie read in the hooks does not
+// match the cookie the helper returned on this kernel.
 func cookieHelperCheck(src sourceProbe) Check {
 	const name = "socket cookie"
 	fail := func(detail string) Check {
@@ -87,18 +97,49 @@ func cookieHelperCheck(src sourceProbe) Check {
 	_ = c.Close()
 	<-accepted
 
-	post, err := src.ReadStats()
-	if err != nil {
-		return fail(err.Error())
-	}
+	var post map[string]uint64
 	delta := func(k string) uint64 { return post[k] - pre[k] }
+	deadline := time.Now().Add(cookieSettle)
+	for {
+		post, err = src.ReadStats()
+		if err != nil {
+			return fail(err.Error())
+		}
+		if delta("outcome_emitted") >= 1 && delta("metadata_delete_ok") >= 1 {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if delta("cookie_zero") != 0 {
 		return fail(fmt.Sprintf("the helper returned 0 for %d connects", delta("cookie_zero")))
 	}
 	if delta("fentry_entered") == 0 || delta("metadata_insert_ok") == 0 {
 		return fail("a loopback connect created no tracked entry")
 	}
-	return Check{Name: name, Detail: "a loopback connect got a nonzero cookie", Passed: true}
+	mismatches := delta("stale_mismatch_fexit") + delta("stale_mismatch_state_change") +
+		delta("stale_mismatch_retransmit") + delta("fexit_stale_same_socket")
+	if mismatches != 0 {
+		return Check{
+			Name: name,
+			Detail: fmt.Sprintf("the hooks saw a different owner for the entry of a fresh loopback connect "+
+				"(stale_mismatch_fexit=%d stale_mismatch_state_change=%d stale_mismatch_retransmit=%d fexit_stale_same_socket=%d)",
+				delta("stale_mismatch_fexit"), delta("stale_mismatch_state_change"),
+				delta("stale_mismatch_retransmit"), delta("fexit_stale_same_socket")),
+			Hint: "socket ownership matching is broken on this kernel, so every outcome would be lost; this is a PathPulse bug, report it with the kernel version",
+		}
+	}
+	if delta("outcome_emitted") < 1 || delta("metadata_delete_ok") < 1 {
+		return Check{
+			Name: name,
+			Detail: fmt.Sprintf("a loopback connect and close emitted %d outcomes and deleted %d entries, want at least 1 of each",
+				delta("outcome_emitted"), delta("metadata_delete_ok")),
+			Hint: "the hooks did not complete a connection's life cycle on this kernel; outcomes would be lost",
+		}
+	}
+	return Check{Name: name, Detail: "a loopback connect got a nonzero cookie, was owned by its hooks, emitted its outcome and was deleted", Passed: true}
 }
 
 // recursionMissCheck lists every program's recursion misses. They are

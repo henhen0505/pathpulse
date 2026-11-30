@@ -20,7 +20,8 @@ import (
 )
 
 // Run checks host readiness. socketPath is the running daemon's Unix socket;
-// if a daemon answers there, the load/attach check is skipped.
+// if a daemon answers there, or PathPulse BPF programs are loaded under any
+// socket, the load/attach check is skipped.
 func Run(socketPath string) Report {
 	report := Report{}
 
@@ -91,7 +92,7 @@ func Run(socketPath string) Report {
 
 	report.Checks = append(report.Checks, retransmitSelectionCheck(pathbpf.KernelRetransmitVariant))
 
-	state, probeErr := probeDaemon(socketPath)
+	state, probeErr := detectDaemon(socketPath, loadedProgramNames)
 	var loaded []Check
 	report.Checks = append(report.Checks, loadAttachCheck(state, probeErr, func() error {
 		source, err := pathbpf.Open()
@@ -137,6 +138,70 @@ func classifyDial(err error) daemonState {
 	}
 }
 
+// programNamePrefix starts every PathPulse BPF program name. The kernel keeps
+// only the first 15 characters of a program name, so matching the prefix
+// still works for the longest names (pathpulse_connect_entry is stored as
+// pathpulse_conne).
+const programNamePrefix = "pathpulse_"
+
+func hasPathPulseProgram(names []string) bool {
+	for _, n := range names {
+		if strings.HasPrefix(n, programNamePrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// loadedProgramNames lists the names of every BPF program loaded in the
+// kernel. It needs CAP_SYS_ADMIN or CAP_BPF.
+func loadedProgramNames() ([]string, error) {
+	var names []string
+	id := cebpf.ProgramID(0)
+	for {
+		next, err := cebpf.ProgramGetNextID(id)
+		if errors.Is(err, os.ErrNotExist) {
+			return names, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		id = next
+		prog, err := cebpf.NewProgramFromID(id)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // unloaded since the listing
+		}
+		if err != nil {
+			return nil, err
+		}
+		info, err := prog.Info()
+		_ = prog.Close()
+		if err != nil {
+			return nil, err
+		}
+		names = append(names, info.Name)
+	}
+}
+
+// detectDaemon decides whether a daemon is live. A daemon on the default
+// socket answers there; one started with another --socket is only visible by
+// the PathPulse programs it has loaded. If the program list cannot be read,
+// the answer stays open rather than assuming no daemon.
+func detectDaemon(socketPath string, loadedPrograms func() ([]string, error)) (daemonState, error) {
+	state, err := probeDaemon(socketPath)
+	if state == daemonRunning {
+		return state, err
+	}
+	names, listErr := loadedPrograms()
+	switch {
+	case listErr != nil:
+		return daemonUnknown, fmt.Errorf("list loaded BPF programs (needs root): %w", listErr)
+	case hasPathPulseProgram(names):
+		return daemonRunning, nil
+	}
+	return state, err
+}
+
 // loadAttachCheck runs tryLoad only when no daemon is running. Loading and
 // closing the programs attaches and detaches the tcp_v4_connect hooks, which
 // updates the kernel trampoline; a connect already in flight on a live daemon
@@ -147,7 +212,7 @@ func loadAttachCheck(state daemonState, probeErr error, tryLoad func() error) Ch
 	case daemonRunning:
 		return Check{
 			Name:    "load/attach",
-			Detail:  "skipped: pathpulse run is active; stop it to test loading",
+			Detail:  "skipped: pathpulse run is active (its socket answers or its BPF programs are loaded); stop it to test loading",
 			Skipped: true,
 		}
 	case daemonUnknown:

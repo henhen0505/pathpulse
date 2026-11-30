@@ -164,7 +164,7 @@ appended by ADR 0008. All increments are atomic. The Go names are in
 | 26 | `delete_contended` | `discard()` found `DELETE_CLAIMED` already set |
 | 27 | `entry_recycled_during_read` | the cookie changed while an event was being filled; event discarded |
 | 28 | `connect_v4mapped_skipped` | fentry on a v4-mapped AF_INET6 socket (not tracked) |
-| 29 | `retransmit_failed_ignored` | 7.0 retransmit tracepoint with nonzero `err`; no event |
+| 29 | `retransmit_failed_ignored` | Three-argument retransmit tracepoint (upstream v6.17 and later) with nonzero `err`; no event |
 | 30 | `cookie_zero` | `bpf_get_socket_cookie` returned 0; nothing inserted |
 | 31 | `fentry_entered` | incremented before the insert; leads every other fentry stat |
 | 32 | `listen_discard` | a tracked socket moved to LISTEN and its entry was discarded |

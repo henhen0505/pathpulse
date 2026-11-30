@@ -46,14 +46,14 @@ JSON keys (`internal/agent/health.go`).
 | `bpf_outcome_dropped` | An outcome could not be emitted because the kernel ring buffer had no space (ring pressure only; a metadata miss is counted in `bpf_metadata_miss`) | Lost outcome attribution | Investigate |
 | `bpf_recursion_misses_connect_entry`, `_connect_exit`, `_state_change`, `_state_change_b`, `_retransmit` | Times the kernel skipped that program because the same program was already active on that CPU (an interrupt nesting inside it, or, on a preemptible kernel, another task preempted inside it; read from the kernel's per-program counter, which counts even with `bpf_stats_enabled=0`). `state_change` and `state_change_b` are two identical programs, so a close is lost only if both skip it. Absent from `/metrics` if the read fails (`go_recursion_read_errors` counts the failures) | Non-zero means hook invocations were silently skipped. A skipped fentry loses that connect with no events (`bpf_metadata_miss_fexit` moves). A skipped fexit, or a close skipped by both state-change programs, can leave a stale entry; it surfaces when its pointer is reused (`bpf_stale_replaced`, `bpf_stale_mismatch_*`, and `bpf_stale_outcome_lost` if it never claimed an outcome) or in the census | `connect_entry` and `connect_exit` expected 0. `state_change`, `state_change_b` and `retransmit` misses are reported, not alarms: on WSL2 with the default `none` preempt mode and closed load, `state_change` was skipped 2,818 and 2,314 times in two 30 s blocks (before the second program existed). Under full preemption in an earlier probe, `connect_entry` reached 260 (section 5) |
 | `bpf_stale_replaced`, `bpf_stale_replaced_same_socket` | fentry found an entry under its socket pointer and discarded it; `_same_socket` is the subset where the cookie matched (the same socket reconnected) | A cleanup hook was skipped earlier. This is the mechanism working, not itself a loss | Reported; compare with `bpf_stale_outcome_lost` |
-| `bpf_stale_mismatch_fexit`, `_state_change`, `_retransmit` | A hook found an entry whose cookie is not the socket's (a different socket reused the pointer) and discarded it | As above; an inbound socket reusing a dead pointer shows here | Reported |
+| `bpf_stale_mismatch_fexit`, `_state_change`, `_retransmit` | A hook found an entry whose cookie is not the socket's (a different socket reused the pointer) and discarded it. Counted only when the discard wins its delete claim | As above; an inbound socket reusing a dead pointer shows here | Reported |
 | `bpf_stale_outcome_lost` | An entry was discarded before it claimed an outcome, so that connection's outcome never appeared | A real lost outcome (a skipped fexit, or both state-change programs skipped). Counted when the entry is discarded, which can be long after the skip | Expected 0 at a fixed rate. Investigate any rise |
 | `bpf_fexit_stale_same_socket` | fexit found a same-socket leftover (different thread, flags already set, close before a nonnegative return, or a different destination) | A reconnect on the same socket whose fentry was skipped | Expected 0 |
 | `bpf_fexit_skip_evidence` | An entry was discarded that never had its fexit | A skipped fexit | Expected 0 |
-| `bpf_established_inferred` | The handshake transition was skipped and establishment was inferred from a later state change | A skipped `SYN_SENT -> ESTABLISHED` run. The outcome is right; its duration is not recorded | Reported |
-| `bpf_listen_discard` | A tracked socket moved to LISTEN and its entry was discarded | A socket that connected, closed and then listened | Reported |
+| `bpf_established_inferred` | The handshake transition was skipped and establishment was inferred from a later state change | A skipped `SYN_SENT -> ESTABLISHED` run. The outcome is right; its duration is not recorded. Not pure skip evidence: a simultaneous open or a self-connect (`SYN_SENT -> SYN_RECV -> ESTABLISHED`) is dropped by the early filter and counts here with no skip, no duration, and its outcome delayed to its first `ESTABLISHED -> x` transition | Reported |
+| `bpf_listen_discard` | A socket moved to LISTEN and the entry at its key was discarded, whatever its cookie. Counted only when the discard wins its delete claim | Either a close that both state-change programs skipped (a socket that connected, closed and listened: a normal close discards its entry first, so a normal connect, close, listen does not move this), or a foreign stale entry sitting at the key of a socket that starts listening. The foreign case is counted here, not in `bpf_stale_mismatch_state_change`, because the LISTEN check runs before the ownership check. An unclaimed entry also moves `bpf_stale_outcome_lost` | Reported |
 | `bpf_connect_v4mapped_skipped` | A v4-mapped connect (AF_INET6 socket to an IPv4 address) reached `tcp_v4_connect`; it is not tracked | IPv6 sockets dialing IPv4 addresses; they have no events, by design | Informational |
-| `bpf_retransmit_failed_ignored` | 7.0 kernels only: a retransmit that did not go out; no event emitted | Always 0 on 6.x | Informational |
+| `bpf_retransmit_failed_ignored` | Kernels with the three-argument tracepoint (upstream v6.17 and later, every 7.0 kernel): a retransmit that did not go out; no event emitted | Always 0 before v6.17 | Informational |
 | `bpf_cookie_zero` | `bpf_get_socket_cookie` returned 0; the connect was not tracked | The helper is unusable on this kernel | Expected 0. Urgent |
 | `bpf_metadata_delete_ok`, `bpf_metadata_delete_fail` | Entries deleted; deletes that returned an error | A failed delete leaves the entry marked mid-delete forever (the census reports it stuck) | `delete_fail` expected 0. Urgent |
 | `bpf_delete_contended`, `bpf_entry_recycled_during_read` | Two hooks deleted the same entry; an entry was reused by another socket while an event was being filled | The design says neither can happen (one socket's hooks never overlap) | Expected 0. Urgent: do not trust attribution until explained |
@@ -73,7 +73,7 @@ JSON keys (`internal/agent/health.go`).
 | `go_enrichment_misses` | cgroup-to-unit-name resolution failed (both `/proc` and `/sys/fs/cgroup` fallback) | Process exited before enrichment, or cgroup ID reuse raced the cache TTL | Informational; numeric cgroup ID remains authoritative (ADR 0005) |
 | `go_edge_cardinality_overflow` | A new `EdgeKey` was rejected because the current window already holds `DefaultMaxEdges` unique edges | Destination cardinality exceeded the bound; existing edges keep accumulating, new ones are dropped for the rest of the window | Investigate if sustained (see section 3, "high destination cardinality") |
 | `go_aggregator_windows_completed` | A 5s aggregation window rotated | Informational; expected steady climb (~1 every 5s) | Informational |
-| `go_window_history_edges` | Gauge, `/metrics` only: edges held across the completed windows in the window history (see "Reading the window history") | Memory in use by the history, at most 20,000 edges (about 4 MB, 200 bytes per edge measured) | Informational |
+| `go_window_history_edges` | Gauge, `/metrics` only: edges held across the completed windows in the window history (see "Reading the window history") | Memory in use by the history, at most 20,000 edges (about 3.4 MB: 168 bytes per edge, heap held by 24 windows of 833 edges built from short commands and dotted-quad destinations, measured by `BenchmarkWindowHistoryHeap` in `internal/agent` as `HeapAlloc` after a GC minus before; longer command names and IPv6 literals cost more, and a response built by the `windows` request is a separate, transient copy) | Informational |
 | `go_window_history_dropped` | Counter, `/metrics` only: completed windows evicted from the history because it held 24 windows or would exceed 20,000 edges | A consumer that reads the history less than every two minutes at the default window, or windows with many edges (two full windows of 10,000 fill it) | Informational; a reader that needs a dropped window gets `dropped: true` |
 | `go_recursion_read_errors` | A read of the per-program recursion-miss counters failed, so that snapshot has no `bpf_recursion_misses_*` keys | The kernel refused the program-info read | Expected 0; investigate if it climbs |
 | `go_ring_polls` | readerG drain passes, including ones that ended in a read error | Informational; with pacing it should run at about min(events/s, 1000/`ring_poll_interval_ms` + synced queries/s) (see section 3, "pacing health") | Informational |
@@ -246,6 +246,12 @@ above -- they are independent reactions to the same context cancellation, not
 a sequential predecessor (ADR 0005). The messages are unchanged by the paced
 reader (ADR 0007), and step 6 (the reader's final drain) does not wait out
 `--ring-poll-interval`: a pacing wait ends as soon as `source.Stop` returns.
+
+Detaching fentry in `source.Stop` updates the `tcp_v4_connect` trampoline, so
+connects in flight at that moment can skip fexit. The last batch can then carry
+`bpf_fexit_skip_evidence` or other stale counters that the workload did not
+cause. The benchmark reads its end-of-run counters before `Stop`.
+
 Startup, for reference:
 
 | Message | Meaning |
@@ -392,7 +398,7 @@ host is quiet, never inside a measurement window, and not in a loop.
 | `total` | Entries in the map |
 | `unclaimed` | Entries that have not claimed an outcome. A connection still in progress has one |
 | `by_flag` | Entries per state-word flag |
-| `old`, `old_total`, `old_truncated` | Entries older than 1 s as cookie, flags, age (oldest first, at most 1,000) |
+| `old`, `old_total`, `old_truncated` | Entries older than 1 s as cookie, flags, age (oldest first, at most 1,000; the cap is uncalibrated, and a host with more long-lived tracked connections than that truncates the list, so a dead-entry join against it reads as inputs missing) |
 | `stuck` | Entries marked mid-delete in 3 consecutive snapshots |
 | `stat_sums_error` | Set if a counter identity is violated |
 
@@ -408,6 +414,14 @@ host is quiet, never inside a measurement window, and not in a loop.
   failed (`bpf_metadata_delete_fail` above 0) and the entry is marked mid-delete
   for good, so every later census is rejected. This should not happen; restart
   the daemon (a new map is loaded) and report it with the kernel version.
+- **`unstable`, reason `outcome_in_flight`, never clearing.** Usually load, but
+  if it persists on a quiet host and `bpf_entry_recycled_during_read` is above 0,
+  an entry was reused by another socket while an event was being filled. That
+  path leaves `OUTCOME_CLAIMED` set without `OUTCOME_DONE` on the other socket's
+  entry, so the census reports it as in flight, never as stuck. It fails closed:
+  no census is accepted while that entry remains. `bpf_entry_recycled_during_read`
+  is zero-gated, so any rise is already an alarm; restarting the daemon loads a
+  new map and clears the entry.
 - **`unstable`, reason `batch_read_failed` or `counter_read_failed`.** A kernel
   read failed; not a statement about the entries.
 - **`stat_sums_error` set.** An impossible counter: a count was lost or double
@@ -553,10 +567,13 @@ buckets (`e2big` only when the map is full), `bpf_stale_outcome_lost`,
 May be nonzero and are reported, not alarms: `bpf_stale_replaced`,
 `bpf_stale_mismatch_*`, `bpf_established_inferred`, `bpf_listen_discard`,
 `bpf_connect_v4mapped_skipped`, `bpf_metadata_miss_retransmit`, the
-`state_change`, `state_change_b` and `retransmit` recursion misses, and (7.0
-only) `bpf_retransmit_failed_ignored`. A rise in `bpf_stale_replaced` with
+`state_change`, `state_change_b` and `retransmit` recursion misses, and (v6.17
+and later) `bpf_retransmit_failed_ignored`. A rise in `bpf_stale_replaced` with
 `bpf_stale_outcome_lost` still 0 means skipped hooks left entries that had
-already finished their outcome, so nothing was lost.
+already finished their outcome, so nothing was lost. The same reading applies to
+`bpf_listen_discard`: with `bpf_stale_outcome_lost` still 0, the entries it
+discarded had already claimed their outcome. `bpf_delete_contended` moving after
+a `bpf_metadata_delete_fail` is the stuck claim, not a second problem.
 
 ### `pathpulse doctor` checks added by ADR 0008
 
@@ -564,12 +581,19 @@ already finished their outcome, so nothing was lost.
   running kernel's BTF selects, `v6` (3 parameters) or `v7` (4, with the trailing
   `err`). It fails if `btf_trace_tcp_retransmit_skb` has any other shape; the
   hint says PathPulse supports 3 or 4.
-- After a fresh load (skipped when a daemon already answers on the socket):
+- After a fresh load (skipped when a daemon already answers on the socket, or when
+  any PathPulse BPF program is already loaded, which covers a daemon started with
+  another `--socket`; the program list needs root, and if it cannot be read the
+  load is skipped rather than risked):
   - **`retransmit program`**: the loaded program equals the BTF's choice. A
     mismatch is a PathPulse bug.
-  - **`socket cookie`**: makes one loopback connect and requires a tracked
-    entry with a nonzero cookie (`bpf_cookie_zero` unchanged, `fentry_entered`
-    and `metadata_insert_ok` up). A failure means `bpf_get_socket_cookie` is
+  - **`socket cookie`**: makes one loopback connect and close and requires the
+    whole path to work: a tracked entry with a nonzero cookie (`bpf_cookie_zero`
+    unchanged, `fentry_entered` and `metadata_insert_ok` up), at least one
+    `outcome_emitted` and `metadata_delete_ok`, and no `stale_mismatch_*` or
+    `fexit_stale_same_socket`. A fresh map has no stale entries, so a mismatch
+    means ownership matching is broken on this kernel and every outcome would be
+    lost. A failure of the first part means `bpf_get_socket_cookie` is
     unusable from fentry on this kernel.
   - **`recursion misses`**: lists every program's misses, for example
     `connect_entry=0 connect_exit=0 state_change=0 state_change_b=0

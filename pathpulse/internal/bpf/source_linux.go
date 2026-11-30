@@ -77,7 +77,8 @@ type attachSpec struct {
 }
 
 // Retransmit program variants. The tcp_retransmit_skb tracepoint passes
-// (sk, skb) up to the 6.x kernels and (sk, skb, err) from 7.0.
+// (sk, skb) up to v6.16 and (sk, skb, err) from upstream v6.17. v7 names the
+// three-argument form, which every 7.0 kernel has.
 const (
 	retransmitV6 = "v6"
 	retransmitV7 = "v7"

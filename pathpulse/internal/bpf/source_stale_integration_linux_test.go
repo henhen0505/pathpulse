@@ -120,13 +120,12 @@ func TestIntegrationAllProgramsLoadedAndRetransmitVariant(t *testing.T) {
 		t.Fatalf("uname: %v", err)
 	}
 	release := unix.ByteSliceToString(uts.Release[:])
-	major, err := strconv.Atoi(strings.SplitN(release, ".", 2)[0])
+	want, readable, err := expectedRetransmitVariant(release, readRetransmitFormat)
 	if err != nil {
-		t.Fatalf("parse kernel release %q: %v", release, err)
+		t.Fatal(err)
 	}
-	want := retransmitV6
-	if major >= 7 {
-		want = retransmitV7
+	if !readable {
+		t.Log("tracepoint format file unreadable; relying on the release table")
 	}
 	if got := s.RetransmitVariant(); got != want {
 		t.Fatalf("kernel %s: retransmit variant %q, want %q", release, got, want)
