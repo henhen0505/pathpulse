@@ -417,8 +417,10 @@ type incompleteRatePoint struct {
 // schema_version itself, with the per-repeat pacer fields, TIME_WAIT deltas and
 // ledger reference that overhead-report reads from the loss run. Version 3 adds
 // the census settle (census_settle_ms) and the host clocksource, criu and
-// AppArmor provenance.
-const rateSweepSchemaVersion = 3
+// AppArmor provenance. Version 4 adds the failed dial windows to the loss run's
+// ground truth (failed_dials_recorded, failed_dial_records_truncated and
+// established_after_dial_error_unchecked).
+const rateSweepSchemaVersion = 4
 
 type rateSweepReport struct {
 	reportHeader
@@ -461,7 +463,7 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 	}
 	// A rate-sweep with a loss tolerance is the loss-run role. The clocksource,
 	// the daemon endpoint and the TIME_WAIT cap are checked before the ledger start line, so a misconfigured host refuses
-	// without spending the role. The sweep has no settle wait.
+	// without spending the role.
 	if cfg.HasLossTolerance {
 		read := cfg.readFile
 		if read == nil {
@@ -840,6 +842,9 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 			MetricsPre: outerPre, MetricsPost: outerPost,
 			Drained: genDrained, RunSeconds: outerElapsed.Seconds(),
 		})
+		if msg := subscriberDropsNotice(groundTruth, "lower the rate"); msg != "" {
+			fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: %s\n", rate, runIndex, msg)
+		}
 	}
 	var tw twDeltas
 	tw.recordTWDeltas(os.ReadFile, twStart)

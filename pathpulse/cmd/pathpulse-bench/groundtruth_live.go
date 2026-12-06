@@ -360,8 +360,20 @@ func (s *gtSession) finish(f gtFinish) *groundTruthResult {
 	if s.log != nil {
 		d := s.log.snapshot()
 		run.Dials, run.DialCap, run.ConnectCalls, run.Successes, run.DialErrors, run.Unrecorded = d.Recs, d.Cap, d.ConnectCalls, d.Successes, d.Errors, d.Unrecorded
+		run.FailedDials, run.FailedTruncated = d.Failed, d.FailedTruncated
 		run.Recording = recordingInfo(d, s.nsPerRec, f.RunSeconds)
 	}
 	res := evaluateGroundTruth(run)
 	return &res
+}
+
+// subscriberDropsNotice tells the operator that the daemon dropped events for
+// the subscriber, which leaves the run's ground truth with inputs missing, and
+// what to lower to avoid it. It returns "" when nothing was dropped or the count
+// could not be read.
+func subscriberDropsNotice(gt *groundTruthResult, remedy string) string {
+	if gt == nil || gt.SubscriberDrops == nil || *gt.SubscriberDrops <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("the daemon dropped %d live events for this subscriber, so the ground truth has inputs missing; %s", *gt.SubscriberDrops, remedy)
 }

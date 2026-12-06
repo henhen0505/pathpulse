@@ -212,9 +212,10 @@ type accountingEvidence struct {
 
 // closeAccounting records the closing census and join and forms H and R from
 // the two censuses. pre must be the census taken at the bracket's start. The
-// caller has already waited out the settle.
+// caller has already waited out the settle. A drain reading of 0 is a clock
+// that returned nothing, so no settle is recorded for it.
 func (e *accountingEvidence) closeAccounting(ctx context.Context, s censusSource, st censusSettling) {
-	if st.Clock.now != nil {
+	if st.Clock.now != nil && st.DrainEndNS != 0 {
 		ms := st.sinceDrainMS()
 		e.CensusSettleMS = &ms
 	}

@@ -316,6 +316,9 @@ func countingTransport(c *connCounter) *http.Transport {
 		return nil
 	}}
 	tr.DialContext = dialer.DialContext
+	// A proxy from the environment would send the polls to a host that is not
+	// the daemon, and the generator-identity connect to it would be flagged.
+	tr.Proxy = nil
 	return tr
 }
 

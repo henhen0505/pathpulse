@@ -147,8 +147,14 @@ func checkCPUBlock(in cpuBlockInput) cpuBlockGroundTruth {
 		WindowsSummed: len(in.Windows), ForeignExamples: []gtEdgeX{}, GeneratorEdgeExamples: []gtEdgeX{},
 		ConnectCalls: in.ConnectCalls, Successes: in.Successes,
 	}
-	if in.Successes <= in.ConnectCalls {
+	// More successes than connect calls means a dial path the generator does
+	// not count. X = C - S has no meaning then, and the check that reads it is
+	// skipped.
+	consistent := in.Successes <= in.ConnectCalls
+	if consistent {
 		res.FailedConnects = in.ConnectCalls - in.Successes
+	} else {
+		res.InputsMissing = append(res.InputsMissing, gtMissCountsInconsist)
 	}
 	if in.ConnectCalls == 0 || in.Successes == 0 {
 		res.InputsMissing = append(res.InputsMissing, gtMissNoLoad)
@@ -205,7 +211,7 @@ func checkCPUBlock(in cpuBlockInput) cpuBlockGroundTruth {
 	if res.GeneratorEstablished > in.Successes {
 		res.Failures = append(res.Failures, gtFailEstablishedOvercount)
 	}
-	if res.GeneratorFailed > res.FailedConnects {
+	if consistent && res.GeneratorFailed > res.FailedConnects {
 		res.Failures = append(res.Failures, gtFailFailedOvercount)
 	}
 	switch {

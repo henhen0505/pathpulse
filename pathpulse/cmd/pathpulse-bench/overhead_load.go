@@ -230,7 +230,7 @@ func (c *closedLoopDialer) worker(ctx context.Context, w int) {
 			conn, err = dialCounted(c.targets[i%len(c.targets)], 2*time.Second, &c.connectCalls)
 		}
 		if err != nil {
-			c.log.noteError()
+			c.log.noteError(start, end, uint16(i%len(c.targets)))
 			c.errors.Add(1)
 			if isPreConnectError(err) {
 				c.preconnect.Add(1)

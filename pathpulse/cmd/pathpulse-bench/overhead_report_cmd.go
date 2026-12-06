@@ -28,8 +28,9 @@ import (
 // w4 on the CPU headline, w4_bound_pct on the crossover and sign-flip checks),
 // the agent's counted harm, and the preempt kernel config on the host block.
 // Version 4 follows the report schemas that record the census settle; the
-// summary refuses version 3.
-const verdictSchemaVersion = 4
+// summary refuses version 3. Version 5 follows the rate-sweep schema that adds
+// the failed dial windows to the ground truth.
+const verdictSchemaVersion = 5
 
 // minPublishBlocks is the fewest valid on-off blocks a publishable result
 // may rest on.

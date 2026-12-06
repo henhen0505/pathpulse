@@ -212,7 +212,7 @@ func (g *rateGenerator) dialOnce() {
 		conn, err = g.dial(g.target, 2*time.Second)
 	}
 	if err != nil {
-		g.log.noteError()
+		g.log.noteError(start, end, 0)
 		g.errors.Add(1)
 		if isPreConnectError(err) {
 			g.preconnect.Add(1)

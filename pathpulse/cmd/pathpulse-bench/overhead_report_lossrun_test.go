@@ -330,8 +330,9 @@ func TestLossRunLoaderRefusals(t *testing.T) {
 		want string
 	}{
 		{"schema missing", nil, func(m map[string]any) { delete(m, "schema_version") }, "schema_version is missing"},
-		{"schema 1", nil, func(m map[string]any) { m["schema_version"] = 1 }, "below 3"},
-		{"schema 2", nil, func(m map[string]any) { m["schema_version"] = 2 }, "below 3"},
+		{"schema 1", nil, func(m map[string]any) { m["schema_version"] = 1 }, "below 4"},
+		{"schema 2", nil, func(m map[string]any) { m["schema_version"] = 2 }, "below 4"},
+		{"schema 3", nil, func(m map[string]any) { m["schema_version"] = 3 }, "below 4"},
 		{"overhead report", nil, func(m map[string]any) { m["mode"] = "overhead" }, "not a rate-sweep report"},
 		{"reconcile report", nil, func(m map[string]any) { m["mode"] = "reconcile" }, "not a rate-sweep report"},
 		{"partial", func(r *rateSweepReport) { r.Complete = false }, nil, "not complete"},

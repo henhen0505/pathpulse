@@ -39,7 +39,7 @@ import (
 )
 
 const (
-	groundTruthSchemaVersion = 2
+	groundTruthSchemaVersion = 3
 	gtDefaultDialCap         = 1 << 20 // 24 MiB of records
 	gtDefaultMaxEvents       = 4 << 20
 )
@@ -89,6 +89,12 @@ type groundTruthReport struct {
 	GroundTruth  *groundTruthResult   `json:"ground_truth"`
 	Completeness gtCompletenessRecord `json:"completeness"`
 	Pass         bool                 `json:"pass"`
+}
+
+// settled is whether the closing census was read at least the settle after the
+// load drained, which the census needs to see the load's last connects.
+func (r groundTruthReport) settled() bool {
+	return r.CensusSettleMS != nil && *r.CensusSettleMS >= minCensusSettleMS && r.LoadDrained
 }
 
 // gtCompletenessRecord is the run's completeness check as a closed load: the
@@ -196,8 +202,14 @@ func runGroundTruthCmd(ctx context.Context, args []string) error {
 	if !rep.Completeness.Pass {
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: completeness failed: %s\n", strings.Join(rep.Completeness.Detail, "; "))
 	}
+	if msg := subscriberDropsNotice(gt, "lower --workers (the default is set from the VM pilot)"); msg != "" {
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: %s\n", msg)
+	}
+	if !rep.settled() {
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: the closing census was not taken at least %d ms after the load drained\n", minCensusSettleMS)
+	}
 	if !rep.Pass {
-		return fmt.Errorf("ground truth status is %s, completeness pass is %v", gt.Status, rep.Completeness.Pass)
+		return fmt.Errorf("ground truth status is %s, completeness pass is %v, census settled is %v", gt.Status, rep.Completeness.Pass, rep.settled())
 	}
 	return nil
 }
@@ -281,8 +293,8 @@ func runGroundTruth(ctx context.Context, cfg groundTruthConfig, target string) (
 		Attempts: counts.Attempts, DialErrors: counts.Errors, Preconnect: counts.Preconnect, DialSecs: dialSeconds,
 		MetricsPre: pre, MetricsPost: post, accountingEvidence: evidence, GroundTruth: gt,
 		Completeness: gtCompletenessRecord{Pass: completePass, Detail: detail, Terms: terms, Missing: absent},
-		Pass:         gt.Status == gtPass && completePass,
 	}
+	rep.Pass = gt.Status == gtPass && completePass && rep.settled()
 	finishProvenance(&rep.Provenance, liveProvenance)
 	if err := writeFinal(cfg.Out, rep); err != nil {
 		return rep, err

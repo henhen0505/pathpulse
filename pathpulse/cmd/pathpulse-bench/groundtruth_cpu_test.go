@@ -142,3 +142,14 @@ func TestEdgesFromTop(t *testing.T) {
 		t.Fatalf("edges = %+v", got)
 	}
 }
+
+// More successes than connect calls is a dial path the generator does not
+// count. It is inputs missing, X is not made up, and nothing fails on it.
+func TestCPUBlockSuccessesAboveConnectCalls(t *testing.T) {
+	in := cpuInput([]gtEdge{genEdge(595, 595, 0)})
+	in.ConnectCalls, in.Successes = 595, 600
+	res := checkCPUBlock(in)
+	if res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissCountsInconsist) || len(res.Failures) != 0 || res.FailedConnects != 0 {
+		t.Fatalf("%+v", res)
+	}
+}

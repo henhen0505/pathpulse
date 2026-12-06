@@ -8,12 +8,28 @@ package main
 
 import (
 	"net"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-// dialLog holds the successful dials of one run.
+// gtFailedDialCap is how many failed dials a log keeps. Failures are rare (a
+// 2 s timeout under overload), so the cap is far above what a run produces.
+const gtFailedDialCap = 1024
+
+// failedDial is a dial Go reported as failed, with the window its last
+// connect(2) ran in: from the Control hook's clock reading to the dial's
+// return.
+type failedDial struct {
+	StartNS uint64
+	EndNS   uint64
+	Dest    uint16 // index into the target list
+}
+
+// dialLog holds the successful dials of one run and, in a small capped list,
+// the failed ones.
 type dialLog struct {
 	recs []dialRecord
 	next atomic.Uint64 // slots claimed, which can pass len(recs)
@@ -26,6 +42,10 @@ type dialLog struct {
 	// unrecorded counts successes with no record: past the cap, or without a
 	// usable local IPv4 address or clock reading.
 	unrecorded atomic.Uint64
+
+	failMu          sync.Mutex
+	failed          []failedDial
+	failedTruncated bool
 }
 
 // newDialLog returns a log with room for capacity records. The slice is written
@@ -42,11 +62,26 @@ func newDialLog(capacity int) *dialLog {
 	return l
 }
 
-// noteError counts a failed dial. Safe on a nil log.
-func (l *dialLog) noteError() {
-	if l != nil {
-		l.errs.Add(1)
+// noteError counts a failed dial and keeps its window: start is the Control
+// hook's reading before the last connect(2), end the reading after the dial
+// returned and dest the target's index. A dial whose Control hook never ran
+// (start 0) cannot have reached the kernel and keeps no window. Safe on a nil
+// log.
+func (l *dialLog) noteError(start, end uint64, dest uint16) {
+	if l == nil {
+		return
 	}
+	l.errs.Add(1)
+	if start == 0 || end < start {
+		return
+	}
+	l.failMu.Lock()
+	defer l.failMu.Unlock()
+	if len(l.failed) >= gtFailedDialCap {
+		l.failedTruncated = true
+		return
+	}
+	l.failed = append(l.failed, failedDial{StartNS: start, EndNS: end, Dest: dest})
 }
 
 // addSuccess records a successful dial: conn's local address and port, and the
@@ -82,6 +117,10 @@ type gtDials struct {
 	Successes    uint64
 	Errors       uint64
 	Unrecorded   uint64
+	// Failed holds the failed dials' windows; FailedTruncated is true when
+	// more dials failed than gtFailedDialCap.
+	Failed          []failedDial
+	FailedTruncated bool
 }
 
 // snapshot returns the log's records. Call it only after every dial goroutine
@@ -90,9 +129,12 @@ type gtDials struct {
 // read.
 func (l *dialLog) snapshot() gtDials {
 	n := min(l.next.Load(), uint64(len(l.recs)))
+	l.failMu.Lock()
+	defer l.failMu.Unlock()
 	return gtDials{
 		Recs: l.recs[:n], Cap: len(l.recs), ConnectCalls: l.connectCalls.Load(),
 		Successes: l.successes.Load(), Errors: l.errs.Load(), Unrecorded: l.unrecorded.Load(),
+		Failed: slices.Clone(l.failed), FailedTruncated: l.failedTruncated,
 	}
 }
 

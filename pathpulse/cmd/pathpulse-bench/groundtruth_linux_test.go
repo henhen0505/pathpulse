@@ -55,13 +55,13 @@ func TestDialLogTruncatesAndCounts(t *testing.T) {
 		l.addSuccess(scratchConn{}, 10, 20, 0)
 	}
 	l.addSuccess(scratchConn{}, 0, 20, 0) // no start reading: unusable
-	l.noteError()
+	l.noteError(100, 200, 1)
 	d := l.snapshot()
 	if len(d.Recs) != 2 || d.Cap != 2 || d.Successes != 6 || d.Unrecorded != 4 || d.Errors != 1 {
 		t.Fatalf("snapshot = %+v", d)
 	}
 	var nilLog *dialLog
-	nilLog.noteError() // must not panic
+	nilLog.noteError(100, 200, 0) // must not panic
 }
 
 func TestDialLogConcurrentClaims(t *testing.T) {
@@ -754,5 +754,23 @@ func TestGroundTruthCmdCountsEveryHTTPConnect(t *testing.T) {
 	want := d.newConns.Load() - atBefore.Load()
 	if want < 2 || rep.GroundTruth.BenchConnects != want {
 		t.Fatalf("K = %d, the daemon accepted %d connections after the session's first read", rep.GroundTruth.BenchConnects, want)
+	}
+}
+
+func TestDialLogKeepsFailedWindows(t *testing.T) {
+	l := newDialLog(2)
+	l.noteError(100, 2100, 1)
+	l.noteError(0, 50, 0)    // the Control hook never ran: counted, no window
+	l.noteError(300, 200, 0) // end before start: counted, no window
+	d := l.snapshot()
+	if d.Errors != 3 || d.FailedTruncated || !slices.Equal(d.Failed, []failedDial{{StartNS: 100, EndNS: 2100, Dest: 1}}) {
+		t.Fatalf("snapshot = %+v", d)
+	}
+	for i := 0; i < gtFailedDialCap+5; i++ {
+		l.noteError(100, 200, 0)
+	}
+	d = l.snapshot()
+	if len(d.Failed) != gtFailedDialCap || !d.FailedTruncated || d.Errors != uint64(3+gtFailedDialCap+5) {
+		t.Fatalf("failed %d truncated %v errors %d", len(d.Failed), d.FailedTruncated, d.Errors)
 	}
 }

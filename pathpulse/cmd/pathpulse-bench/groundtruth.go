@@ -68,20 +68,22 @@ const (
 
 // Reasons a ground-truth result has missing inputs.
 const (
-	gtMissPIDNamespace   = "pid_namespace"
-	gtMissNoSocket       = "no_daemon_socket"
-	gtMissStream         = "stream_error"
-	gtMissNotQuiet       = "stream_not_quiet"
-	gtMissDecode         = "stream_decode_errors"
-	gtMissDrops          = "subscriber_drops_nonzero"
-	gtMissDropsRead      = "subscriber_drops_unreadable"
-	gtMissDialTruncated  = "dial_records_truncated"
-	gtMissEventTrunc     = "events_truncated"
-	gtMissNotDrained     = "generator_not_drained"
-	gtMissLossesUnread   = "counted_losses_unavailable"
-	gtMissNoLoad         = "no_load"
-	gtMissUnknownKind    = "unknown_event_kind"
-	gtMissForeignTraffic = "foreign_traffic_to_target"
+	gtMissPIDNamespace    = "pid_namespace"
+	gtMissNoSocket        = "no_daemon_socket"
+	gtMissStream          = "stream_error"
+	gtMissNotQuiet        = "stream_not_quiet"
+	gtMissDecode          = "stream_decode_errors"
+	gtMissDrops           = "subscriber_drops_nonzero"
+	gtMissDropsRead       = "subscriber_drops_unreadable"
+	gtMissDialTruncated   = "dial_records_truncated"
+	gtMissFailedTrunc     = "failed_dial_records_truncated"
+	gtMissCountsInconsist = "generator_counts_inconsistent"
+	gtMissEventTrunc      = "events_truncated"
+	gtMissNotDrained      = "generator_not_drained"
+	gtMissLossesUnread    = "counted_losses_unavailable"
+	gtMissNoLoad          = "no_load"
+	gtMissUnknownKind     = "unknown_event_kind"
+	gtMissForeignTraffic  = "foreign_traffic_to_target"
 )
 
 // Check names in groundTruthResult.Failures.
@@ -162,7 +164,7 @@ func endpointOf(ap netip.AddrPort) gtEndpoint {
 }
 
 // dialRecord is one successful generator dial. Failed dials have no local
-// port and are only counted.
+// port; their windows are kept separately (failedDial).
 type dialRecord struct {
 	StartNS uint64 // CLOCK_MONOTONIC just before connect(2)
 	EndNS   uint64 // CLOCK_MONOTONIC after the dial returned
@@ -261,11 +263,17 @@ type gtJoin struct {
 	SetupErrors         uint64 `json:"setup_error_outcomes"`
 	PostConnectFailures uint64 `json:"post_connect_failure_outcomes"`
 	// UnmatchedEstablished counts established outcomes that join no dial while
-	// dial records were dropped; EstablishedAfterDialError those that join none
-	// while Go reported a dial error, linked to a started event no other outcome
-	// shares: the kernel established a dial Go reported as failed.
+	// dial records were dropped, no more than the dials unrecorded.
+	// EstablishedAfterDialError counts those that join no dial while Go reported
+	// a dial error: linked to a started event no other outcome shares, started
+	// inside the window of a failed dial to the same destination (one failed
+	// dial each), and few enough that the failed connects can account for them.
+	// The kernel established a dial Go reported as failed.
+	// EstablishedUnchecked is the candidates for that label left unjudged
+	// because the failed dials' windows were not all kept.
 	UnmatchedEstablished      uint64 `json:"unmatched_established"`
 	EstablishedAfterDialError uint64 `json:"established_after_dial_error"`
+	EstablishedUnchecked      uint64 `json:"established_after_dial_error_unchecked"`
 	// ForeignTraffic counts events of another identity to a target that join no
 	// dial.
 	ForeignTraffic uint64 `json:"foreign_traffic_to_target"`
@@ -294,21 +302,26 @@ type gtJoin struct {
 }
 
 type gtJoinInput struct {
-	Dials   []dialRecord
-	Events  []gtEvent
-	Strings *gtStrings
-	Targets []gtEndpoint
-	GenComm string
-	GenTGID uint32
+	Dials []dialRecord
+	// Failed is the windows of the failed dials, and FailedTruncated whether
+	// more failed than were kept.
+	Failed          []failedDial
+	FailedTruncated bool
+	Events          []gtEvent
+	Strings         *gtStrings
+	Targets         []gtEndpoint
+	GenComm         string
+	GenTGID         uint32
 	// TGIDCheckable is true when GenTGID is the kernel's tgid.
 	TGIDCheckable bool
 	// Daemon is the daemon's HTTP endpoint, which the bench polls from this
 	// process; nil when it is not known.
 	Daemon *gtEndpoint
-	// ConnectCalls is C and BenchConnects is K, the connects the bench's own HTTP
-	// client made. DialErrors is the generator's failed dials and Unrecorded its
-	// successes with no usable record.
+	// ConnectCalls is C, Successes is S and BenchConnects is K, the connects the
+	// bench's own HTTP client made. DialErrors is the generator's failed dials
+	// and Unrecorded its successes with no usable record.
 	ConnectCalls  uint64
+	Successes     uint64
 	BenchConnects uint64
 	DialErrors    uint64
 	Unrecorded    uint64
@@ -386,12 +399,17 @@ func joinGroundTruth(in gtJoinInput) gtJoin {
 		j.OneToOneByReason[reason]++
 		example(&j.OneToOneExamples, reason, ev)
 	}
-	// misattribute counts the event once, however many reasons it has.
-	misattribute := func(ev *gtEvent, reasons ...string) {
-		j.Misattributed++
+	// misattribute flags event ei. The event is counted once in Misattributed
+	// however many reasons it collects; each reason is counted in the map.
+	counted := make([]bool, len(in.Events))
+	misattribute := func(ei int, reasons ...string) {
+		if !counted[ei] {
+			counted[ei] = true
+			j.Misattributed++
+		}
 		for _, r := range reasons {
 			j.MisattributedByReason[r]++
-			example(&j.MisattributedExamples, r, ev)
+			example(&j.MisattributedExamples, r, &in.Events[ei])
 		}
 	}
 	misclassify := func(reason, outcome string, ev *gtEvent) {
@@ -476,7 +494,7 @@ func joinGroundTruth(in gtJoinInput) gtJoin {
 		case evGenTarget:
 			index = append(index, gtLink{TS: ev.StartNS, TID: ev.TID, Idx: int32(ei)})
 		case evGenElsewhere:
-			misattribute(ev, "started_unexpected_destination")
+			misattribute(ei, "started_unexpected_destination")
 		case evForeignTarget:
 			j.ForeignTraffic++
 		}
@@ -513,6 +531,7 @@ func joinGroundTruth(in gtJoinInput) gtJoin {
 		slot int
 	}
 	var noDial []unmatched
+	var noRecord []int // established outcomes on no dial while dial records were dropped
 	for ei := range in.Events {
 		ev := &in.Events[ei]
 		switch ev.Kind {
@@ -526,7 +545,7 @@ func joinGroundTruth(in gtJoinInput) gtJoin {
 						oneToOne("started_has_several_outcomes", ev)
 					}
 					if disagrees(s, ev) {
-						misattribute(ev, "started_outcome_disagree")
+						misattribute(ei, "started_outcome_disagree")
 					}
 				} else {
 					j.OutcomesUnlinked++
@@ -546,7 +565,7 @@ func joinGroundTruth(in gtJoinInput) gtJoin {
 					case n > 1:
 						oneToOne("event_matches_several_dials", ev)
 					case in.Unrecorded > 0:
-						j.UnmatchedEstablished++
+						noRecord = append(noRecord, ei)
 					default:
 						noDial = append(noDial, unmatched{ev: ei, slot: s})
 					}
@@ -562,10 +581,10 @@ func joinGroundTruth(in gtJoinInput) gtJoin {
 					misclassify("outcome_"+name, name, ev)
 				}
 			case evGenElsewhere:
-				misattribute(ev, "outcome_unexpected_destination")
+				misattribute(ei, "outcome_unexpected_destination")
 			case evForeignTarget:
 				if _, n := candidates(ev); n > 0 {
-					misattribute(ev, foreignReasons(ev)...)
+					misattribute(ei, foreignReasons(ev)...)
 				} else {
 					j.ForeignTraffic++
 				}
@@ -577,13 +596,13 @@ func joinGroundTruth(in gtJoinInput) gtJoin {
 				case s < 0:
 					j.RetransmitsUnlinked++
 				case disagrees(s, ev):
-					misattribute(ev, "retransmit_disagrees_with_started")
+					misattribute(ei, "retransmit_disagrees_with_started")
 				default:
 					j.RetransmitsLinked++
 				}
 			case evForeignTarget:
 				if _, n := candidates(ev); n > 0 {
-					misattribute(ev, foreignReasons(ev)...)
+					misattribute(ei, foreignReasons(ev)...)
 				} else {
 					j.ForeignTraffic++
 				}
@@ -591,14 +610,40 @@ func joinGroundTruth(in gtJoinInput) gtJoin {
 		}
 	}
 
-	// Wrap-up. An established outcome with no dial is the kernel establishing a
-	// dial Go reported as failed only when it is its started event's one outcome
-	// and Go did report an error; otherwise it is on no dial of the generator's.
+	// Wrap-up. An established outcome with no dial may be the kernel
+	// establishing a dial Go reported as failed. It is a candidate only when it
+	// is its started event's one outcome and Go did report an error. Those
+	// outcomes are labelled all together or not at all, so the result does not
+	// depend on event order: all of them when each can be given a failed dial of
+	// its own and the failed connects can account for them, otherwise none, and
+	// each is on no dial of the generator's.
+	var lateOutcomes []int
 	for _, u := range noDial {
 		if in.DialErrors > 0 && u.slot >= 0 && links[u.slot] == 1 {
-			j.EstablishedAfterDialError++
+			lateOutcomes = append(lateOutcomes, u.ev)
 		} else {
-			misattribute(&in.Events[u.ev], "no_containing_dial")
+			misattribute(u.ev, "no_containing_dial")
+		}
+	}
+	explained := int64(j.SetupErrors)+int64(j.PostConnectFailures)+int64(len(lateOutcomes)) <= int64(in.ConnectCalls)-int64(in.Successes)
+	switch {
+	case len(lateOutcomes) == 0:
+	case explained && in.FailedTruncated:
+		j.EstablishedUnchecked = uint64(len(lateOutcomes))
+	case explained && failedDialsCover(in.Events, lateOutcomes, in.Failed, in.Targets):
+		j.EstablishedAfterDialError = uint64(len(lateOutcomes))
+	default:
+		for _, ei := range lateOutcomes {
+			misattribute(ei, "no_containing_dial")
+		}
+	}
+	// With dial records dropped, an established outcome on no dial may belong to
+	// a dropped one, but only as many as were dropped can.
+	if uint64(len(noRecord)) <= in.Unrecorded {
+		j.UnmatchedEstablished = uint64(len(noRecord))
+	} else {
+		for _, ei := range noRecord {
+			misattribute(ei, "no_containing_dial")
 		}
 	}
 	for _, n := range links {
@@ -630,6 +675,42 @@ func joinGroundTruth(in gtJoinInput) gtJoin {
 	}
 	j.CrossCheck.Disagreeing = crossEvents - top
 	return j
+}
+
+// failedDialsCover reports whether each of the events (indexes into all) can be
+// given a failed dial of its own, to its destination, whose window holds the
+// event's connect start. Taking the events in start order and giving each the
+// open window that ends soonest finds a complete assignment whenever one
+// exists, so the answer does not depend on the order the events arrived in.
+func failedDialsCover(all []gtEvent, events []int, failed []failedDial, targets []gtEndpoint) bool {
+	if len(events) > len(failed) {
+		return false
+	}
+	evs := slices.Clone(events)
+	slices.SortFunc(evs, func(a, b int) int { return cmp.Compare(all[a].StartNS, all[b].StartNS) })
+	windows := slices.Clone(failed)
+	slices.SortFunc(windows, func(a, b failedDial) int { return cmp.Compare(a.StartNS, b.StartNS) })
+	used := make([]bool, len(windows))
+	for _, ei := range evs {
+		ev := &all[ei]
+		best := -1
+		for i, w := range windows {
+			if w.StartNS > ev.StartNS {
+				break
+			}
+			if used[i] || ev.StartNS > w.EndNS || int(w.Dest) >= len(targets) || targets[w.Dest] != ev.Dst {
+				continue
+			}
+			if best < 0 || w.EndNS < windows[best].EndNS {
+				best = i
+			}
+		}
+		if best < 0 {
+			return false
+		}
+		used[best] = true
+	}
+	return true
 }
 
 // gtRecording is what recording the dials cost.
@@ -669,6 +750,10 @@ type groundTruthResult struct {
 	DialsRecorded   int    `json:"dials_recorded"`
 	DialsUnrecorded uint64 `json:"dials_unrecorded"`
 	DialsCap        int    `json:"dial_records_cap"`
+	// FailedDialsRecorded is the failed dials whose windows were kept;
+	// FailedDialsTruncated is true when more failed than fit.
+	FailedDialsRecorded  int  `json:"failed_dials_recorded"`
+	FailedDialsTruncated bool `json:"failed_dial_records_truncated"`
 	// Truncated is true when dial records or stream events were not all kept.
 	Truncated       bool   `json:"truncated"`
 	DialsTruncated  bool   `json:"dial_records_truncated"`
@@ -696,6 +781,10 @@ type groundTruthResult struct {
 type gtRun struct {
 	Dials   []dialRecord
 	DialCap int
+	// FailedDials is the windows of the failed dials, FailedTruncated whether
+	// more failed than were kept.
+	FailedDials     []failedDial
+	FailedTruncated bool
 	// ConnectCalls is C, Successes is S.
 	ConnectCalls uint64
 	Successes    uint64
@@ -743,13 +832,15 @@ func evaluateGroundTruth(r gtRun) groundTruthResult {
 	join := joinGroundTruth(gtJoinInput{
 		Dials: r.Dials, Events: r.Events, Strings: r.Strings, Targets: r.Targets,
 		GenComm: r.GenComm, GenTGID: r.GenTGID, TGIDCheckable: r.PIDNS.tgidUsable(), Daemon: r.Daemon,
-		ConnectCalls: r.ConnectCalls, BenchConnects: r.BenchConnects, DialErrors: r.DialErrors, Unrecorded: r.Unrecorded,
+		ConnectCalls: r.ConnectCalls, Successes: r.Successes, BenchConnects: r.BenchConnects, DialErrors: r.DialErrors, Unrecorded: r.Unrecorded,
+		Failed: r.FailedDials, FailedTruncated: r.FailedTruncated,
 	})
 	res := groundTruthResult{
 		InputsMissing: []string{}, Failures: []string{}, Diagnostic: r.Diagnostic,
 		PIDNamespace: r.PIDNS, TGIDChecked: r.PIDNS.tgidUsable(), GeneratorComm: r.GenComm, Targets: targets,
 		ConnectCalls: r.ConnectCalls, DialSuccesses: r.Successes, DialErrors: r.DialErrors, DialsRecorded: len(r.Dials),
 		DialsUnrecorded: r.Unrecorded, DialsCap: r.DialCap,
+		FailedDialsRecorded: len(r.FailedDials), FailedDialsTruncated: r.FailedTruncated,
 		DialsTruncated: r.Unrecorded > 0, EventsTruncated: r.EventsTruncated,
 		EventsTotal: r.EventsTotal, EventsStored: len(r.Events), DecodeErrors: r.DecodeErrors,
 		StreamError: r.StreamErr, QuietReached: r.QuietReached, BenchConnects: r.BenchConnects, SubscriberDrops: r.Drops,
@@ -783,6 +874,10 @@ func evaluateGroundTruth(r gtRun) groundTruthResult {
 	missing(!r.Drained, gtMissNotDrained)
 	missing(r.MetricsPre == nil || r.MetricsPost == nil, gtMissLossesUnread)
 	missing(r.ConnectCalls == 0 || r.Successes == 0, gtMissNoLoad)
+	// More successes than connect calls means a dial path the generator does
+	// not count; C - S is meaningless then, so nothing is read from it.
+	missing(r.Successes > r.ConnectCalls, gtMissCountsInconsist)
+	missing(join.EstablishedUnchecked > 0, gtMissFailedTrunc)
 	missing(join.EventsUnknownKind > 0, gtMissUnknownKind)
 	missing(join.ForeignTraffic > 0, gtMissForeignTraffic)
 
@@ -795,7 +890,7 @@ func evaluateGroundTruth(r gtRun) groundTruthResult {
 	failed(join.Misclassified > 0, gtFailMisclass)
 	failed(join.OneToOneViolations > 0, gtFailOneToOne)
 	failed(join.NeitherEvent < 0, gtFailAttemptOvercount)
-	failed(int64(join.SetupErrors)+int64(join.PostConnectFailures) > int64(r.ConnectCalls)-int64(r.Successes), gtFailFailedAttemptOvercount)
+	failed(r.Successes <= r.ConnectCalls && join.SetupErrors+join.PostConnectFailures > r.ConnectCalls-r.Successes, gtFailFailedAttemptOvercount)
 	failed(join.EstablishedAfterDialError > 0, gtFailEstablishedAfterDialError)
 
 	switch {

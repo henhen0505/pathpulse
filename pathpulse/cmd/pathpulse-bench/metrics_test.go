@@ -577,3 +577,24 @@ func TestFetchMetricsRequestsSync(t *testing.T) {
 		t.Errorf("query = %q, want sync=1", gotQuery)
 	}
 }
+
+// The bench's HTTP client never goes through a proxy from the environment: the
+// polls must connect to the daemon itself, since a connect to anything else
+// under the generator's identity is flagged as foreign traffic.
+func TestCountingTransportIgnoresProxyEnvironment(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:3128")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:3128")
+	tr := countingTransport(&connCounter{})
+	if tr.Proxy != nil {
+		t.Fatal("the counting transport has a proxy function")
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://daemon.example:7780/metrics", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.Proxy != nil {
+		if u, _ := tr.Proxy(req); u != nil {
+			t.Fatalf("proxy %v chosen", u)
+		}
+	}
+}

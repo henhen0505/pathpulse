@@ -39,6 +39,10 @@ type gtFix struct {
 	extraCalls, dialErrors uint64
 	daemon                 *gtEndpoint
 	benchConnects          uint64
+	// failed are the windows of the failed dials, failedTruncated whether more
+	// failed than were kept.
+	failed          []failedDial
+	failedTruncated bool
 }
 
 func newGTFix(t *testing.T) *gtFix {
@@ -112,11 +116,21 @@ func (f *gtFix) okDial(port uint16, at uint64) {
 	f.pair(port, at)
 }
 
+// failedDial adds a dial Go reported as failed: its last connect(2) ran over
+// [start, end] to target dest. It counts as a dial error and a connect call.
+func (f *gtFix) failedDial(start, end uint64, dest uint16) {
+	f.failed = append(f.failed, failedDial{StartNS: start, EndNS: end, Dest: dest})
+	f.extraCalls++
+	f.dialErrors++
+}
+
 func (f *gtFix) input(checkable bool) gtJoinInput {
 	return gtJoinInput{
 		Dials: f.dials, Events: f.events, Strings: f.strs, Targets: f.targets,
 		GenComm: gtTestComm, GenTGID: gtTestTGID, TGIDCheckable: checkable,
-		Daemon: f.daemon, ConnectCalls: uint64(len(f.dials)) + f.extraCalls, BenchConnects: f.benchConnects, DialErrors: f.dialErrors,
+		Daemon: f.daemon, ConnectCalls: uint64(len(f.dials)) + f.extraCalls, Successes: uint64(len(f.dials)),
+		BenchConnects: f.benchConnects, DialErrors: f.dialErrors,
+		Failed: f.failed, FailedTruncated: f.failedTruncated,
 	}
 }
 
@@ -129,7 +143,7 @@ func (f *gtFix) run(initNS bool) gtRun {
 	zero := int64(0)
 	return gtRun{
 		Dials: f.dials, DialCap: 100, ConnectCalls: uint64(len(f.dials)) + f.extraCalls, Successes: uint64(len(f.dials)),
-		DialErrors: f.dialErrors, Events: f.events, Strings: f.strs,
+		DialErrors: f.dialErrors, FailedDials: f.failed, FailedTruncated: f.failedTruncated, Events: f.events, Strings: f.strs,
 		EventsTotal: uint64(len(f.events)), QuietReached: true, GenComm: gtTestComm, GenTGID: gtTestTGID,
 		PIDNS: ns, Targets: f.targets, Daemon: f.daemon, BenchConnects: f.benchConnects,
 		Drops: &zero, MetricsPre: pre, MetricsPost: post, Drained: true,
@@ -527,13 +541,13 @@ func TestJoinInternalInconsistencyIsMisclassified(t *testing.T) {
 }
 
 // The kernel can establish a dial that Go reported as failed (a timeout racing
-// the handshake): an established outcome with no dial, and a dial error. It is
-// its own failure, not misattribution.
+// the handshake): an established outcome with no dial that started inside a
+// failed dial's window. It is its own failure, not misattribution.
 func TestJoinEstablishedAfterDialError(t *testing.T) {
 	f := newGTFix(t)
 	f.okDial(44100, 150)
 	f.pair(44101, 300)
-	f.extraCalls, f.dialErrors = 1, 1
+	f.failedDial(280, 2280, 0)
 	res := evaluateGroundTruth(f.run(true))
 	if res.Status != gtFail || res.EstablishedAfterDialError != 1 || !hasFailure(res, gtFailEstablishedAfterDialError) {
 		t.Fatalf("status %s failures %v", res.Status, res.Failures)
@@ -541,10 +555,195 @@ func TestJoinEstablishedAfterDialError(t *testing.T) {
 	if res.Misattributed != 0 || hasFailure(res, gtFailMisattribution) {
 		t.Fatalf("labelled as misattribution: %v", res.MisattributedByReason)
 	}
+	if res.FailedDialsRecorded != 1 || res.FailedDialsTruncated {
+		t.Fatalf("failed dials recorded %d truncated %v", res.FailedDialsRecorded, res.FailedDialsTruncated)
+	}
 	// Without a dial error Go reported, the same outcome is on no dial.
 	f.dialErrors = 0
 	if res := evaluateGroundTruth(f.run(true)); res.EstablishedAfterDialError != 0 || res.MisattributedByReason["no_containing_dial"] != 1 {
 		t.Fatalf("no dial error: %+v", res.MisattributedByReason)
+	}
+}
+
+// The label has to be earned: a failed dial's window to the same destination
+// for each event, and failed connects enough to account for them. Anything
+// less and every candidate is on no dial of the generator's.
+func TestJoinEstablishedAfterDialErrorIsBounded(t *testing.T) {
+	cases := []struct {
+		name  string
+		build func(f *gtFix)
+		ead   uint64
+		noDia uint64
+	}{
+		{"one event in one failed window", func(f *gtFix) {
+			f.pair(44101, 300)
+			f.failedDial(280, 2280, 0)
+		}, 1, 0},
+		{"two events, one failed dial", func(f *gtFix) {
+			f.pair(44101, 300)
+			f.pair(44102, 320)
+			f.failedDial(280, 2280, 0)
+			f.extraCalls++ // the failed connects could account for both
+		}, 0, 2},
+		{"two events, two failed dials", func(f *gtFix) {
+			f.pair(44101, 300)
+			f.pair(44102, 320)
+			f.failedDial(280, 2280, 0)
+			f.failedDial(290, 2290, 0)
+		}, 2, 0},
+		{"event outside every failed window", func(f *gtFix) {
+			f.pair(44101, 300)
+			f.failedDial(900, 2900, 0)
+		}, 0, 1},
+		{"failed dial to another destination", func(f *gtFix) {
+			f.targets = []gtEndpoint{gtTarget, gtOther}
+			f.pair(44101, 300)
+			f.failedDial(280, 2280, 1)
+		}, 0, 1},
+		{"failed connects already taken by failure outcomes", func(f *gtFix) {
+			f.started(9, 1500, gtTarget)
+			f.outcome(gtOutcomeSetupError, 9, 0, gtTarget, 1500)
+			f.pair(44101, 300)
+			f.failedDial(280, 2280, 0)
+		}, 0, 1},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newGTFix(t)
+			f.okDial(44100, 150)
+			c.build(f)
+			j := joinGroundTruth(f.input(true))
+			if j.EstablishedAfterDialError != c.ead || j.MisattributedByReason["no_containing_dial"] != c.noDia || j.Misattributed != c.noDia {
+				t.Fatalf("ead %d misattributed %d by reason %v, want ead %d no_containing_dial %d", j.EstablishedAfterDialError, j.Misattributed, j.MisattributedByReason, c.ead, c.noDia)
+			}
+		})
+	}
+}
+
+// The pre-fix shape with the older started event's only outcome: the stale
+// outcome is its started event's one link, so a dial error elsewhere in the
+// run must not turn it into established_after_dial_error.
+func TestJoinPreFixShapeSingleLink(t *testing.T) {
+	f := newGTFix(t)
+	f.dial(41000, 145, 170)
+	f.started(tidFor(41000), 150, gtTarget)
+	f.dial(41001, 545, 570)
+	f.started(tidFor(41001), 550, gtTarget)
+	// The older connect's identity on the new dial's port.
+	f.outcome(gtOutcomeEstablished, tidFor(41000), 41001, gtTarget, 150)
+	f.failedDial(900, 2900, 0)
+	res := evaluateGroundTruth(f.run(true))
+	if res.EstablishedAfterDialError != 0 || res.MisattributedByReason["no_containing_dial"] != 1 || res.Status != gtFail || !hasFailure(res, gtFailMisattribution) {
+		t.Fatalf("status %s ead %d by reason %v failures %v", res.Status, res.EstablishedAfterDialError, res.MisattributedByReason, res.Failures)
+	}
+}
+
+// With the failed dials' windows cut short, a candidate cannot be judged.
+func TestJoinEstablishedAfterDialErrorTruncated(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(44100, 150)
+	f.pair(44101, 300)
+	f.failedDial(280, 2280, 0)
+	f.failedTruncated = true
+	res := evaluateGroundTruth(f.run(true))
+	if res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissFailedTrunc) || res.EstablishedUnchecked != 1 ||
+		res.EstablishedAfterDialError != 0 || res.Misattributed != 0 || !res.FailedDialsTruncated {
+		t.Fatalf("status %s missing %v unchecked %d ead %d misattributed %d", res.Status, res.InputsMissing, res.EstablishedUnchecked, res.EstablishedAfterDialError, res.Misattributed)
+	}
+	// A truncated record cannot excuse more outcomes than there were failed
+	// connects: those fail whatever the missing windows held.
+	h := newGTFix(t)
+	h.okDial(44100, 150)
+	h.started(9, 1500, gtTarget)
+	h.outcome(gtOutcomeSetupError, 9, 0, gtTarget, 1500)
+	h.pair(44101, 300)
+	h.failedDial(280, 2280, 0)
+	h.failedTruncated = true
+	if res := evaluateGroundTruth(h.run(true)); res.Status != gtFail || res.EstablishedUnchecked != 0 ||
+		res.MisattributedByReason["no_containing_dial"] != 1 {
+		t.Fatalf("status %s unchecked %d misattributed by reason %v", res.Status, res.EstablishedUnchecked, res.MisattributedByReason)
+	}
+	// Truncation alone, with nothing to judge, costs nothing.
+	g := newGTFix(t)
+	g.okDial(44200, 150)
+	g.failedDial(280, 2280, 0)
+	g.failedTruncated = true
+	if res := evaluateGroundTruth(g.run(true)); slices.Contains(res.InputsMissing, gtMissFailedTrunc) {
+		t.Fatalf("missing %v with no candidate", res.InputsMissing)
+	}
+}
+
+// The assignment of failed dials to events does not depend on the order the
+// events are given in: the early event must not take the window the later
+// one needs.
+func TestFailedDialsCoverOrderIndependent(t *testing.T) {
+	events := []gtEvent{{StartNS: 300, Dst: gtTarget}, {StartNS: 500, Dst: gtTarget}}
+	failed := []failedDial{{StartNS: 250, EndNS: 600}, {StartNS: 250, EndNS: 350}}
+	targets := []gtEndpoint{gtTarget}
+	for _, order := range [][]int{{0, 1}, {1, 0}} {
+		if !failedDialsCover(events, order, failed, targets) {
+			t.Errorf("order %v: no assignment found", order)
+		}
+		if !failedDialsCover(events, order, []failedDial{failed[1], failed[0]}, targets) {
+			t.Errorf("order %v, windows reversed: no assignment found", order)
+		}
+	}
+	// No assignment exists: both events can only use the first window.
+	if failedDialsCover(events, []int{0, 1}, []failedDial{failed[0], {StartNS: 100, EndNS: 200}}, targets) {
+		t.Error("found an assignment that does not exist")
+	}
+	if failedDialsCover(events, []int{0, 1}, failed[:1], targets) {
+		t.Error("two events covered by one failed dial")
+	}
+}
+
+// An event with several reasons counts once in Misattributed, and each reason
+// is still in the map.
+func TestMisattributedCountsEachEventOnce(t *testing.T) {
+	f := newGTFix(t)
+	f.add(gtKindStarted, gtTestComm, "", 1, 7, gtEndpoint{}, gtTarget, 300, 0)
+	// An outcome whose started event has another tgid and that joins no dial.
+	f.add(gtKindOutcome, gtTestComm, gtOutcomeEstablished, 2, 7, from(45000), gtTarget, 300, tcpSynSentState)
+	f.extraCalls = 1
+	j := joinGroundTruth(f.input(false))
+	if j.Misattributed != 1 || j.MisattributedByReason["started_outcome_disagree"] != 1 || j.MisattributedByReason["no_containing_dial"] != 1 {
+		t.Fatalf("misattributed %d by reason %v", j.Misattributed, j.MisattributedByReason)
+	}
+}
+
+// Established outcomes on no dial are inputs missing only while dropped dial
+// records can account for them; more than were dropped are on no dial.
+func TestJoinUnmatchedEstablishedIsBoundedByUnrecorded(t *testing.T) {
+	build := func(unmatched int) groundTruthResult {
+		f := newGTFix(t)
+		f.okDial(40400, 1000)
+		for i := 0; i < unmatched; i++ {
+			f.pair(uint16(40401+i), uint64(2000+100*i))
+		}
+		f.extraCalls = uint64(unmatched)
+		r := f.run(true)
+		r.Unrecorded, r.Successes = 1, r.Successes+1
+		return evaluateGroundTruth(r)
+	}
+	if res := build(1); res.UnmatchedEstablished != 1 || res.Misattributed != 0 || res.Status != gtInputsMissing {
+		t.Fatalf("one: status %s unmatched %d misattributed %d", res.Status, res.UnmatchedEstablished, res.Misattributed)
+	}
+	res := build(2)
+	if res.UnmatchedEstablished != 0 || res.Misattributed != 2 || res.MisattributedByReason["no_containing_dial"] != 2 || res.Status != gtFail {
+		t.Fatalf("two: status %s unmatched %d by reason %v", res.Status, res.UnmatchedEstablished, res.MisattributedByReason)
+	}
+}
+
+// More successes than connect calls is a dial path the generator does not
+// count: inputs missing, and no failure is derived from C - S.
+func TestSuccessesAboveConnectCallsIsInputsMissing(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(46000, 150)
+	r := f.run(true)
+	r.Successes = r.ConnectCalls + 1
+	res := evaluateGroundTruth(r)
+	if res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissCountsInconsist) || len(res.Failures) != 0 {
+		t.Fatalf("status %s missing %v failures %v", res.Status, res.InputsMissing, res.Failures)
 	}
 }
 
@@ -723,5 +922,43 @@ func TestCheckPIDNamespace(t *testing.T) {
 				t.Fatalf("error = %q", got.Error)
 			}
 		})
+	}
+}
+
+func TestSubscriberDropsNotice(t *testing.T) {
+	drops := func(n int64) *groundTruthResult { return &groundTruthResult{SubscriberDrops: &n} }
+	msg := subscriberDropsNotice(drops(7), "lower --workers")
+	if !strings.Contains(msg, "dropped 7 live events") || !strings.Contains(msg, "lower --workers") {
+		t.Fatalf("notice = %q", msg)
+	}
+	for name, gt := range map[string]*groundTruthResult{
+		"no drops": drops(0), "unreadable": {}, "no result": nil,
+	} {
+		if msg := subscriberDropsNotice(gt, "lower --workers"); msg != "" {
+			t.Errorf("%s: notice = %q", name, msg)
+		}
+	}
+}
+
+// The subcommand passes only with a settle of at least the required length
+// measured from a drained load, as the claim path's mapper requires.
+func TestGroundTruthReportSettled(t *testing.T) {
+	ms := func(v int64) *int64 { return &v }
+	for _, c := range []struct {
+		name    string
+		settle  *int64
+		drained bool
+		want    bool
+	}{
+		{"none recorded", nil, true, false},
+		{"short", ms(minCensusSettleMS - 1), true, false},
+		{"undrained", ms(minCensusSettleMS + 500), false, false},
+		{"exactly the settle", ms(minCensusSettleMS), true, true},
+	} {
+		var r groundTruthReport
+		r.CensusSettleMS, r.LoadDrained = c.settle, c.drained
+		if got := r.settled(); got != c.want {
+			t.Errorf("%s: settled = %v, want %v", c.name, got, c.want)
+		}
 	}
 }

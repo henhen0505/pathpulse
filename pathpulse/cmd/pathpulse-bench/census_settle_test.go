@@ -144,3 +144,22 @@ func TestOverheadSettleComesAfterTheWindowEdges(t *testing.T) {
 		t.Fatalf("on arm settle = %+v", arm.Agent)
 	}
 }
+
+// A clock that read 0 at the drain has no drain time: no settle is recorded, so
+// the mapper sees it missing rather than a settle as long as the uptime.
+func TestSettleWithZeroDrainReadingRecordsNothing(t *testing.T) {
+	f := &settleFake{ns: uint64(10 * time.Second)}
+	st := censusSettling{Clock: f.clock(), DrainEndNS: 0, Drained: true}
+	var ev accountingEvidence
+	ev.CensusPre = cleanCensus(cleanCounters(0))
+	ev.closeAccounting(context.Background(), okCensusSource(), st)
+	if ev.CensusSettleMS != nil {
+		t.Fatalf("settle recorded as %d from a drain reading of 0", *ev.CensusSettleMS)
+	}
+	rec := cleanAgentRecord(kindLossRun)
+	rec.CensusSettleMS, rec.LoadDrained = ev.CensusSettleMS, ev.LoadDrained
+	res := agentGateReasons(kindLossRun, rec)
+	if !slices.ContainsFunc(res.Missing, func(m string) bool { return strings.HasPrefix(m, "census_settle") }) {
+		t.Fatalf("mapper did not see the settle missing: %v", res.Missing)
+	}
+}

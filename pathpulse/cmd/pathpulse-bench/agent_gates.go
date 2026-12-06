@@ -531,6 +531,10 @@ func groundTruthFindings(kind string, rec agentRecord, legacy bool, res *agentGa
 		default:
 			switch g.Status {
 			case gtPass:
+				if why := passContradiction(g); why != "" {
+					res.Findings = append(res.Findings, agentFinding{codeAgentImpossible, "ground_truth_status", why})
+					return
+				}
 				completenessFinding(kind, g.counts(), res, miss)
 			case gtFail:
 				res.Findings = append(res.Findings, agentFinding{codeGroundTruthMismatch, "ground_truth",
@@ -569,12 +573,41 @@ func groundTruthFindings(kind string, rec agentRecord, legacy bool, res *agentGa
 	}
 }
 
+// passContradiction says why a loss run's recorded pass cannot be true of its
+// recorded counts, or returns "". The bench never records such a result, so one
+// that appears was edited or comes from a build that disagrees with this one.
+// It is agent_impossible: the record states what the checks cannot have
+// produced, whichever side is wrong.
+func passContradiction(g *groundTruthResult) string {
+	var why []string
+	add := func(cond bool, format string, args ...any) {
+		if cond {
+			why = append(why, fmt.Sprintf(format, args...))
+		}
+	}
+	add(g.Misattributed > 0, "misattributed %d", g.Misattributed)
+	add(g.Misclassified > 0, "misclassified %d", g.Misclassified)
+	add(g.OneToOneViolations > 0, "one-to-one %d", g.OneToOneViolations)
+	add(g.NeitherEvent < 0, "connects with neither event %d", g.NeitherEvent)
+	add(g.EstablishedAfterDialError > 0, "established after dial error %d", g.EstablishedAfterDialError)
+	add(g.DialSuccesses <= g.ConnectCalls && g.SetupErrors+g.PostConnectFailures > g.ConnectCalls-g.DialSuccesses,
+		"failure outcomes %d exceed the failed connects %d", g.SetupErrors+g.PostConnectFailures, g.ConnectCalls-g.DialSuccesses)
+	if len(why) == 0 {
+		return ""
+	}
+	return "the recorded status is pass, but " + strings.Join(why, ", ")
+}
+
 // completenessFinding checks that the lost events of a passing ground-truth
 // result are covered by the bracket's counted losses. A term the bracket lacks
 // is a missing input. A census whose sum identities failed has no readable
 // terms and already blocks as agent_impossible, so it is not also missing.
 func completenessFinding(kind string, c gtCounts, res *agentGateResult, miss func(string, ...any)) {
 	if slices.ContainsFunc(res.Findings, func(f agentFinding) bool { return f.Item == "sum_checks" }) {
+		return
+	}
+	if c.S > c.C {
+		miss("%s: successes %d exceed connect calls %d", gtMissCountsInconsist, c.S, c.C)
 		return
 	}
 	terms, absent := gtTermsFor(kind, res.Measures)

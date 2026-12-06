@@ -216,3 +216,61 @@ func TestCompletenessTermMissingIsInputsMissing(t *testing.T) {
 		}
 	}
 }
+
+// A recorded pass is not trusted over the recorded counts: a pass with a
+// misattribution, misclassification, one-to-one violation, negative Z,
+// established-after-dial-error or more failure outcomes than failed connects
+// is not a result the checks can have produced.
+func TestMapperDistrustsRecordedPass(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		edit func(g *groundTruthResult)
+	}{
+		{"misattributed", func(g *groundTruthResult) { g.Misattributed = 1 }},
+		{"misclassified", func(g *groundTruthResult) { g.Misclassified = 1 }},
+		{"one-to-one", func(g *groundTruthResult) { g.OneToOneViolations = 1 }},
+		{"negative Z", func(g *groundTruthResult) { g.NeitherEvent = -1 }},
+		{"established after dial error", func(g *groundTruthResult) { g.EstablishedAfterDialError = 1 }},
+		{"failure outcomes over failed connects", func(g *groundTruthResult) { g.SetupErrors, g.PostConnectFailures = 3, 3 }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := cleanAgentRecord(kindLossRun)
+			rec.GT = &groundTruthResult{Status: gtPass, ConnectCalls: 100, DialSuccesses: 95, gtJoin: gtJoin{EstablishedMatchedDial: 95, SetupErrors: 3, PostConnectFailures: 2}}
+			c.edit(rec.GT)
+			res := agentGateReasons(kindLossRun, rec)
+			f := findingFor(res, codeAgentImpossible)
+			if f == nil || f.Item != "ground_truth_status" || !strings.Contains(f.Detail, "recorded status is pass") {
+				t.Fatalf("findings %+v", res.Findings)
+			}
+			if len(res.Findings) != 1 {
+				t.Fatalf("findings %+v: the contradiction should stand alone", res.Findings)
+			}
+		})
+	}
+	// The same record without the edit is clean: the failure outcomes equal the
+	// failed connects.
+	rec := cleanAgentRecord(kindLossRun)
+	rec.GT = &groundTruthResult{Status: gtPass, ConnectCalls: 100, DialSuccesses: 95, gtJoin: gtJoin{EstablishedMatchedDial: 95, SetupErrors: 3, PostConnectFailures: 2}}
+	if res := agentGateReasons(kindLossRun, rec); len(res.Findings) != 0 {
+		t.Fatalf("findings %+v", res.Findings)
+	}
+}
+
+// More successes than connect calls cannot be read as a shortfall: the mapper
+// treats it as a missing input, for a stream result and a CPU arm alike.
+func TestMapperSuccessesAboveConnectCallsIsInputsMissing(t *testing.T) {
+	for _, k := range mapperKinds {
+		rec := cleanAgentRecord(k.kind)
+		if k.kind == kindLossRun {
+			rec.GT = &groundTruthResult{Status: gtPass, ConnectCalls: 1000, DialSuccesses: 1005, gtJoin: gtJoin{EstablishedMatchedDial: 1005}}
+		} else {
+			rec.GTCPU.Check.ConnectCalls, rec.GTCPU.Check.Successes = 1000, 1005
+			rec.GTCPU.Check.GeneratorAttempts, rec.GTCPU.Check.GeneratorEstablished = 1000, 1000
+		}
+		res := agentGateReasons(k.kind, rec)
+		checkMapper(t, k.kind, xBlock(codeAgentInputsMissing), "", res)
+		if !strings.Contains(strings.Join(res.Missing, ";"), gtMissCountsInconsist) {
+			t.Errorf("%s: missing %v", k.kind, res.Missing)
+		}
+	}
+}

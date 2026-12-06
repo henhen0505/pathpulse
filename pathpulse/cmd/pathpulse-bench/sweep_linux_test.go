@@ -1087,7 +1087,7 @@ func TestRunRatePointSettlesBeforeTheClosingCensus(t *testing.T) {
 	fakePATH(t, map[string]string{})
 	target := selfTarget(t)
 	d := newFakeDaemon(t, risingMetrics, func(int) fakeReply { return okReply(topBody(1_000)) })
-	fake := &settleFake{}
+	fake := &settleFake{ns: uint64(time.Second)}
 	cfg := quickRateConfig(d, target)
 	cfg.settleClock = fake.clock()
 
