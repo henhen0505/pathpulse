@@ -31,12 +31,14 @@ package main
 // taken with kernel.bpf_stats_enabled=1, on the same host and boot, at the
 // fixed on-off rate, with the shipped daemon. bpf_stats_enabled adds cost to
 // every program run, which can only raise c_p. A result without that report
-// has no W4 bound and is unpublishable.
+// has no W4 bound and is unpublishable. The calibration is the ledger claim role
+// bpf-cost-calibration (rate-sweep --cost-calibration), pinned in shape and run
+// after the on-off and A/A runs.
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -72,14 +74,16 @@ func loadBPFCostInput(path string) (bpfCostInput, error) {
 	if r.Mode != "rate-sweep" {
 		return bpfCostInput{}, fmt.Errorf("%s: mode %q is not a rate-sweep report", path, r.Mode)
 	}
-	if err := probeSchemaVersion(path, r.Raw, rateSweepSchemaVersion); err != nil {
+	return parseBPFCostBytes(path, r.Raw)
+}
+
+// parseBPFCostBytes parses a rate-sweep report's bytes as the cost calibration.
+func parseBPFCostBytes(path string, raw []byte) (bpfCostInput, error) {
+	rep, err := parseRateSweepBytes(path, raw)
+	if err != nil {
 		return bpfCostInput{}, err
 	}
-	c := bpfCostInput{Path: path, Raw: r.Raw}
-	if err := json.Unmarshal(r.Raw, &c.Rep); err != nil {
-		return bpfCostInput{}, fmt.Errorf("decode rate-sweep report %s: %w", path, err)
-	}
-	return c, nil
+	return bpfCostInput{Path: path, Raw: raw, Rep: rep}, nil
 }
 
 // asOverheadInput presents the calibration's identity fields to the checks
@@ -109,6 +113,135 @@ func bpfCostRefusals(c bpfCostInput, fixed overheadInput) []string {
 	if a.PreemptMode != b.PreemptMode {
 		out = append(out, fmt.Sprintf("%s: preempt mode %q differs from the on-off report's %q", c.Path, a.PreemptMode, b.PreemptMode))
 	}
+	out = append(out, costShapeRefusals(c, fixed)...)
+	out = append(out, costDaemonRefusals(c, fixed)...)
+	return out
+}
+
+// benchConfigValue reads one key of a report's recorded bench_config.
+func benchConfigValue(cfg any, key string) (any, bool) {
+	m, ok := cfg.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	v, ok := m[key]
+	return v, ok
+}
+
+// costShapeRefusals checks the run-time pins of the calibration again from its
+// report: the fixed on-off rate only, three repeats of the pinned phases, the
+// self-target and the 10 Hz observer, and no loss tolerance.
+func costShapeRefusals(c bpfCostInput, fixed overheadInput) []string {
+	var out []string
+	add := func(format string, args ...any) { out = append(out, c.Path+": "+fmt.Sprintf(format, args...)) }
+	load, err := parseLoadSpec(fixed.Rep.Load)
+	if err != nil || load.Rate <= 0 {
+		add("the on-off report's load %q has no rate to compare the calibration's with", fixed.Rep.Load)
+		return out
+	}
+	rates := make([]int, 0, len(c.Rep.Points))
+	for _, p := range c.Rep.Points {
+		rates = append(rates, p.TargetRatePerSec)
+	}
+	if len(rates) != 1 || rates[0] != load.Rate {
+		add("the calibration's rate points are %v, want only the fixed on-off rate %d", rates, load.Rate)
+	}
+	for _, p := range c.Rep.Points {
+		if len(p.Runs) != costCalRepeats {
+			add("the calibration's point at %d/s has %d repeats, want %d", p.TargetRatePerSec, len(p.Runs), costCalRepeats)
+		}
+		for _, r := range p.Runs {
+			if r.Warmup != costCalWarmup.Seconds() || r.Steady != costCalSteady.Seconds() || r.Cooldown != costCalCooldown.Seconds() {
+				add("repeat %d ran warmup %vs, steady %vs and cooldown %vs, want %v, %v and %v", r.RunIndex, r.Warmup, r.Steady, r.Cooldown, costCalWarmup, costCalSteady, costCalCooldown)
+			}
+		}
+	}
+	if c.Rep.LossTolerance != nil {
+		add("the calibration has a loss tolerance: a loss run is not a cost calibration")
+	}
+	cfg := c.Rep.Provenance.BenchConfig
+	for _, key := range []string{"cost_calibration", "self_target"} {
+		if v, ok := benchConfigValue(cfg, key); !ok || v != true {
+			add("bench_config.%s is %v: the calibration was not taken as the pinned cost calibration run", key, v)
+		}
+	}
+	if v, ok := benchConfigValue(cfg, "top_poll_interval_ms"); !ok || v != float64(topSamplerPollInterval.Milliseconds()) {
+		add("bench_config.top_poll_interval_ms is %v, want the default observer's %d", v, topSamplerPollInterval.Milliseconds())
+	}
+	return out
+}
+
+// daemonTuning is the part of a daemon's configuration that changes what it
+// does: the window, the ring poll interval and the collector.
+type daemonTuning struct {
+	Window, RingPoll, CollectorURL string
+	CollectorEnabled               bool
+	RingPollGaugeMS                string
+}
+
+func tuningOf(c daemonConfig) daemonTuning {
+	t := daemonTuning{
+		Window: flagArg(c.Flags, "window"), RingPoll: flagArg(c.Flags, "ring-poll-interval"),
+		CollectorURL: flagArg(c.Flags, "collector-url"), CollectorEnabled: c.CollectorEnabled, RingPollGaugeMS: "not recorded",
+	}
+	if c.RingPollIntervalMS != nil {
+		t.RingPollGaugeMS = fmt.Sprint(*c.RingPollIntervalMS)
+	}
+	return t
+}
+
+func (t daemonTuning) String() string {
+	return fmt.Sprintf("window %q, ring-poll-interval %q, collector-url %q (enabled %v), ring_poll_interval_ms %s", t.Window, t.RingPoll, t.CollectorURL, t.CollectorEnabled, t.RingPollGaugeMS)
+}
+
+// flagArg is the value of the daemon flag name given as "--name value" or
+// "--name=value", or "" when the flag is absent.
+func flagArg(args []string, name string) string {
+	for i, a := range args {
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
+		n, v, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		switch {
+		case n != name:
+		case hasValue:
+			return v
+		case i+1 < len(args):
+			return args[i+1]
+		default:
+			return ""
+		}
+	}
+	return ""
+}
+
+// costDaemonRefusals compares the calibration daemon's recorded configuration
+// (its /proc/<pid>/cmdline and its ring_poll_interval_ms gauge) with that of
+// every on arm of the on-off report. The calibration runs against a daemon
+// started outside the bench, so what it ran with is known only from there. A
+// configuration that cannot be read at all is rateSweepDirty's finding, not a
+// mismatch.
+func costDaemonRefusals(c bpfCostInput, fixed overheadInput) []string {
+	want := tuningOf(c.Rep.Provenance.DaemonConfig)
+	var out []string
+	seen := false
+	for _, b := range fixed.Rep.Blocks {
+		for _, a := range b.Arms {
+			if !a.AgentPresent || a.Agent == nil {
+				continue
+			}
+			seen = true
+			if got := tuningOf(a.Agent.Config); got != want {
+				m := fmt.Sprintf("%s: the calibration's daemon ran with %s, an on-off on arm with %s", c.Path, want, got)
+				if !slices.Contains(out, m) {
+					out = append(out, m)
+				}
+			}
+		}
+	}
+	if !seen {
+		out = append(out, c.Path+": the on-off report has no on arm daemon configuration to compare the calibration's with")
+	}
 	return out
 }
 
@@ -120,14 +253,20 @@ type bpfCosts struct {
 	// that recorded no runs (its cost is unknown).
 	ProgramNS   map[string]*float64 `json:"program_ns_per_run"`
 	ProgramRuns map[string]uint64   `json:"program_runs"`
-	// EventNS is c_e: agent CPU ns per processed event.
-	EventNS    float64 `json:"agent_ns_per_event"`
-	Events     uint64  `json:"events_processed"`
-	AgentCPUNS float64 `json:"agent_cpu_ns"`
+	// EventNS is c_e: agent CPU ns per processed event. The CPU and the events
+	// are over the same span: each repeat's event count is scaled by the share
+	// of the event bracket the CPU sampler covered (EventsInCPUBracket).
+	EventNS            float64 `json:"agent_ns_per_event"`
+	Events             uint64  `json:"events_processed"`
+	EventsInCPUBracket float64 `json:"events_in_cpu_bracket"`
+	AgentCPUNS         float64 `json:"agent_cpu_ns"`
 }
 
 // bpfCostsFor derives the costs from the report's point at rate, over every
-// repeat's steady phase. A non-empty reason says the report cannot price.
+// repeat's steady phase. A non-empty reason says the report cannot price: the
+// run times were not collected for the whole repeat, a program that ran has no
+// run time, a subscriber was attached, the CPU and event brackets do not line
+// up, or the cost per event is not a positive number.
 func bpfCostsFor(c bpfCostInput, rate int) (bpfCosts, string) {
 	out := bpfCosts{RatePerSec: rate, ProgramNS: map[string]*float64{}, ProgramRuns: map[string]uint64{}}
 	if v := c.Rep.Provenance.Host.BPFStatsEnabled; v != "1" {
@@ -156,8 +295,16 @@ func bpfCostsFor(c bpfCostInput, rate int) (bpfCosts, string) {
 		if r.MetricsInnerPre == nil || r.MetricsInnerPost == nil {
 			return out, who + " has no inner /metrics snapshots"
 		}
-		if en, ok := r.MetricsInnerPost["bpf_stats_enabled"]; !ok || en != 1 {
-			return out, who + " recorded no bpf_stats_enabled=1 in its /metrics"
+		for _, s := range []struct {
+			when string
+			m    map[string]uint64
+		}{{"pre", r.MetricsInnerPre}, {"post", r.MetricsInnerPost}} {
+			if en, ok := s.m["bpf_stats_enabled"]; !ok || en != 1 {
+				return out, fmt.Sprintf("%s recorded no bpf_stats_enabled=1 in its inner %s /metrics", who, s.when)
+			}
+			if err := requireNoSubscribers(s.m); err != nil {
+				return out, fmt.Sprintf("%s, inner %s /metrics: %v", who, s.when, err)
+			}
 		}
 		for _, p := range w4Programs {
 			t, err := counterDelta(r.MetricsInnerPre, r.MetricsInnerPost, "bpf_run_time_ns_"+p)
@@ -168,6 +315,9 @@ func bpfCostsFor(c bpfCostInput, rate int) (bpfCosts, string) {
 			if err != nil {
 				return out, fmt.Sprintf("%s: %v", who, err)
 			}
+			if n > 0 && t == 0 {
+				return out, fmt.Sprintf("%s: %s ran %d times and recorded no run time", who, p, n)
+			}
 			timeNS[p] += uint64(t)
 			out.ProgramRuns[p] += uint64(n)
 		}
@@ -175,13 +325,16 @@ func bpfCostsFor(c bpfCostInput, rate int) (bpfCosts, string) {
 		if err != nil {
 			return out, fmt.Sprintf("%s: %v", who, err)
 		}
-		secs := r.SteadyMeasuredSeconds
-		pct := r.AgentProcessCPUPctMean
-		if !(secs > 0) || math.IsInf(secs, 0) || math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 {
-			return out, fmt.Sprintf("%s has steady_measured_seconds %v and agent_process_cpu_pct_mean %v", who, secs, pct)
+		inner, span, pct := r.InnerBracketSeconds, r.CPUBracketSeconds, r.AgentProcessCPUPctMean
+		switch {
+		case !(span > 0) || math.IsInf(span, 0) || !(inner >= span) || math.IsInf(inner, 0):
+			return out, fmt.Sprintf("%s has cpu_bracket_seconds %v and inner_bracket_seconds %v: the CPU span must be positive and inside the event bracket", who, span, inner)
+		case math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0:
+			return out, fmt.Sprintf("%s has agent_process_cpu_pct_mean %v", who, pct)
 		}
 		out.Events += uint64(ev)
-		out.AgentCPUNS += pct / 100 * secs * 1e9
+		out.EventsInCPUBracket += float64(ev) * span / inner
+		out.AgentCPUNS += pct / 100 * span * 1e9
 	}
 	for _, p := range w4Programs {
 		if n := out.ProgramRuns[p]; n > 0 {
@@ -199,9 +352,9 @@ func bpfCostsFor(c bpfCostInput, rate int) (bpfCosts, string) {
 	if out.Events == 0 {
 		return out, "the calibration's agent processed no events, so the cost per event is undefined"
 	}
-	out.EventNS = out.AgentCPUNS / float64(out.Events)
-	if math.IsNaN(out.EventNS) || math.IsInf(out.EventNS, 0) {
-		return out, "the cost per event is not finite"
+	out.EventNS = out.AgentCPUNS / out.EventsInCPUBracket
+	if !(out.EventNS > 0) || math.IsInf(out.EventNS, 0) {
+		return out, fmt.Sprintf("the cost per event is %v, not a positive finite number", out.EventNS)
 	}
 	return out, ""
 }
@@ -244,6 +397,13 @@ type w4Result struct {
 	Costs    *bpfCosts    `json:"costs,omitempty"`
 	Input    *inputRecord `json:"calibration_input,omitempty"`
 	Blocks   []w4Block    `json:"blocks"`
+	// BoundOverHalfWidth is BoundPct divided by the half-width of the CPU
+	// headline's 95% CI: how large the priced work is against the interval's own
+	// uncertainty. It is null when the ratio is not a finite number (a zero or
+	// non-finite half-width, no interval, or a bound that was not computed), and
+	// BoundOverHalfWidthNote says why. encoding/json cannot write Inf or NaN.
+	BoundOverHalfWidth     *float64 `json:"bound_over_ci_half_width"`
+	BoundOverHalfWidthNote string   `json:"bound_over_ci_half_width_note,omitempty"`
 	// The per-order-group sums and counts, as rateAdjustment keeps them: the
 	// crossover weights the two groups equally.
 	SumTestFirst  float64 `json:"sum_test_first"`
@@ -387,10 +547,40 @@ func w4BlockBound(b overheadBlock, costs *bpfCosts) (w4Block, string) {
 	return blk, ""
 }
 
-// noW4 is a zero bound for the summary's re-derivation of a replaced
-// instance's raw report, which carries no cost calibration. It can only lower
-// a bound, and a favorable result of that path is never carried, so it never
-// promotes one.
+// noW4 is a zero bound for a replaced instance's result whose bound cannot be
+// computed (carryOnOffReport). It can only lower a bound, so that caller labels
+// a non-favorable result as without the bound and never lets a favorable one
+// count for "within".
 func noW4(rate rateAdjustment) w4Result {
 	return w4Result{Status: w4Computed, Formula: w4Formula, Blocks: []w4Block{}, NTestFirst: rate.NTestFirst, NTestSecond: rate.NTestSecond}
+}
+
+// setBoundOverHalfWidth records the bound as a multiple of the CPU headline's
+// CI half-width, or null and the reason when that is not a finite number.
+// hasStats says whether the headline has an interval at all.
+func (w *w4Result) setBoundOverHalfWidth(hasStats bool, halfWidth float64) {
+	w.BoundOverHalfWidth = nil
+	switch {
+	case w.Status != w4Computed:
+		w.BoundOverHalfWidthNote = fmt.Sprintf("the bound was not computed (%s)", w.Status)
+	case !hasStats:
+		w.BoundOverHalfWidthNote = "the CPU headline has no confidence interval"
+	case !(halfWidth > 0) || math.IsInf(halfWidth, 0):
+		w.BoundOverHalfWidthNote = fmt.Sprintf("the CI half-width is %v, so the ratio is undefined", halfWidth)
+	default:
+		if r := w.BoundPct / halfWidth; !math.IsNaN(r) && !math.IsInf(r, 0) {
+			w.BoundOverHalfWidth, w.BoundOverHalfWidthNote = &r, ""
+			return
+		}
+		w.BoundOverHalfWidthNote = fmt.Sprintf("the bound %v over half-width %v is not finite", w.BoundPct, halfWidth)
+	}
+}
+
+// ledgerSubject describes the cost calibration to the ledger checks.
+func (c bpfCostInput) ledgerSubject() ledgerSubject {
+	return ledgerSubject{
+		Role: roleBPFCost, Path: c.Path, Raw: c.Raw, Ref: c.Rep.LedgerRef,
+		MachineID:  c.Rep.Provenance.Host.MachineID,
+		Subcommand: "rate-sweep", Mode: "rate-sweep",
+	}
 }

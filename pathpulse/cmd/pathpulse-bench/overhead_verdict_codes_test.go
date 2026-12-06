@@ -126,7 +126,7 @@ func TestRegistryClasses(t *testing.T) {
 		// protocol
 		codeLedgerMissing: classProtocol, codeLedgerPathNotDefault: classProtocol, codeLedgerMachineIDInvalid: classProtocol,
 		codeRoleSpent: classProtocol, codeRunWithoutEnd: classProtocol, codeOverlappingRuns: classProtocol,
-		codeCalibrationOrder: classProtocol, codeRoleNotReported: classProtocol, codeCalibrationMissing: classProtocol,
+		codeCalibrationOrder: classProtocol, codeBPFCostOrder: classProtocol, codeRoleNotReported: classProtocol, codeCalibrationMissing: classProtocol,
 		codeClosedWNotCalibrated: classProtocol, codeSeedExplicit: classProtocol, codeSeedMethodMismatch: classProtocol,
 		codeSeedNotDerived: classProtocol, codeMachineIDInvalid: classProtocol, codeLoadNotScope: classProtocol,
 		codeBudgetNotScope: classProtocol, codeBlockStatusImproved: classProtocol, codeAllowDirty: classProtocol,

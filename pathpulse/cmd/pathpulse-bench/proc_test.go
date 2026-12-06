@@ -4,6 +4,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 const statTail = " S 1 1234 1234 0 -1 4194560 100 0 0 0 150 50 0 0 20 0 8 0 98765 1000000 500 18446744073709551615"
@@ -111,5 +112,17 @@ func TestParseUptime(t *testing.T) {
 		if !tt.wantErr && math.Abs(got-tt.want) > 1e-9 {
 			t.Errorf("parseUptime(%q) = %v, want %v", tt.in, got, tt.want)
 		}
+	}
+}
+
+func TestCPUSamplerSpan(t *testing.T) {
+	c := newCPUSampler(1, 100)
+	if got := c.Span(); got != 0 {
+		t.Errorf("span before a sample is %v", got)
+	}
+	start := time.Now()
+	c.startTime, c.lastSample, c.sampled = start, start.Add(3*time.Second), true
+	if got := c.Span(); got != 3*time.Second {
+		t.Errorf("span %v, want 3s", got)
 	}
 }

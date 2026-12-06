@@ -330,9 +330,9 @@ func TestLossRunLoaderRefusals(t *testing.T) {
 		want string
 	}{
 		{"schema missing", nil, func(m map[string]any) { delete(m, "schema_version") }, "schema_version is missing"},
-		{"schema 1", nil, func(m map[string]any) { m["schema_version"] = 1 }, "below 4"},
-		{"schema 2", nil, func(m map[string]any) { m["schema_version"] = 2 }, "below 4"},
-		{"schema 3", nil, func(m map[string]any) { m["schema_version"] = 3 }, "below 4"},
+		{"schema 1", nil, func(m map[string]any) { m["schema_version"] = 1 }, "below 5"},
+		{"schema 2", nil, func(m map[string]any) { m["schema_version"] = 2 }, "below 5"},
+		{"schema 3", nil, func(m map[string]any) { m["schema_version"] = 3 }, "below 5"},
 		{"overhead report", nil, func(m map[string]any) { m["mode"] = "overhead" }, "not a rate-sweep report"},
 		{"reconcile report", nil, func(m map[string]any) { m["mode"] = "reconcile" }, "not a rate-sweep report"},
 		{"partial", func(r *rateSweepReport) { r.Complete = false }, nil, "not complete"},
@@ -768,8 +768,18 @@ func TestOverheadReportCmdLossRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	cost := ohrCostDefault(t)
+	costRun := book.begin(ohrCostCfg(cost).ledgerStart())
+	ohrPatchRef(&cost.Rep.LedgerRef, costRun)
+	costPath := filepath.Join(dir, "cost.json")
+	if err := writeJSONAtomic(costPath, cost.Rep); err != nil {
+		t.Fatal(err)
+	}
+	if err := costRun.finish(endComplete, costPath, ledgerCounts{Points: intPtr(1), Runs: intPtr(3)}, nil); err != nil {
+		t.Fatal(err)
+	}
+
 	out := filepath.Join(dir, "verdict.json")
-	costPath := ohrCostDefault(t).Path
 	if err := runOverheadReportCmd([]string{"--onoff", on, "--aa", aa, "--loss-run", lossPath, "--bpf-cost-calibration", costPath, "--ledger", book.path, "--out", out}); err != nil {
 		t.Fatal(err)
 	}

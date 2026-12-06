@@ -84,6 +84,57 @@ func (x *incFix) completeLoss(mut func(*rateSweepReport)) {
 	}
 }
 
+// costReport is a cost calibration on the instance's setup, edited by mut.
+func (x *incFix) costReport(mut func(*rateSweepReport)) rateSweepReport {
+	x.t.Helper()
+	rep := ohrCostReport()
+	x.onSetup(&rep.Provenance.Host)
+	if mut != nil {
+		mut(&rep)
+	}
+	return rep
+}
+
+func (x *incFix) completeCost(mut func(*rateSweepReport)) {
+	x.t.Helper()
+	rep := x.costReport(mut)
+	run := x.book.begin(costStart(rep))
+	ohrPatchRef(&rep.LedgerRef, run)
+	path := x.writeReport(mustJSON(x.t, rep))
+	if err := run.finish(endComplete, path, ledgerCounts{Points: intPtr(len(rep.Points)), Runs: intPtr(3)}, nil); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+// partialCost ledgers an interrupted cost calibration, stopped between repeats
+// with the daemon answering.
+func (x *incFix) partialCost(mut func(*rateSweepReport)) {
+	x.t.Helper()
+	rep := x.costReport(func(r *rateSweepReport) {
+		r.Complete = false
+		r.Points[0].Runs = r.Points[0].Runs[:1]
+		r.FailCode, r.FailSignal = failInterrupted, "interrupt"
+		no := false
+		r.FailRepeatInFlight = &no
+		r.FailDaemonHealth = &daemonHealth{OK: true}
+		if mut != nil {
+			mut(r)
+		}
+	})
+	run := x.book.begin(costStart(rep))
+	ohrPatchRef(&rep.LedgerRef, run)
+	path := x.writeReport(mustJSON(x.t, rep))
+	if err := run.finish(endPartial, path, ledgerCounts{Points: intPtr(0), Runs: intPtr(1)}, errors.New("context canceled")); err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+func costStart(rep rateSweepReport) ledgerStart {
+	cfg := rateSweepConfig{Rates: []int{1000}, CostCalibration: true, Provenance: rep.Provenance}
+	return cfg.ledgerStart()
+}
+
+func (x *incFix) costStartLine() ledgerStart { return costStart(x.costReport(nil)) }
 func lossStart(rep rateSweepReport) ledgerStart {
 	cfg := rateSweepConfig{Rates: []int{500, 1000}, HasLossTolerance: true, LossTolerance: ohrLossTol, Provenance: rep.Provenance}
 	return cfg.ledgerStart()
@@ -293,6 +344,7 @@ func TestPathCRefusals(t *testing.T) {
 			x.completeOverhead(overheadOnOff, "fixed:1000", nil)
 			x.completeOverhead(overheadAA, "fixed:1000", nil)
 			x.completeLoss(nil)
+			x.completeCost(nil)
 		}, "every claim role has a complete run"},
 		{"no incomplete run", func(x *incFix) { x.completeOverhead(overheadAA, "fixed:1000", nil) }, "no incomplete claim run"},
 		{"fail_code precheck_failed", func(x *incFix) {
@@ -471,6 +523,7 @@ func TestPathCClosedRolesOnlyWithClosedReports(t *testing.T) {
 		x.completeOverhead(overheadOnOff, "fixed:1000", nil)
 		x.completeOverhead(overheadAA, "fixed:1000", nil)
 		x.completeLoss(nil)
+		x.completeCost(nil)
 		x.entry()
 	}
 	x := newIncFix(t, false)

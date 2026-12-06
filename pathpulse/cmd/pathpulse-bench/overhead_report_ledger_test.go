@@ -161,6 +161,9 @@ func ohrBuildLossCost(t *testing.T, fo, fa overheadInput, co, ca *overheadInput,
 	if loss != nil && ok {
 		ok = b.tryRecordLoss(loss) == nil
 	}
+	if cost != nil && ok {
+		ok = b.tryRecordCost(cost) == nil
+	}
 	var led *ledgerInput
 	if ok {
 		led = b.load()
@@ -206,6 +209,9 @@ func (s *ohrScenario) recordAll() {
 	}
 	if s.loss != nil {
 		s.book.recordLoss(s.loss)
+	}
+	if s.cost != nil {
+		s.book.recordCost(s.cost)
 	}
 }
 
@@ -615,6 +621,7 @@ func TestCalibrationOrder(t *testing.T) {
 		s.book.record(&s.fo)
 		s.book.record(&s.fa)
 		s.book.recordLoss(s.loss)
+		s.book.recordCost(s.cost)
 		rs := s.reasons()
 		ohrWantReason(t, rs, codeCalibrationOrder)
 		if !hasReason(rs, "a closed on-off input") {
@@ -637,6 +644,7 @@ func TestCalibrationOrder(t *testing.T) {
 			s.book.record(in)
 		}
 		s.book.recordLoss(s.loss)
+		s.book.recordCost(s.cost)
 		rs := s.reasons()
 		ohrWantReason(t, rs, codeCalibrationOrder)
 		if !hasReason(rs, later.runID) {
@@ -651,6 +659,7 @@ func TestCalibrationOrder(t *testing.T) {
 			s.book.record(in)
 		}
 		s.book.recordLoss(s.loss)
+		s.book.recordCost(s.cost)
 		ohrNoReasonWith(t, s.reasons(), codeCalibrationOrder)
 	})
 	t.Run("in order", func(t *testing.T) {
@@ -714,8 +723,8 @@ func TestLedgerMachineIDs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := strings.Count(string(raw), ohrMachineID); got != 1+3*2 {
-			t.Fatalf("machine id occurs %d times, want 7", got)
+		if got := strings.Count(string(raw), ohrMachineID); got != 1+4*2 {
+			t.Fatalf("machine id occurs %d times, want 9", got)
 		}
 		led, err := parseLedger([]byte(ohrReplaceNth(string(raw), ohrMachineID, c.id, c.n)))
 		if err != nil {

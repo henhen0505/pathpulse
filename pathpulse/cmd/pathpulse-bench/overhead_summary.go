@@ -16,6 +16,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -32,8 +33,10 @@ import (
 // It is a protocol constant, deliberately not a flag.
 const protocolInstancesPerSetup = 3
 
-// summarySchemaVersion is the schema of the summary JSON.
-const summarySchemaVersion = 2
+// summarySchemaVersion is the schema of the summary JSON. Version 3 adds the
+// skipped-work bound label of a carried result and of the setup's maximum
+// adjusted upper bound.
+const summarySchemaVersion = 3
 
 // summaryNote is printed with every summary and recorded in it.
 const summaryNote = "four setups are four headlines, all published; apply Bonferroni if one is singled out."
@@ -629,6 +632,10 @@ type setupHeadline struct {
 	BudgetPct         float64 `json:"budget_pct"`
 	MaxAdjustedCIHigh float64 `json:"max_adjusted_ci_high"`
 	MaxFromInstance   string  `json:"max_from_instance"`
+	// MaxSkippedWorkBound says whether the bound that gave the maximum includes
+	// the skipped-work term: "included", or "excluded" for a replaced instance's
+	// carried result whose bound could not be computed, which then understates.
+	MaxSkippedWorkBound string `json:"max_skipped_work_bound"`
 	// MaxQuotedAdjustedHigh is the largest quoted bound over the same rows.
 	MaxQuotedAdjustedHigh float64 `json:"max_quoted_adjusted_high"`
 }
@@ -663,12 +670,12 @@ func secondaryEstimate(means []float64) (randomEffects, error) {
 // instance and its codes. A replaced instance's carried CPU result (valid and
 // not favorable) counts toward exceeds by its lower bound and blocks within.
 func intersectionUnion(rows []instanceRow, lowers []float64, carried []carriedCPU, budget float64) setupHeadline {
-	h := setupHeadline{BudgetPct: budget, MaxAdjustedCIHigh: math.Inf(-1), MaxQuotedAdjustedHigh: math.Inf(-1)}
+	h := setupHeadline{BudgetPct: budget, MaxAdjustedCIHigh: math.Inf(-1), MaxQuotedAdjustedHigh: math.Inf(-1), MaxSkippedWorkBound: skippedWorkIncluded}
 	allBelow, anyAbove := true, false
 	var notes []string
-	bound := func(id string, adj, quoted float64) {
+	bound := func(id string, adj, quoted float64, skipped string) {
 		if adj > h.MaxAdjustedCIHigh {
-			h.MaxAdjustedCIHigh, h.MaxFromInstance = adj, id
+			h.MaxAdjustedCIHigh, h.MaxFromInstance, h.MaxSkippedWorkBound = adj, id, skipped
 		}
 		h.MaxQuotedAdjustedHigh = math.Max(h.MaxQuotedAdjustedHigh, quoted)
 	}
@@ -678,7 +685,7 @@ func intersectionUnion(rows []instanceRow, lowers []float64, carried []carriedCP
 			notes = append(notes, fmt.Sprintf("instance %s is cpu_unconfirmed (%s)", row.InstanceID, strings.Join(row.UnconfirmedCodes, ", ")))
 			continue
 		}
-		bound(row.InstanceID, row.AdjustedCIHigh, row.QuotedAdjustedHigh)
+		bound(row.InstanceID, row.AdjustedCIHigh, row.QuotedAdjustedHigh, skippedWorkIncluded)
 		if !(row.AdjustedCIHigh < budget) {
 			allBelow = false
 		}
@@ -692,9 +699,12 @@ func intersectionUnion(rows []instanceRow, lowers []float64, carried []carriedCP
 			notes = append(notes, fmt.Sprintf("replaced instance %s has a favorable CPU result with a result-dependent reason (%s): it blocks within", c.InstanceID, c.VerdictCode))
 			continue
 		}
-		bound(c.InstanceID, c.AdjustedCIHigh, c.QuotedAdjustedHigh)
+		bound(c.InstanceID, c.AdjustedCIHigh, c.QuotedAdjustedHigh, cmp.Or(c.SkippedWorkBound, skippedWorkIncluded))
 		allBelow = false
 		notes = append(notes, fmt.Sprintf("replaced instance %s has a valid CPU result that is not favorable (%s, lower bound %+.4f)", c.InstanceID, c.VerdictCode, c.CILow))
+		if c.SkippedWorkBound == skippedWorkExcluded {
+			notes = append(notes, fmt.Sprintf("replaced instance %s's bounds exclude the skipped-work bound, which could not be computed, so they understate", c.InstanceID))
+		}
 		if c.CILow > budget {
 			anyAbove = true
 		}
@@ -1062,6 +1072,9 @@ func (s overheadSummary) summary() string {
 						label = "blocker (favorable on t, but a result-dependent check fails; counts for no bound and blocks within)"
 					}
 					p("    CPU %s: mean %+.4f, 95%% CI %+.4f to %+.4f, adjusted upper bound %+.4f, n %d\n", label, c.CPU.Mean, c.CPU.CILow, c.CPU.CIHigh, c.CPU.AdjustedCIHigh, c.CPU.N)
+					if c.CPU.SkippedWorkBound == skippedWorkExcluded {
+						p("    skipped-work bound excluded: it could not be computed, so the bounds above understate this result\n")
+					}
 				}
 			}
 		}

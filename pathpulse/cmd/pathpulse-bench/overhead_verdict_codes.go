@@ -113,6 +113,7 @@ var verdictReasons = map[string]reasonInfo{
 	codeRunWithoutEnd:            {classProtocol, false},
 	codeOverlappingRuns:          {classProtocol, false},
 	codeCalibrationOrder:         {classProtocol, false},
+	codeBPFCostOrder:             {classProtocol, false},
 	codeRoleNotReported:          {classProtocol, false},
 	codeCalibrationMissing:       {classProtocol, false},
 	codeW4CalibrationMissing:     {classProtocol, false},

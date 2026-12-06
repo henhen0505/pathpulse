@@ -43,6 +43,7 @@ const (
 	codeRunWithoutEnd          = "run_without_end"
 	codeOverlappingRuns        = "overlapping_runs"
 	codeCalibrationOrder       = "calibration_order"
+	codeBPFCostOrder           = "bpf_cost_order"
 	codeRoleNotReported        = "role_not_reported"
 )
 
@@ -232,11 +233,26 @@ func isClosedOnOffStart(s *ledgerStart) bool {
 	return s.Subcommand == "overhead" && s.Mode == overheadOnOff && strings.HasPrefix(s.Load, loadClosed+":")
 }
 
-// ledgerRoleKey is a run's role: (subcommand, mode, load). A rate-sweep with a
-// loss tolerance set is the loss run, whatever its rates.
-func ledgerRoleKey(s *ledgerStart) string {
-	if s.Subcommand == "rate-sweep" && s.LossTolerance != nil {
+// rateSweepRole is the claim role of a rate-sweep start line, or "" for any
+// other run. A rate-sweep with a loss tolerance set is the loss run, and one
+// marked as the cost calibration is that role, whatever their rates.
+func rateSweepRole(s *ledgerStart) string {
+	switch {
+	case s.Subcommand != "rate-sweep":
+		return ""
+	case s.CostCalibration:
+		return roleBPFCost
+	case s.LossTolerance != nil:
 		return roleLossRun
+	}
+	return ""
+}
+
+// ledgerRoleKey is a run's role: (subcommand, mode, load), or the rate-sweep
+// claim role when it has one.
+func ledgerRoleKey(s *ledgerStart) string {
+	if role := rateSweepRole(s); role != "" {
+		return role
 	}
 	return strings.Join([]string{s.Subcommand, s.Mode, s.Load}, "|")
 }
@@ -339,6 +355,7 @@ func checkLedger(l ledgerInput, subjects []ledgerSubject) ledgerFindings {
 	checkRolesReported(&f, l, matched)
 	checkLedgerOverlap(&f, l)
 	checkCalibrationOrder(&f, l, subjects, matched)
+	checkBPFCostOrder(&f, l)
 	return f
 }
 
@@ -434,14 +451,14 @@ func checkLedgerRole(f *ledgerFindings, l ledgerInput, s ledgerSubject, rec *led
 }
 
 // reportedRole is the optional claim role family of a run: the closed-load
-// on-off and A/A runs and the loss run, or "" for any other run (calibrate,
-// reconcile and the like). The family ignores the worker count: a run at another
-// W is as much a result as the given one. The fixed-load on-off and A/A roles are
-// required inputs, so a second progress-bearing run of one is a spent role
-// (role_spent), never an unreported one.
+// on-off and A/A runs, the loss run and the cost calibration, or "" for any
+// other run (calibrate, reconcile and the like). The family ignores the worker
+// count: a run at another W is as much a result as the given one. The fixed-load
+// on-off and A/A roles are required inputs, so a second progress-bearing run of
+// one is a spent role (role_spent), never an unreported one.
 func reportedRole(s *ledgerStart) string {
-	if s.Subcommand == "rate-sweep" && s.LossTolerance != nil {
-		return roleLossRun
+	if role := rateSweepRole(s); role != "" {
+		return role
 	}
 	if s.Subcommand != "overhead" {
 		return ""
@@ -616,5 +633,46 @@ func checkCalibrationOrder(f *ledgerFindings, l ledgerInput, subjects []ledgerSu
 		if r.EndLine.Pos > calEnd && r.EndLine.Pos < first.StartLine.Pos {
 			f.unpublishable(codeCalibrationOrder, "complete calibrate run %s ended at line %d, after the given calibration (run %s, line %d) and before the first closed on-off start at line %d: the calibration must be the last one before the closed runs", r.Start.RunID, r.EndLine.Pos, cal.Start.RunID, calEnd, first.StartLine.Pos)
 		}
+	}
+}
+
+// bpfCostOrderProblems applies the cost calibration's ordering rule, by line
+// position: it starts only after the instance's fixed on-off and A/A runs have
+// ended, with a complete run of each before it and none ending after it. The
+// calibration cannot then be picked or abandoned after seeing the on-off
+// result. A calibration run that recorded nothing is not a claim run and is not
+// held to it.
+func bpfCostOrderProblems(l ledgerInput) []string {
+	var out []string
+	for _, c := range l.Runs {
+		if rateSweepRole(c.Start) != roleBPFCost || (c.End != nil && !ledgerProgress(c.Start, c.End)) {
+			continue
+		}
+		for _, role := range []string{roleFixedOnOff, roleFixedAA} {
+			complete := false
+			for _, o := range l.Runs {
+				if claimRoleOf(o.Start, false) != role || o.End == nil {
+					continue
+				}
+				switch {
+				case o.End.Status == endComplete && o.EndLine.Pos < c.StartLine.Pos:
+					complete = true
+				case ledgerProgress(o.Start, o.End) && o.EndLine.Pos > c.StartLine.Pos:
+					out = append(out, fmt.Sprintf("%s run %s ended at line %d, after the cost calibration (run %s) started at line %d: the calibration must come after every run of the fixed on-off and A/A roles", role, o.Start.RunID, o.EndLine.Pos, c.Start.RunID, c.StartLine.Pos))
+				}
+			}
+			if !complete {
+				out = append(out, fmt.Sprintf("the cost calibration (run %s) started at line %d with no complete %s run before it: the calibration must come after the fixed on-off and A/A runs", c.Start.RunID, c.StartLine.Pos, role))
+			}
+		}
+	}
+	return out
+}
+
+// checkBPFCostOrder reports each ordering problem as a protocol finding of the
+// cost calibration's role.
+func checkBPFCostOrder(f *ledgerFindings, l ledgerInput) {
+	for _, p := range bpfCostOrderProblems(l) {
+		f.unpublishableFor(roleBPFCost, codeBPFCostOrder, "%s", p)
 	}
 }

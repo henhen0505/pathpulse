@@ -29,8 +29,11 @@ import (
 // the agent's counted harm, and the preempt kernel config on the host block.
 // Version 4 follows the report schemas that record the census settle; the
 // summary refuses version 3. Version 5 follows the rate-sweep schema that adds
-// the failed dial windows to the ground truth.
-const verdictSchemaVersion = 5
+// the failed dial windows to the ground truth. Version 6 follows the rate-sweep
+// schema that makes the cost calibration a ledger role, and adds the bound's
+// ratio to the CPU interval's half-width (bound_over_ci_half_width, null with a
+// reason when it is not finite).
+const verdictSchemaVersion = 6
 
 // minPublishBlocks is the fewest valid on-off blocks a publishable result
 // may rest on.
@@ -192,6 +195,7 @@ func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, w4
 		cpu.AA = *aa
 	}
 	cpu.RateShortfallAdjustmentPct = &rate.ShortfallPct
+	w4.setBoundOverHalfWidth(on.hasStats(), on.Headline.Stats.HalfWidth)
 	w4Pct := w4.BoundPct
 	cpu.W4BoundPct, cpu.W4 = &w4Pct, &w4
 	cpu.PacerDiagnostic = &rate.Pacer
@@ -449,6 +453,7 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 	if cost != nil {
 		refusals = append(refusals, bpfCostRefusals(*cost, fixedOnOff)...)
+		dirty = append(dirty, rateSweepDirty(cost.Path, cost.Rep, "cost calibration daemon")...)
 	}
 	if cal != nil {
 		refusals = append(refusals, calibrationRefusals(*cal, []overheadInput{*closedOnOff, *closedAA})...)
@@ -480,12 +485,11 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 	}
 	var ledgerFound ledgerFindings
 	if led != nil {
-		// The cost calibration is hashed and identity-checked but is not a ledger
-		// role: it prices work and cannot select on the agent's effect.
 		var subjects []ledgerSubject
 		for _, r := range all {
 			switch r.Role {
 			case roleBPFCost:
+				subjects = append(subjects, cost.ledgerSubject())
 			case roleLossRun:
 				subjects = append(subjects, loss.ledgerSubject())
 			default:
@@ -646,6 +650,13 @@ func (v overheadVerdict) summary() string {
 		p("  upper bound: raw %+.4f + rate shortfall adjustment %.4f + W4 bound %.4f = adjusted %+.4f (the budget decision uses the adjusted bound)\n", *c.CIHigh, *c.RateShortfallAdjustmentPct, w4, *c.AdjustedCIHigh)
 		if c.W4 != nil && c.W4.Status != w4Computed {
 			p("  W4 bound not computed (%s)\n", c.W4.Status)
+		}
+		if w := c.W4; w != nil {
+			if w.BoundOverHalfWidth != nil {
+				p("  W4 bound is %.3f times the CI half-width\n", *w.BoundOverHalfWidth)
+			} else {
+				p("  W4 bound over the CI half-width: not available (%s)\n", w.BoundOverHalfWidthNote)
+			}
 		}
 		if c.QuotedAdjustedHigh != nil {
 			p("  quoted upper bound: %+.4f (the larger of the t and crossover adjusted bounds)\n", *c.QuotedAdjustedHigh)
@@ -871,7 +882,7 @@ func runOverheadReportCmd(args []string) error {
 	closedAA := flags.String("closed-aa", "", "closed-load A/A overhead report")
 	calibration := flags.String("calibration", "", "calibrate report that fixed the closed W (required with closed-load reports)")
 	lossRun := flags.String("loss-run", "", "observer-on rate-sweep report at the fixed rate, taken with --loss-tolerance (required for a publishable result)")
-	bpfCost := flags.String("bpf-cost-calibration", "", "rate-sweep report taken with kernel.bpf_stats_enabled=1 at the fixed rate: prices the W4 bound (required for a publishable result)")
+	bpfCost := flags.String("bpf-cost-calibration", "", "the rate-sweep report taken with --cost-calibration (kernel.bpf_stats_enabled=1, at the fixed rate): prices the W4 bound (required for a publishable result)")
 	ledgerPath := flags.String("ledger", "", "the machine's run ledger (a copy of "+defaultLedgerPath+" is fine); without it the result is never publishable")
 	budget := flags.Float64("budget-pct", 3, "CPU budget, percent of one CPU")
 	allowDirty := flags.Bool("allow-dirty", false, "accept unstamped or modified builds for local testing; the output is then never publishable")

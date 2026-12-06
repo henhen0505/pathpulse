@@ -245,9 +245,21 @@ func ledgerVerdictFixtureWith(t *testing.T, onDeltas, aaDeltas []float64, lossEn
 		loss = &l
 	}
 
+	crep := x.costReport(nil)
+	crun := x.book.begin(costStart(crep))
+	ohrPatchRef(&crep.LedgerRef, crun)
+	craw := mustJSON(t, crep)
+	cpath := x.writeReport(craw)
+	if err := crun.finish(endComplete, cpath, ledgerCounts{Points: intPtr(1), Runs: intPtr(3)}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cost, err := parseBPFCostBytes(cpath, craw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	led := x.book.load()
-	cost := ohrCostWith(t, func(r *rateSweepReport) { x.onSetup(&r.Provenance.Host) })
-	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, loss, cost, led, 3, true)
+	v, err := buildOverheadVerdict(on, aa, nil, nil, nil, loss, &cost, led, 3, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -449,11 +461,13 @@ func TestReplacementCarriesOnOffCrossoverBreachAsBlocker(t *testing.T) {
 		t.Errorf("setup headline %+v, want not within", h)
 	}
 
-	// Control: with no cross-check firing, the favorable result is ignored.
+	// With no cross-check firing the result is still a blocker: the ledger holds
+	// no calibration, so its skipped-work bound cannot be computed.
 	x = newIncFix(t, false)
 	x.completeOverheadDeltas(overheadOnOff, "fixed:1000", onOffCrossoverDeltas(t, 3, false))
 	x.noEnd(x.aaStart())
-	if c := x.accepted().Carried; c == nil || c.CPU != nil {
-		t.Errorf("control carried %+v, want no CPU result", c)
+	c = x.accepted().Carried
+	if c == nil || c.CPU == nil || !c.CPU.BlockerOnly || !strings.Contains(c.CPUNote, "skipped-work bound could not be computed") {
+		t.Errorf("control carried %+v, want a blocker for the missing bound", c)
 	}
 }

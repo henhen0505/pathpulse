@@ -214,10 +214,21 @@ func TestDaemonConfigIsDirty(t *testing.T) {
 	}
 	for _, c := range cases {
 		mut := func(r *overheadReport) { eachOnArm(r, c.mut) }
-		if _, err := ohrVerdict(t, mut, nil, false); err == nil || !strings.Contains(err.Error(), c.want) {
+		// The calibration's daemon is held to the shipped configuration too, and
+		// must match the on arms', so it departs the same way.
+		build := func(allowDirty bool) (overheadVerdict, error) {
+			on, aa := ohrFixedPair(t, mut, nil)
+			cost := ohrCostWith(t, func(r *rateSweepReport) {
+				a := onArmResult{Config: r.Provenance.DaemonConfig}
+				c.mut(&a)
+				r.Provenance.DaemonConfig = a.Config
+			})
+			return ohrBuildLossCost(t, on, aa, nil, nil, nil, ohrLossDefault(t), cost, 3, allowDirty)
+		}
+		if _, err := build(false); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: without --allow-dirty error %v, want %q", c.name, err, c.want)
 		}
-		v, err := ohrVerdict(t, mut, nil, true)
+		v, err := build(true)
 		if err != nil {
 			t.Errorf("%s: --allow-dirty must waive it: %v", c.name, err)
 			continue

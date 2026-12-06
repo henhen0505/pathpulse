@@ -54,7 +54,23 @@ func TestBPFCostCalibrationThatCannotPrice(t *testing.T) {
 				r.Points[0].Runs[i].MetricsInnerPost["go_events_processed"] = r.Points[0].Runs[i].MetricsInnerPre["go_events_processed"]
 			}
 		}, "processed no events"},
-		{"no steady seconds", func(r *rateSweepReport) { r.Points[0].Runs[0].SteadyMeasuredSeconds = 0 }, "steady_measured_seconds"},
+		{"no cpu bracket", func(r *rateSweepReport) { r.Points[0].Runs[0].CPUBracketSeconds = 0 }, "cpu_bracket_seconds"},
+		{"no event bracket", func(r *rateSweepReport) { r.Points[0].Runs[2].InnerBracketSeconds = 0 }, "inner_bracket_seconds"},
+		{"cpu span outside the event bracket", func(r *rateSweepReport) { r.Points[0].Runs[1].InnerBracketSeconds = 29 }, "inside the event bracket"},
+		{"stats off at the inner pre", func(r *rateSweepReport) { r.Points[0].Runs[1].MetricsInnerPre["bpf_stats_enabled"] = 0 }, "inner pre"},
+		{"stats absent at the inner pre", func(r *rateSweepReport) { delete(r.Points[0].Runs[0].MetricsInnerPre, "bpf_stats_enabled") }, "inner pre"},
+		{"a subscriber at the inner pre", func(r *rateSweepReport) { r.Points[0].Runs[2].MetricsInnerPre["live_subscribers"] = 1 }, "1 live subscriber"},
+		{"a subscriber at the inner post", func(r *rateSweepReport) { r.Points[0].Runs[0].MetricsInnerPost["live_subscribers"] = 2 }, "2 live subscriber"},
+		{"no subscriber gauge", func(r *rateSweepReport) { delete(r.Points[0].Runs[1].MetricsInnerPost, "live_subscribers") }, "no live_subscribers gauge"},
+		{"a program ran with no run time", func(r *rateSweepReport) {
+			run := r.Points[0].Runs[1]
+			run.MetricsInnerPost["bpf_run_time_ns_state_change"] = run.MetricsInnerPre["bpf_run_time_ns_state_change"]
+		}, "state_change ran 30000 times and recorded no run time"},
+		{"no CPU time at all", func(r *rateSweepReport) {
+			for i := range r.Points[0].Runs {
+				r.Points[0].Runs[i].AgentProcessCPUPctMean = 0
+			}
+		}, "not a positive finite number"},
 		{"agent CPU is negative", func(r *rateSweepReport) { r.Points[0].Runs[0].AgentProcessCPUPctMean = -1 }, "agent_process_cpu_pct_mean"},
 	} {
 		c := c

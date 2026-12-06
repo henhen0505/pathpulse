@@ -78,7 +78,9 @@ func TestHeadlineLabelAndScope(t *testing.T) {
 			}
 		}
 	}
-	v, err = ohrVerdict(t, all200, all200, false)
+	on200, aa200 := ohrFixedPair(t, all200, all200)
+	cost200 := ohrCostWith(t, func(r *rateSweepReport) { r.Points[0].TargetRatePerSec = 200 })
+	v, err = ohrBuildLossCost(t, on200, aa200, nil, nil, nil, ohrLossDefault(t), cost200, 3, false)
 	if err != nil {
 		t.Fatal(err)
 	}

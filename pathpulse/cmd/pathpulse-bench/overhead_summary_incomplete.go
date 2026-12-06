@@ -69,7 +69,7 @@ type claimRunsRecord struct {
 // claimRolesRequired lists the roles that must all be complete for a result to
 // exist.
 func claimRolesRequired(closedPresent bool) []string {
-	roles := []string{roleFixedOnOff, roleFixedAA, roleLossRun}
+	roles := []string{roleFixedOnOff, roleFixedAA, roleLossRun, roleBPFCost}
 	if closedPresent {
 		roles = append(roles, roleClosedOnOff, roleClosedAA)
 	}
@@ -181,8 +181,8 @@ func incompleteRunProblems(where string, runs []incompleteRun, led ledgerInput, 
 			switch {
 			case ir.Report == nil:
 				r.add("%s: the partial report with sha256 %q is not among the report evidence", who, end.SHA256)
-			case ir.Role == roleLossRun:
-				r = append(r, lossPartialProblems(who, ir, led, host, &rec)...)
+			case ir.Role == roleLossRun || ir.Role == roleBPFCost:
+				r = append(r, sweepPartialProblems(who, ir, led, host, &rec)...)
 			default:
 				r = append(r, overheadPartialProblems(who, ir, led, host, &rec, ce)...)
 			}
@@ -283,8 +283,10 @@ func overheadPartialProblems(who string, ir incompleteRun, led ledgerInput, host
 	return r
 }
 
-// lossPartialProblems checks the partial report of the loss run.
-func lossPartialProblems(who string, ir incompleteRun, led ledgerInput, host verdictHost, rec *incompleteRunRecord) []string {
+// sweepPartialProblems checks the partial report of a rate-sweep claim run: the
+// loss run, whose repeats and loss findings are held to the loss rules, or the
+// cost calibration, which has only the common ones.
+func sweepPartialProblems(who string, ir incompleteRun, led ledgerInput, host verdictHost, rec *incompleteRunRecord) []string {
 	var r refusalList
 	path := ir.Report.Ref.Path
 	rep, err := parseRateSweepBytes(path, ir.Report.Raw)
@@ -300,11 +302,13 @@ func lossPartialProblems(who string, ir incompleteRun, led ledgerInput, host ver
 	for _, p := range failCodeProblems(who, rep.reportHeader, rec) {
 		r.add("%s", p)
 	}
-	for _, p := range lossRepeatProblems(path, rep) {
-		r.add("%s: %s", who, p)
-	}
-	for _, p := range lossReportProblems(path, ir.Report.Raw, host) {
-		r.add("%s: %s", who, p)
+	if ir.Role == roleLossRun {
+		for _, p := range lossRepeatProblems(path, rep) {
+			r.add("%s: %s", who, p)
+		}
+		for _, p := range lossReportProblems(path, ir.Report.Raw, host) {
+			r.add("%s: %s", who, p)
+		}
 	}
 	switch f := rep.FailRepeatInFlight; {
 	case f == nil:

@@ -44,6 +44,13 @@ type rateSweepConfig struct {
 	LossTolerance    int64
 	HasLossTolerance bool
 
+	// CostCalibration makes this the BPF cost calibration run: the claim role
+	// that prices the work the agent left undone. It pins the run's shape
+	// (requireCostCalibration).
+	CostCalibration bool
+	// SelfTarget is true when the target is the listener this tool started.
+	SelfTarget bool
+
 	// InstanceType is the operator-supplied instance type, recorded verbatim.
 	InstanceType string
 	// Provenance is stamped into the report header.
@@ -113,9 +120,10 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	cooldown := flags.Duration("cooldown", 5*time.Second, "cooldown phase duration (unmeasured)")
 	quick := flags.Bool("quick", false, "fast correctness-check path: 2 rate points x 1 run x 5s steady, unless overridden by explicit flags above")
 	lossTol := flags.Int64("loss-tolerance", 0, "pre-set loss threshold in attempts (no default; without it loss_status is not_evaluated)")
+	costCalibration := flags.Bool("cost-calibration", false, "make this the BPF cost calibration run: needs kernel.bpf_stats_enabled=1, the fixed on-off rate, 3 repeats of 5s/30s/5s, the self-target, a daemon with no live subscriber, and no --quick or --loss-tolerance")
 	instanceType := flags.String("instance-type", "", "instance type of this host, recorded verbatim in the report provenance")
 	out := flags.String("out", "", "output JSON path (default: pathpulse-bench-rate-sweep-<timestamp>.json)")
-	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--daemon-socket path] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--instance-type s] [--out path]"
+	const usage = "usage: pathpulse-bench rate-sweep --agent-pid PID [--http url] [--daemon-socket path] [--target ip:port] [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--quick] [--loss-tolerance N] [--cost-calibration] [--instance-type s] [--out path]"
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}
@@ -143,6 +151,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		ClkTck:           detectClkTck(),
 		LossTolerance:    *lossTol,
 		HasLossTolerance: flagWasSet(flags, "loss-tolerance"),
+		CostCalibration:  *costCalibration,
 		settleClock:      liveSettleClock(),
 	}
 
@@ -179,6 +188,11 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	if cfg.CostCalibration {
+		if err := requireNoSubscribers(daemonMetrics); err != nil {
+			return fmt.Errorf("--cost-calibration: %w", err)
+		}
+	}
 	comm, err := selfComm()
 	if err != nil {
 		return fmt.Errorf("reading own comm: %w", err)
@@ -201,6 +215,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		}
 		defer stop()
 		cfg.Target = addr
+		cfg.SelfTarget = true
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: no --target given; dialing self-hosted listener at %s\n", cfg.Target)
 	}
 
@@ -229,6 +244,8 @@ func rateBenchConfig(cfg rateSweepConfig) map[string]any {
 		"target":           cfg.Target,
 		"http":             cfg.MetricsAddr,
 		"daemon_socket":    cfg.DaemonSocket,
+		"self_target":      cfg.SelfTarget,
+		"cost_calibration": cfg.CostCalibration,
 	}
 	// The observer's poll interval is recorded because a published loss run
 	// must have run with the 10 Hz /top observer.
@@ -278,6 +295,12 @@ type runResult struct {
 	MetricsOuterPost map[string]uint64 `json:"metrics_outer_post"`
 
 	OuterBracketSeconds float64 `json:"outer_bracket_seconds"`
+	// InnerBracketSeconds is the time between the inner pre and post /metrics
+	// reads, which count the events; CPUBracketSeconds is the span the CPU
+	// figure covers (the sampler's prime to its last sample). The cost
+	// calibration prices CPU per event, so it needs the two to line up.
+	InnerBracketSeconds float64 `json:"inner_bracket_seconds"`
+	CPUBracketSeconds   float64 `json:"cpu_bracket_seconds"`
 	// IdleConnectRatePerSec is the daemon's connect_started rate with the
 	// generator stopped, measured over IdleSeconds before the outer bracket
 	// opened. IdleBackgroundConnectsEstimate is that rate times the outer
@@ -419,8 +442,10 @@ type incompleteRatePoint struct {
 // the census settle (census_settle_ms) and the host clocksource, criu and
 // AppArmor provenance. Version 4 adds the failed dial windows to the loss run's
 // ground truth (failed_dials_recorded, failed_dial_records_truncated and
-// established_after_dial_error_unchecked).
-const rateSweepSchemaVersion = 4
+// established_after_dial_error_unchecked). Version 5 adds the cost calibration's
+// pinned settings to bench_config (cost_calibration, self_target) and the inner
+// and CPU bracket lengths of each repeat.
+const rateSweepSchemaVersion = 5
 
 type rateSweepReport struct {
 	reportHeader
@@ -461,14 +486,17 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 	if runPoint == nil {
 		runPoint = runRatePoint
 	}
+	read := cfg.readFile
+	if read == nil {
+		read = os.ReadFile
+	}
+	if err := requireCostCalibration(cfg, read); err != nil {
+		return rateSweepReport{}, fmt.Errorf("--cost-calibration makes this the cost calibration run: %w", err)
+	}
 	// A rate-sweep with a loss tolerance is the loss-run role. The clocksource,
 	// the daemon endpoint and the TIME_WAIT cap are checked before the ledger start line, so a misconfigured host refuses
 	// without spending the role.
 	if cfg.HasLossTolerance {
-		read := cfg.readFile
-		if read == nil {
-			read = os.ReadFile
-		}
 		if err := requireClocksource(read); err != nil {
 			return rateSweepReport{}, fmt.Errorf("--loss-tolerance makes this the loss run: %w", err)
 		}
@@ -584,6 +612,7 @@ func (cfg rateSweepConfig) ledgerStart() ledgerStart {
 		tol := cfg.LossTolerance
 		start.LossTolerance = &tol
 	}
+	start.CostCalibration = cfg.CostCalibration
 	return start
 }
 
@@ -689,6 +718,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	if err != nil {
 		return runResult{}, fmt.Errorf("inner-pre metrics fetch: %w", err)
 	}
+	innerPreAt := time.Now()
 
 	cpu := newCPUSampler(cfg.AgentPID, cfg.ClkTck)
 	if err := cpu.Prime(); err != nil {
@@ -796,6 +826,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	if err != nil {
 		return runResult{}, fmt.Errorf("inner-post metrics fetch: %w", err)
 	}
+	innerBracket := time.Since(innerPreAt)
 	mem, err := readStatusMem(cfg.AgentPID)
 	if err != nil {
 		return runResult{}, fmt.Errorf("vmhwm read: %w", err)
@@ -937,6 +968,8 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		MetricsOuterPre:                outerPre,
 		MetricsOuterPost:               outerPost,
 		OuterBracketSeconds:            outerElapsed.Seconds(),
+		InnerBracketSeconds:            innerBracket.Seconds(),
+		CPUBracketSeconds:              cpu.Span().Seconds(),
 		IdleSeconds:                    idleElapsed.Seconds(),
 		IdleConnectRatePerSec:          idleRate,
 		IdleBackgroundConnectsEstimate: idleRate * outerElapsed.Seconds(),

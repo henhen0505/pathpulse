@@ -904,6 +904,11 @@ func checkThroughput(t *testing.T, res runResult, target int) {
 	if res.SteadyMeasuredSeconds < res.Steady {
 		t.Errorf("SteadyMeasuredSeconds = %v below the configured %v", res.SteadyMeasuredSeconds, res.Steady)
 	}
+	// The CPU span lies inside the span between the inner /metrics reads, which
+	// the cost calibration's events are counted over.
+	if res.CPUBracketSeconds < res.Steady || res.InnerBracketSeconds < res.CPUBracketSeconds {
+		t.Errorf("CPU bracket %v and inner bracket %v around a steady phase of %v", res.CPUBracketSeconds, res.InnerBracketSeconds, res.Steady)
+	}
 	if want := float64(res.GeneratorN) / res.SteadyMeasuredSeconds; res.AchievedAttemptsPerSec != want {
 		t.Errorf("AchievedAttemptsPerSec = %v, want generator_n / steady_measured_seconds = %v", res.AchievedAttemptsPerSec, want)
 	}

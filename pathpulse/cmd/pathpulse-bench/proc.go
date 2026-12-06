@@ -283,3 +283,11 @@ func (c *cpuSampler) Mean() (float64, error) {
 	}
 	return 100 * float64((c.lastUtime+c.lastStime)-c.startTicks) / (elapsed * float64(c.clkTck)), nil
 }
+
+// Span is the time from Prime to the last Sample: the span Mean covers.
+func (c *cpuSampler) Span() time.Duration {
+	if !c.sampled {
+		return 0
+	}
+	return c.lastSample.Sub(c.startTime)
+}

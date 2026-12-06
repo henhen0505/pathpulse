@@ -126,8 +126,8 @@ const (
 // ohrCostRepeat is one repeat: 30,000 runs of each connect and state program,
 // 10 retransmit runs, 60,000 events, the agent at 1% of one CPU for 30 s.
 func ohrCostRepeat(i int) runResult {
-	pre := map[string]uint64{"bpf_stats_enabled": 1, "go_events_processed": 100}
-	post := map[string]uint64{"bpf_stats_enabled": 1, "go_events_processed": 100 + 60000}
+	pre := map[string]uint64{"bpf_stats_enabled": 1, "live_subscribers": 0, "go_events_processed": 100}
+	post := map[string]uint64{"bpf_stats_enabled": 1, "live_subscribers": 0, "go_events_processed": 100 + 60000}
 	for p, c := range map[string]struct {
 		runs uint64
 		ns   float64
@@ -141,18 +141,23 @@ func ohrCostRepeat(i int) runResult {
 	}
 	return runResult{
 		RunIndex: i, MetricsInnerPre: pre, MetricsInnerPost: post,
-		throughput:             throughput{SteadyMeasuredSeconds: 30},
+		Warmup: 5, Steady: 30, Cooldown: 5,
+		throughput:          throughput{SteadyMeasuredSeconds: 30},
+		InnerBracketSeconds: 30, CPUBracketSeconds: 30,
 		AgentProcessCPUPctMean: 1.0,
 	}
 }
 
-// ohrCostWith builds the calibration report, lets edit change it, and loads it
-// through the real loader.
-func ohrCostWith(t *testing.T, edit func(*rateSweepReport)) *bpfCostInput {
-	t.Helper()
+// ohrCostReport is the calibration report the default fixtures use, before it
+// is written.
+func ohrCostReport() rateSweepReport {
 	prov := ohrReport(overheadOnOff, "fixed:1000", nil, nil).Provenance
 	prov.Host.BPFStatsEnabled = "1"
-	prov.BenchConfig = map[string]any{"rates": []int{1000}, "repeats": 3, "quick": false}
+	prov.BenchConfig = map[string]any{"rates": []int{1000}, "repeats": 3, "quick": false, "self_target": true, "cost_calibration": true, "top_poll_interval_ms": 100}
+	prov.DaemonConfig = daemonConfig{
+		Flags:              []string{"/usr/local/bin/pathpulse", "run", "--http", "127.0.0.1:7780"},
+		RingPollIntervalMS: ptr(uint64(shippedRingPollMS)),
+	}
 	rep := rateSweepReport{
 		reportHeader:  reportHeader{Complete: true, Provenance: prov},
 		SchemaVersion: rateSweepSchemaVersion, Mode: "rate-sweep",
@@ -162,6 +167,14 @@ func ohrCostWith(t *testing.T, edit func(*rateSweepReport)) *bpfCostInput {
 		pt.Runs = append(pt.Runs, ohrCostRepeat(i))
 	}
 	rep.Points = append(rep.Points, pt)
+	return rep
+}
+
+// ohrCostWith builds the calibration report, lets edit change it, and loads it
+// through the real loader.
+func ohrCostWith(t *testing.T, edit func(*rateSweepReport)) *bpfCostInput {
+	t.Helper()
+	rep := ohrCostReport()
 	if edit != nil {
 		edit(&rep)
 	}
@@ -170,4 +183,35 @@ func ohrCostWith(t *testing.T, edit func(*rateSweepReport)) *bpfCostInput {
 		t.Fatal(err)
 	}
 	return &c
+}
+
+// ohrCostCfg is the rate-sweep configuration that wrote a cost calibration.
+func ohrCostCfg(c *bpfCostInput) rateSweepConfig {
+	cfg := rateSweepConfig{Out: c.Path, Provenance: c.Rep.Provenance, CostCalibration: true}
+	for _, p := range c.Rep.Points {
+		cfg.Rates = append(cfg.Rates, p.TargetRatePerSec)
+	}
+	return cfg
+}
+
+// tryRecordCost ledgers the cost calibration as a complete cost-calibration
+// rate-sweep and patches its recorded ledger reference.
+func (b *ohrBook) tryRecordCost(c *bpfCostInput) error {
+	run, err := beginLedgerRun(b.path, ohrCostCfg(c).ledgerStart())
+	if err != nil {
+		return err
+	}
+	ohrPatchRef(&c.Rep.LedgerRef, run)
+	runs := 0
+	for _, p := range c.Rep.Points {
+		runs += len(p.Runs)
+	}
+	return run.finish(endComplete, c.Path, ledgerCounts{Points: intPtr(len(c.Rep.Points)), Runs: intPtr(runs)}, nil)
+}
+
+func (b *ohrBook) recordCost(c *bpfCostInput) {
+	b.t.Helper()
+	if err := b.tryRecordCost(c); err != nil {
+		b.t.Fatal(err)
+	}
 }

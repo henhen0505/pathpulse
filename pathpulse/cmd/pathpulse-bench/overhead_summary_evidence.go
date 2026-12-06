@@ -116,6 +116,13 @@ type evidenceFile struct {
 	Raw []byte
 }
 
+// skippedWorkExcluded labels a carried result whose bounds lack the skipped-work
+// term.
+const skippedWorkExcluded = "excluded"
+
+// skippedWorkIncluded labels a bound that includes the term.
+const skippedWorkIncluded = "included"
+
 // carriedCPU is a replaced instance's valid CPU result that counts against the
 // setup's claim: one that is not favorable, or a favorable one that carries a
 // result-dependent reason (BlockerOnly).
@@ -131,6 +138,10 @@ type carriedCPU struct {
 	// BlockerOnly marks a favorable result whose verdict carried a result-dependent
 	// reason (an F code): it cannot support "within", and counts for no bound.
 	BlockerOnly bool `json:"blocker_only,omitempty"`
+	// SkippedWorkBound is "excluded" when the result's upper bounds lack the
+	// skipped-work term because the bound could not be computed (no calibration
+	// that prices the work). The bounds then understate the result.
+	SkippedWorkBound string `json:"skipped_work_bound,omitempty"`
 }
 
 // carriedEvidence is what a replaced instance's evidence contributes to its
@@ -551,6 +562,9 @@ func carryVerdict(inst string, v overheadVerdict, ctx replacementContext) carrie
 		} else {
 			ce.CPUNote = "valid CPU result that is not favorable, counted"
 			ce.CPU = &carriedCPU{InstanceID: inst, VerdictCode: c.VerdictCode, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh}
+			if !skippedWorkComputed(c) {
+				ce.CPU.SkippedWorkBound = skippedWorkExcluded
+			}
 		}
 	}
 	ce.OnArms = len(v.Memory.Arms)
@@ -630,10 +644,7 @@ func parseAWSRecord(where, instanceID string, raw []byte) []string {
 // Closed roles count only when the setup has closed reports.
 func claimRoleOf(s *ledgerStart, closedPresent bool) string {
 	if s.Subcommand == "rate-sweep" {
-		if s.LossTolerance != nil {
-			return roleLossRun
-		}
-		return ""
+		return rateSweepRole(s)
 	}
 	if s.Subcommand != "overhead" || (s.Mode != overheadOnOff && s.Mode != overheadAA) {
 		return ""
@@ -714,6 +725,8 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 	completeSHA := map[string]string{}
 	var reportCPU *carriedCPU
 	var reportCPUNote string
+	var fixedG *regateResult
+	var cost *bpfCostInput
 	var incomplete []incompleteRun
 	for _, run := range led.Runs {
 		role := claimRoleOf(run.Start, ctx.ClosedPresent)
@@ -763,6 +776,18 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 			}
 			continue
 		}
+		if role == roleBPFCost {
+			c, err := parseBPFCostBytes(rep.Ref.Path, rep.Raw)
+			if err != nil {
+				r.add("%s: %v", where, err)
+				continue
+			}
+			for _, p := range reportIdentityProblems(rep.Ref.Path, c.Rep.reportHeader, run, led, host) {
+				r.add("%s: %s", where, p)
+			}
+			cost = &c
+			continue
+		}
 		in, err := parseOverheadBytes(rep.Ref.Path, rep.Raw)
 		if err != nil {
 			r.add("%s: %v", where, err)
@@ -779,11 +804,7 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 			r.add("%s: %s", where, p)
 		}
 		if role == roleFixedOnOff {
-			cpu, note, ps := carryOnOffReport(e.InstanceID, g, ctx.Budget)
-			for _, p := range ps {
-				r.add("%s: %s", where, p)
-			}
-			reportCPU, reportCPUNote = cpu, note
+			fixedG = &g
 		}
 		if role == roleFixedOnOff || role == roleClosedOnOff {
 			m := memoryVerdictFor([]roleInput{{role, g.Input}})
@@ -795,6 +816,15 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 		if !used[f.Ref.Path] {
 			r.add("%s: report %s is not the report of a claim run in the ledger (a complete run, or one hashed by a partial end line)", where, f.Ref.Path)
 		}
+	}
+	if fixedG != nil {
+		// The report's skipped-work bound is priced with the ledger's own
+		// calibration, the one run of that role the instance may have.
+		cpu, note, ps := carryOnOffReport(e.InstanceID, *fixedG, ctx.Budget, cost)
+		for _, p := range ps {
+			r.add("%s: %s", where, p)
+		}
+		reportCPU, reportCPUNote = cpu, note
 	}
 	ip, recs := incompleteRunProblems(where, incomplete, led, host, &ce)
 	r = append(r, ip...)
@@ -971,13 +1001,20 @@ func loadLossRunBytes(path string, raw []byte) (lossRunInput, error) {
 }
 
 // carryOnOffReport derives the CPU result of a complete fixed on-off report, as
-// the verdict does (t interval, crossover, rate adjustment), from the re-gated
-// input, with the same function overhead-report uses. It returns the result when
-// it is valid and not favorable, and a blocker-only result when it is favorable
-// but a result-dependent (F) cross-check fires on the report alone. Any other
-// favorable result is not carried: a replaced instance's favorable rows count
-// for nothing.
-func carryOnOffReport(inst string, g regateResult, budget float64) (cpu *carriedCPU, note string, problems []string) {
+// the verdict does (t interval, crossover, rate adjustment, skipped-work bound),
+// from the re-gated input, with the same function overhead-report uses. cost is
+// the instance's ledger calibration, nil when its ledger holds none.
+//
+// When the bound cannot be computed (no calibration, one that cannot price, or a
+// block lacking a measure) the result is derived at bound 0, which can only
+// understate it. A non-favorable result is then carried with
+// skipped_work_bound "excluded", and a favorable one as blocker-only: a result
+// that is favorable without the bound cannot support "within".
+//
+// A computed bound leaves a favorable result uncarried, except that a
+// result-dependent (F) cross-check firing on the report alone makes it a
+// blocker too: a replaced instance's favorable rows count for nothing.
+func carryOnOffReport(inst string, g regateResult, budget float64, cost *bpfCostInput) (cpu *carriedCPU, note string, problems []string) {
 	an, err := analyzeOverheadReport(g.Input, seriesBusyDelta)
 	if err != nil {
 		return nil, "", []string{fmt.Sprintf("crossover: %s", err)}
@@ -989,15 +1026,31 @@ func carryOnOffReport(inst string, g regateResult, budget float64) (cpu *carried
 	if len(rr) > 0 {
 		return nil, "", rr
 	}
-	cr, extra, err := cpuResultFor(an, nil, rate, noW4(rate), budget, g.Input.Raw)
+	w4 := ledgerW4For(g.Input, cost)
+	bounded := w4.Status == w4Computed
+	if !bounded {
+		w4 = noW4(rate)
+	}
+	cr, extra, err := cpuResultFor(an, nil, rate, w4, budget, g.Input.Raw)
 	if err != nil {
 		return nil, "", []string{fmt.Sprintf("%s: %v", g.Input.Path, err)}
 	}
 	st := an.Headline.Stats
 	adj, quoted := *cr.AdjustedCIHigh, *cr.QuotedAdjustedHigh
 	c := &carriedCPU{InstanceID: inst, VerdictCode: cr.VerdictCode, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh, AdjustedCIHigh: adj, QuotedAdjustedHigh: quoted}
-	if !favorableCPU(cr.VerdictCode, adj, budget) {
-		return c, "valid CPU result in the fixed on-off report that is not favorable, counted", nil
+	if !bounded {
+		c.SkippedWorkBound = skippedWorkExcluded
+	}
+	switch {
+	case !favorableCPU(cr.VerdictCode, adj, budget):
+		note = "valid CPU result in the fixed on-off report that is not favorable, counted"
+		if !bounded {
+			note += " (without the skipped-work bound, which could not be computed)"
+		}
+		return c, note, nil
+	case !bounded:
+		c.BlockerOnly = true
+		return c, "favorable CPU result in the fixed on-off report whose skipped-work bound could not be computed: blocks within", nil
 	}
 	for _, t := range extra.texts {
 		if code, _ := parseReasonCode(t); verdictReasons[code].Class == classF {
@@ -1006,6 +1059,26 @@ func carryOnOffReport(inst string, g regateResult, budget float64) (cpu *carried
 		}
 	}
 	return nil, "favorable CPU result in the fixed on-off report, ignored", nil
+}
+
+// ledgerW4For is the skipped-work bound of a re-gated fixed on-off input from
+// the calibration its ledger holds. A calibration that does not match the
+// on-off report, or cannot price, leaves the bound invalid, so the caller
+// carries the result without it.
+func ledgerW4For(fixed overheadInput, cost *bpfCostInput) w4Result {
+	if cost == nil {
+		return w4BoundFor(fixed, nil, "", nil)
+	}
+	rec := recordInput(roleBPFCost, cost.asOverheadInput())
+	if rs := bpfCostRefusals(*cost, fixed); len(rs) > 0 {
+		return w4BoundFor(fixed, nil, strings.Join(rs, "; "), &rec)
+	}
+	load, err := parseLoadSpec(fixed.Rep.Load)
+	if err != nil {
+		return w4BoundFor(fixed, nil, err.Error(), &rec)
+	}
+	costs, why := bpfCostsFor(*cost, load.Rate)
+	return w4BoundFor(fixed, &costs, why, &rec)
 }
 
 // claimRunsProblems checks the ledger's runs of the claim roles: no role has
@@ -1028,11 +1101,14 @@ func claimRunsProblems(where string, led ledgerInput, closedPresent bool) []stri
 			out = append(out, fmt.Sprintf("%s: the ledger shows %d progress-bearing runs of the %s role (%s): a role is run once", where, len(ids), role, strings.Join(ids, ", ")))
 		}
 	}
+	for _, p := range bpfCostOrderProblems(led) {
+		out = append(out, fmt.Sprintf("%s: %s", where, p))
+	}
 	return out
 }
 
 // claimInputRoles are the verdict input roles the ledger holds claim runs of.
-var claimInputRoles = []string{roleFixedOnOff, roleFixedAA, roleClosedOnOff, roleClosedAA, roleLossRun}
+var claimInputRoles = []string{roleFixedOnOff, roleFixedAA, roleClosedOnOff, roleClosedAA, roleLossRun, roleBPFCost}
 
 // verdictLedgerProblems requires a supplied verdict's inputs to be the ledger's
 // complete runs of their roles, by hash.
@@ -1064,17 +1140,36 @@ func verdictLedgerProblems(where, path string, v overheadVerdict, completeSHA ma
 	return out
 }
 
+// skippedWorkComputed is whether a verdict's CPU headline carries a computed
+// skipped-work bound. Without one its upper bounds lack that term.
+func skippedWorkComputed(c headlineResult) bool {
+	return c.W4 != nil && c.W4.Status == w4Computed
+}
+
+// resultDependentCode is whether a reason fires because of how the numbers came
+// out: an F code, or a missing or invalid cost calibration. The latter two
+// leave out a term that can only raise the upper bound, so a favorable result
+// that carries one is not shown favorable.
+func resultDependentCode(code string) bool {
+	return verdictReasons[code].Class == classF || code == codeW4CalibrationMissing || code == codeW4CalibrationInvalid
+}
+
 // favorableBlocker is set for a supplied verdict whose CPU result is favorable
-// and which carries a result-dependent (F) reason: it must not be dropped.
+// and which carries a result-dependent reason (see resultDependentCode): it must
+// not be dropped.
 func favorableBlocker(inst string, v overheadVerdict, budget float64) *carriedCPU {
 	c := v.CPUDelta
 	if c.AdjustedCIHigh == nil || c.QuotedAdjustedHigh == nil || !isFinite(*c.AdjustedCIHigh) || !favorableCPU(c.VerdictCode, *c.AdjustedCIHigh, budget) {
 		return nil
 	}
 	for _, code := range verdictReasonCodes(v) {
-		if verdictReasons[code].Class == classF {
+		if resultDependentCode(code) {
 			st := c.OnOff.Headline.Stats
-			return &carriedCPU{InstanceID: inst, VerdictCode: c.VerdictCode, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh, BlockerOnly: true}
+			b := &carriedCPU{InstanceID: inst, VerdictCode: c.VerdictCode, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh, BlockerOnly: true}
+			if !skippedWorkComputed(c) {
+				b.SkippedWorkBound = skippedWorkExcluded
+			}
+			return b
 		}
 	}
 	return nil

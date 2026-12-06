@@ -88,11 +88,13 @@ type ledgerStart struct {
 	SeedSource    string  `json:"seed_source,omitempty"`
 	Blocks        *int    `json:"blocks,omitempty"`
 	LossTolerance *int64  `json:"loss_tolerance,omitempty"`
-	Out           string  `json:"out"`
-	BootID        string  `json:"boot_id"`
-	MachineID     string  `json:"machine_id"`
-	BenchRevision string  `json:"bench_revision"`
-	Time          string  `json:"time"`
+	// CostCalibration marks a rate-sweep as the BPF cost calibration run.
+	CostCalibration bool   `json:"cost_calibration,omitempty"`
+	Out             string `json:"out"`
+	BootID          string `json:"boot_id"`
+	MachineID       string `json:"machine_id"`
+	BenchRevision   string `json:"bench_revision"`
+	Time            string `json:"time"`
 }
 
 type ledgerEnd struct {

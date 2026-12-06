@@ -132,18 +132,25 @@ func lossRunRefusals(l lossRunInput) []string {
 }
 
 // lossRunDirty lists how the loss run's build and daemon configuration depart
-// from the shipped ones, as W5(a) does for the on arms.
+// from the shipped ones, as inputRefusals does for the on arms.
 func lossRunDirty(l lossRunInput) []string {
-	p := l.Rep.Provenance
+	return rateSweepDirty(l.Path, l.Rep, "loss run daemon")
+}
+
+// rateSweepDirty lists how a rate-sweep run's build and daemon configuration
+// depart from the shipped ones. The loss run and the cost calibration both rest
+// on the shipped daemon; who names the daemon in the findings.
+func rateSweepDirty(path string, rep rateSweepReport, who string) []string {
+	p := rep.Provenance
 	out := binaryProblems("bench binary", p.BenchBinary)
 	out = append(out, binaryProblems("daemon binary", p.DaemonBinary)...)
 	if p.DaemonBinary.Race != raceFalse {
 		out = append(out, fmt.Sprintf("daemon binary: race is %q, not \"false\"", p.DaemonBinary.Race))
 	}
-	out = append(out, daemonConfigProblems("loss run daemon", p.DaemonConfig)...)
+	out = append(out, daemonConfigProblems(who, p.DaemonConfig)...)
 	var named []string
 	for _, r := range out {
-		named = append(named, l.Path+": "+r)
+		named = append(named, path+": "+r)
 	}
 	return named
 }
