@@ -481,6 +481,11 @@ func runArm(ctx context.Context, env *overheadEnv, cfg overheadConfig, blockIdx,
 		return ctxFail(codeListener, "self-target listener: %v", err)
 	}
 	defer func() { _ = stopTarget() }()
+	if withAgent {
+		if err := rejectDaemonTarget(target, base); err != nil {
+			return ctxFail(codeFreeAddr, "%v", err)
+		}
+	}
 	load, err := env.newLoad(cfg.Load, target)
 	if err != nil {
 		return ctxFail(codeLoadCreate, "%v", err)

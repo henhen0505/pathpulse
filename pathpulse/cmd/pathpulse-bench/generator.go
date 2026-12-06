@@ -25,6 +25,9 @@ type rateGenerator struct {
 	// preconnect counts the subset of errors that failed before the connect
 	// hook could have run; see isPreConnectError.
 	preconnect atomic.Uint64
+	// connectCalls counts the dialer's Control calls: the connect(2) calls the
+	// kernel hook is about to see from this generator, a redial included.
+	connectCalls atomic.Uint64
 	// pacerDropped counts scheduled dials that were skipped because a wake
 	// came more than pacerMaxLag late; see pacer.
 	pacerDropped atomic.Uint64
@@ -61,7 +64,7 @@ func isPreConnectError(err error) bool {
 }
 
 func newRateGenerator(target string) *rateGenerator {
-	return &rateGenerator{
+	g := &rateGenerator{
 		target: target,
 		hist:   make(map[int]uint64),
 		now:    time.Now,
@@ -69,11 +72,14 @@ func newRateGenerator(target string) *rateGenerator {
 			t := time.NewTicker(period)
 			return t.C, t.Stop
 		},
-		dial: func(addr string, timeout time.Duration) (net.Conn, error) {
-			return net.DialTimeout("tcp4", addr, timeout)
-		},
-		dialStamp: dialStamped,
 	}
+	g.dial = func(addr string, timeout time.Duration) (net.Conn, error) {
+		return dialCounted(addr, timeout, &g.connectCalls)
+	}
+	g.dialStamp = func(addr string, timeout time.Duration) (net.Conn, uint64, error) {
+		return dialStamped(addr, timeout, &g.connectCalls, g.log)
+	}
+	return g
 }
 
 const (
@@ -336,6 +342,10 @@ func startDialer(ctx context.Context, run func(ctx context.Context)) (stop func(
 func (g *rateGenerator) Snapshot() (attempts, errs uint64) {
 	return g.attempts.Load(), g.errors.Load()
 }
+
+// ConnectCalls returns the cumulative count of connect(2) calls the generator's
+// dials have made.
+func (g *rateGenerator) ConnectCalls() uint64 { return g.connectCalls.Load() }
 
 // PreconnectErrors returns the cumulative count of dials that failed at
 // socket(2), before the connect hook could run.

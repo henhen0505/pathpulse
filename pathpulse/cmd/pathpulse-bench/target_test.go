@@ -66,3 +66,21 @@ func TestRejectDaemonTarget(t *testing.T) {
 		})
 	}
 }
+
+func TestDaemonEndpoint(t *testing.T) {
+	for _, tt := range []struct {
+		base, want string
+	}{
+		{"http://127.0.0.1:7780", "127.0.0.1:7780"},
+		{"http://127.0.0.1:7780/", "127.0.0.1:7780"},
+		{"http://127.0.0.1", "127.0.0.1:80"},
+		{"http://localhost:7780", ""},
+		{"http://[::1]:7780", ""},
+		{"127.0.0.1:7780", ""},
+		{"", ""},
+	} {
+		if got := daemonEndpoint(tt.base); got != tt.want {
+			t.Errorf("daemonEndpoint(%q) = %q, want %q", tt.base, got, tt.want)
+		}
+	}
+}

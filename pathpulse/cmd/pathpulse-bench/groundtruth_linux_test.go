@@ -26,8 +26,10 @@ func TestDialStampedBracketsConnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = stop() }()
+	l := newDialLog(4)
+	var calls atomic.Uint64
 	before := monoNowNS()
-	conn, start, err := dialStamped(target, time.Second)
+	conn, start, err := dialStamped(target, time.Second, &calls, l)
 	end := monoNowNS()
 	if err != nil {
 		t.Fatal(err)
@@ -36,11 +38,10 @@ func TestDialStampedBracketsConnect(t *testing.T) {
 	if before == 0 || start == 0 || !(before <= start && start <= end) {
 		t.Fatalf("clock readings out of order: before %d start %d end %d", before, start, end)
 	}
-	l := newDialLog(4)
 	l.addSuccess(conn, start, end, 3)
 	d := l.snapshot()
-	if len(d.Recs) != 1 || d.Successes != 1 || d.Unrecorded != 0 {
-		t.Fatalf("snapshot = %+v", d)
+	if len(d.Recs) != 1 || d.Successes != 1 || d.Unrecorded != 0 || d.ConnectCalls != 1 || calls.Load() != 1 {
+		t.Fatalf("snapshot = %+v, calls %d", d, calls.Load())
 	}
 	r := d.Recs[0]
 	if want := uint16(conn.LocalAddr().(*net.TCPAddr).Port); r.Port != want || r.Addr != [4]byte{127, 0, 0, 1} || r.Dest != 3 || r.StartNS != start || r.EndNS != end {
@@ -105,8 +106,8 @@ func TestRateGeneratorRecordsDials(t *testing.T) {
 		g.dialOnce()
 	}
 	d := g.log.snapshot()
-	if len(d.Recs) != 3 || d.Successes != 3 || d.Errors != 0 {
-		t.Fatalf("snapshot = %+v", d)
+	if len(d.Recs) != 3 || d.Successes != 3 || d.Errors != 0 || d.ConnectCalls != 3 || g.ConnectCalls() != 3 {
+		t.Fatalf("snapshot = %+v, generator connect calls %d", d, g.ConnectCalls())
 	}
 	for _, r := range d.Recs {
 		if r.Port == 0 || r.StartNS == 0 || r.EndNS < r.StartNS {
@@ -121,8 +122,16 @@ func TestRateGeneratorRecordsDials(t *testing.T) {
 	g2.log = newDialLog(8)
 	g2.wg.Add(1)
 	g2.dialOnce()
-	if d := g2.log.snapshot(); len(d.Recs) != 0 || d.Errors != 1 || d.Successes != 0 || g2.errors.Load() != 1 {
+	// A refused dial still reached connect(2): the call is counted.
+	if d := g2.log.snapshot(); len(d.Recs) != 0 || d.Errors != 1 || d.Successes != 0 || g2.errors.Load() != 1 || d.ConnectCalls != 1 || g2.ConnectCalls() != 1 {
 		t.Fatalf("refused dial: snapshot = %+v", d)
+	}
+	// Without a log the generator counts all the same.
+	g3 := newRateGenerator(closed)
+	g3.wg.Add(1)
+	g3.dialOnce()
+	if g3.ConnectCalls() != 1 {
+		t.Fatalf("unlogged generator connect calls = %d", g3.ConnectCalls())
 	}
 }
 
@@ -141,6 +150,55 @@ func TestClosedLoopDialerRecordsDials(t *testing.T) {
 	counts := c.Snapshot()
 	if counts.Attempts == 0 || d.Successes != counts.Attempts-counts.Errors || uint64(len(d.Recs)) != d.Successes || d.Unrecorded != 0 {
 		t.Fatalf("counts %+v, snapshot %d successes %d records %d unrecorded", counts, d.Successes, len(d.Recs), d.Unrecorded)
+	}
+	if counts.ConnectCalls != counts.Attempts || d.ConnectCalls != counts.ConnectCalls {
+		t.Fatalf("connect calls: load %d, log %d, attempts %d", counts.ConnectCalls, d.ConnectCalls, counts.Attempts)
+	}
+}
+
+// The load counts a connect call in both of its branches, with a log and
+// without one.
+func TestClosedLoopDialerCountsWithoutALog(t *testing.T) {
+	target, stop, err := startSelfTarget()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stop() }()
+	c := newClosedLoopDialer([]string{target}, 2)
+	stopLoad := c.Start(context.Background())
+	time.Sleep(100 * time.Millisecond)
+	stopLoad()
+	counts := c.Snapshot()
+	if counts.Attempts == 0 || counts.ConnectCalls != counts.Attempts {
+		t.Fatalf("counts %+v", counts)
+	}
+}
+
+// The bench's HTTP client counts at the dialer's Control hook, so a connect
+// that fails is still one connect the agent's hook sees.
+func TestCountingClientCountsAtControl(t *testing.T) {
+	client, counter, closeIdle := newCountingClient(time.Second)
+	defer closeIdle()
+	closed, err := reserveClosedAddr()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Get("http://" + closed + "/"); err == nil {
+		t.Fatal("a closed port answered")
+	}
+	if counter.Count() != 1 {
+		t.Fatalf("a refused connect counted %d, want 1", counter.Count())
+	}
+	d := newFakeDaemon(t, func(int) fakeReply { return okReply(map[string]uint64{}) }, nil)
+	for i := 0; i < 3; i++ {
+		resp, err := client.Get(d.URL() + "/metrics?sync=1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		drainAndClose(resp.Body)
+	}
+	if counter.Count() != 2 {
+		t.Fatalf("three requests on a kept-alive connection added %d connects, want 1", counter.Count()-1)
 	}
 }
 
@@ -250,11 +308,7 @@ func (d *fakeLiveDaemon) send(t *testing.T, events ...bpf.Event) {
 }
 
 func (d *fakeLiveDaemon) fetch() (map[string]uint64, error) {
-	m := map[string]uint64{"live_subscribers": d.subs.Load(), "go_live_subscriber_drops": 0}
-	for _, k := range gtLossKeys {
-		m[k] = 0
-	}
-	return m, nil
+	return map[string]uint64{"live_subscribers": d.subs.Load(), "go_live_subscriber_drops": 0}, nil
 }
 
 func shortLiveWaits(t *testing.T) {
@@ -266,19 +320,67 @@ func shortLiveWaits(t *testing.T) {
 	})
 }
 
+// noSource is the source of a started event: the connect has no local address
+// yet when the agent's hook sees it.
+var noSource = netip.AddrPortFrom(netip.AddrFrom4([4]byte{}), 0)
+
 // eventsFor returns a started and an outcome event for every recorded dial,
-// as the daemon would send them, from the generator's own comm.
-func eventsFor(recs []dialRecord, comm string, dst netip.AddrPort, outcome string) []bpf.Event {
+// as the daemon sends them, from the generator's own comm: the started event
+// has no source address and an observed_at of its own, a thread out of a small
+// pool, and the outcome carries the dial's real port with the started event's
+// observed_at as its connect_start_ns.
+func eventsFor(t *testing.T, recs []dialRecord, comm string, dst netip.AddrPort, outcome string) []bpf.Event {
+	t.Helper()
+	type key struct {
+		tid uint32
+		ts  uint64
+	}
+	used := map[key]bool{}
 	var out []bpf.Event
-	for _, r := range recs {
+	for i, r := range recs {
 		src := netip.AddrPortFrom(netip.AddrFrom4(r.Addr), r.Port)
-		mid := (r.StartNS + r.EndNS) / 2
+		tid := uint32(5 + i%4)
+		at := (r.StartNS + r.EndNS) / 2
+		for used[key{tid, at}] && at < r.EndNS {
+			at++
+		}
+		if used[key{tid, at}] {
+			t.Fatalf("no free observed_at for thread %d in dial window [%d, %d]", tid, r.StartNS, r.EndNS)
+		}
+		used[key{tid, at}] = true
 		out = append(out,
-			bpf.Event{SchemaVersion: 2, Kind: "connect_started", TGID: uint32(os.Getpid()), TID: 5, Command: comm, Source: src, Destination: dst, ObservedAtNS: mid},
-			bpf.Event{SchemaVersion: 2, Kind: "connect_outcome", Outcome: outcome, OldState: 2, TGID: uint32(os.Getpid()), TID: 5, Command: comm, Source: src, Destination: dst, ObservedAtNS: r.EndNS, ConnectStartNS: mid},
+			bpf.Event{SchemaVersion: 2, Kind: "connect_started", TGID: uint32(os.Getpid()), TID: tid, Command: comm, Source: noSource, Destination: dst, ObservedAtNS: at},
+			bpf.Event{SchemaVersion: 2, Kind: "connect_outcome", Outcome: outcome, OldState: 2, TGID: uint32(os.Getpid()), TID: tid, Command: comm, Source: src, Destination: dst, ObservedAtNS: r.EndNS, ConnectStartNS: at},
 		)
 	}
+	assertStreamShape(t, out)
 	return out
+}
+
+// assertStreamShape fails the test when a fake stream is not the shape the
+// agent emits, so a fake cannot encode the wrong assumption: a started event
+// has no source and an outcome has the real port and the connect start of the
+// started event before it.
+func assertStreamShape(t *testing.T, evs []bpf.Event) {
+	t.Helper()
+	var lastStarted *bpf.Event
+	for i := range evs {
+		e := &evs[i]
+		switch e.Kind {
+		case "connect_started":
+			if e.Source != noSource {
+				t.Fatalf("started event %d has source %v, want %v", i, e.Source, noSource)
+			}
+			lastStarted = e
+		case "connect_outcome", "retransmit":
+			if e.Source.Port() == 0 {
+				t.Fatalf("%s event %d has no source port", e.Kind, i)
+			}
+			if lastStarted == nil || e.ConnectStartNS != lastStarted.ObservedAtNS || e.TID != lastStarted.TID {
+				t.Fatalf("%s event %d does not carry the connect start of its started event", e.Kind, i)
+			}
+		}
+	}
 }
 
 func runSessionLoad(t *testing.T, d *fakeLiveDaemon, target string, maxEvents int) (*gtSession, gtDials) {
@@ -302,8 +404,8 @@ func runSessionLoad(t *testing.T, d *fakeLiveDaemon, target string, maxEvents in
 
 func finishSession(sess *gtSession) *groundTruthResult {
 	sess.quiesce(context.Background())
-	pre, post := okLossMetrics()
-	return sess.finish(gtFinish{MetricsPre: pre, MetricsPost: post, Drained: true, RunSeconds: 0.1, AllowMissingLoss: false, Accounting: &exactAccounting{Terms: statDeltas{termU: 0}}})
+	pre, post := map[string]uint64{"go_live_subscriber_drops": 0}, map[string]uint64{"go_live_subscriber_drops": 0}
+	return sess.finish(gtFinish{MetricsPre: pre, MetricsPost: post, Drained: true, RunSeconds: 0.1})
 }
 
 func TestSessionJoinsTheLiveStream(t *testing.T) {
@@ -319,12 +421,15 @@ func TestSessionJoinsTheLiveStream(t *testing.T) {
 	if len(snap.Recs) == 0 {
 		t.Fatal("no dials recorded")
 	}
-	d.send(t, eventsFor(snap.Recs, "gt-test", netip.MustParseAddrPort(target), "established")...)
+	d.send(t, eventsFor(t, snap.Recs, "gt-test", netip.MustParseAddrPort(target), "established")...)
 	res := finishSession(sess)
 
 	n := uint64(len(snap.Recs))
-	if res.Matched != 2*n || res.EstablishedMatchedDial != n || res.EventsTotal != 2*n || res.Completeness.Successes != n {
-		t.Fatalf("matched %d established %d events %d successes %d, want %d dials", res.Matched, res.EstablishedMatchedDial, res.EventsTotal, res.Completeness.Successes, n)
+	if res.EstablishedMatchedDial != n || res.StartedLinked != n || res.EventsTotal != 2*n || res.DialSuccesses != n || res.ConnectCalls != n {
+		t.Fatalf("established %d linked %d events %d successes %d connects %d, want %d dials", res.EstablishedMatchedDial, res.StartedLinked, res.EventsTotal, res.DialSuccesses, res.ConnectCalls, n)
+	}
+	if res.StartedUnlinked != 0 || res.OutcomesUnlinked != 0 || res.NeitherEvent != 0 {
+		t.Fatalf("lost events in a complete stream: %+v", res.gtJoin)
 	}
 	if len(res.Failures) != 0 || res.Misattributed != 0 || res.Misclassified != 0 || res.OneToOneViolations != 0 {
 		t.Fatalf("failures %v: %+v", res.Failures, res.gtJoin)
@@ -346,7 +451,7 @@ func TestSessionJoinsTheLiveStream(t *testing.T) {
 	}
 }
 
-func TestSessionLostOutcomesFailCompleteness(t *testing.T) {
+func TestSessionLostOutcomesAreCounted(t *testing.T) {
 	shortLiveWaits(t)
 	target, stopTarget, err := startSelfTarget()
 	if err != nil {
@@ -361,7 +466,7 @@ func TestSessionLostOutcomesFailCompleteness(t *testing.T) {
 	}
 	// The daemon sends every started event but only half the outcomes.
 	var evs []bpf.Event
-	for i, e := range eventsFor(snap.Recs, "gt-test", netip.MustParseAddrPort(target), "established") {
+	for i, e := range eventsFor(t, snap.Recs, "gt-test", netip.MustParseAddrPort(target), "established") {
 		if e.Kind == "connect_outcome" && (i/2)%2 == 0 {
 			continue
 		}
@@ -369,8 +474,16 @@ func TestSessionLostOutcomesFailCompleteness(t *testing.T) {
 	}
 	d.send(t, evs...)
 	res := finishSession(sess)
-	if res.Status != gtFail || !slices.Contains(res.Failures, gtFailCompleteness) || res.Completeness.Shortfall <= 0 || res.Completeness.CountedLosses != 0 {
-		t.Fatalf("status %s failures %v completeness %+v", res.Status, res.Failures, res.Completeness)
+	if res.StartedUnlinked == 0 || res.StartedUnlinked != uint64(len(snap.Recs))-res.StartedLinked || res.EstablishedMatchedDial != res.StartedLinked {
+		t.Fatalf("started without outcome %d, linked %d of %d dials", res.StartedUnlinked, res.StartedLinked, len(snap.Recs))
+	}
+	// The result only counts the lost outcomes; the mapper judges them against
+	// the bracket's counted losses, of which there are none here.
+	if len(res.Failures) != 0 {
+		t.Fatalf("failures %v", res.Failures)
+	}
+	if pass, _ := gtCompleteness(kindLossRun, res.counts(), gtTerms{}); pass {
+		t.Fatal("lost outcomes with no counted loss passed")
 	}
 }
 
@@ -384,12 +497,12 @@ func TestSessionEventCapTruncates(t *testing.T) {
 	d := newFakeLiveDaemon(t)
 	sess, snap := runSessionLoad(t, d, target, 3)
 	defer sess.abort()
-	d.send(t, eventsFor(snap.Recs, "gt-test", netip.MustParseAddrPort(target), "established")...)
+	d.send(t, eventsFor(t, snap.Recs, "gt-test", netip.MustParseAddrPort(target), "established")...)
 	res := finishSession(sess)
 	if !res.EventsTruncated || !res.Truncated || res.EventsStored != 3 || res.EventsTotal != 2*uint64(len(snap.Recs)) {
 		t.Fatalf("truncated %v stored %d total %d", res.EventsTruncated, res.EventsStored, res.EventsTotal)
 	}
-	if !slices.Contains(res.InputsMissing, gtMissEventTrunc) || slices.Contains(res.Failures, gtFailCompleteness) {
+	if !slices.Contains(res.InputsMissing, gtMissEventTrunc) || len(res.Failures) != 0 {
 		t.Fatalf("missing %v failures %v", res.InputsMissing, res.Failures)
 	}
 }
@@ -451,8 +564,8 @@ func TestSessionWithoutSocket(t *testing.T) {
 
 // A loss run subscribes to the live stream, records its dials and carries the
 // ground_truth section; a run without a loss tolerance carries none. The
-// stream here delivers no events at all, so every success is missing an
-// outcome with nothing counted: completeness must fail.
+// stream here delivers no events at all, so every connect has neither a started
+// event nor an outcome, and the result counts that for the mapper.
 func TestLossRunCarriesGroundTruth(t *testing.T) {
 	skipIfShort(t)
 	fastSequence(t)
@@ -486,11 +599,19 @@ func TestLossRunCarriesGroundTruth(t *testing.T) {
 	if gt == nil {
 		t.Fatal("a loss run has no ground_truth section")
 	}
-	if gt.Completeness.Successes == 0 || gt.DialsRecorded == 0 || uint64(gt.DialsRecorded) != gt.DialSuccesses || gt.DialsTruncated {
+	if gt.DialSuccesses == 0 || gt.DialsRecorded == 0 || uint64(gt.DialsRecorded) != gt.DialSuccesses || gt.DialsTruncated {
 		t.Fatalf("dials: successes %d recorded %d truncated %v", gt.DialSuccesses, gt.DialsRecorded, gt.DialsTruncated)
 	}
-	if gt.Status != gtFail || !slices.Contains(gt.Failures, gtFailCompleteness) {
-		t.Fatalf("status %s failures %v missing %v", gt.Status, gt.Failures, gt.InputsMissing)
+	if gt.ConnectCalls < gt.DialSuccesses || gt.DaemonEndpoint == "" {
+		t.Fatalf("connects %d for %d successes, daemon endpoint %q", gt.ConnectCalls, gt.DialSuccesses, gt.DaemonEndpoint)
+	}
+	// No event reached the stream, so no connect has a started event or an
+	// outcome. The result only counts that; the mapper judges it.
+	if len(gt.Failures) != 0 || gt.NeitherEvent != int64(gt.ConnectCalls) {
+		t.Fatalf("status %s failures %v neither %d connects %d", gt.Status, gt.Failures, gt.NeitherEvent, gt.ConnectCalls)
+	}
+	if pass, _ := gtCompleteness(kindLossRun, gt.counts(), gtTerms{}); pass {
+		t.Fatal("a run that saw no events passed completeness with no counted losses")
 	}
 	if gt.SubscriberDrops == nil || *gt.SubscriberDrops != 0 || gt.Recording.NsPerRecord <= 0 {
 		t.Fatalf("drops %v recording %+v", gt.SubscriberDrops, gt.Recording)
@@ -532,11 +653,11 @@ func TestGroundTruthDiagnosticFailsOnLostOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	gt := rep.GroundTruth
-	if rep.Pass || gt.Status != gtFail || !slices.Contains(gt.Failures, gtFailCompleteness) || !gt.Diagnostic || !rep.Diagnostic {
-		t.Fatalf("pass %v status %s failures %v missing %v", rep.Pass, gt.Status, gt.Failures, gt.InputsMissing)
+	if rep.Pass || rep.Completeness.Pass || len(rep.Completeness.Detail) == 0 || !gt.Diagnostic || !rep.Diagnostic {
+		t.Fatalf("pass %v completeness %+v status %s failures %v missing %v", rep.Pass, rep.Completeness, gt.Status, gt.Failures, gt.InputsMissing)
 	}
-	if gt.Completeness.Successes == 0 || gt.Completeness.CountedLosses != 0 || len(gt.Completeness.Losses.Missing) == 0 {
-		t.Fatalf("completeness = %+v", gt.Completeness)
+	if gt.DialSuccesses == 0 || rep.Completeness.Terms != (gtTerms{}) {
+		t.Fatalf("successes %d terms %+v", gt.DialSuccesses, rep.Completeness.Terms)
 	}
 	raw, err := os.ReadFile(out)
 	if err != nil {
@@ -548,11 +669,90 @@ func TestGroundTruthDiagnosticFailsOnLostOutcomes(t *testing.T) {
 		GroundTruth struct {
 			Status string `json:"status"`
 		} `json:"ground_truth"`
+		Completeness struct {
+			Pass bool `json:"pass"`
+		} `json:"completeness"`
+		Pass bool `json:"pass"`
 	}
 	if err := json.Unmarshal(raw, &back); err != nil {
 		t.Fatal(err)
 	}
-	if back.Mode != "ground-truth-diagnostic" || !back.Complete || back.GroundTruth.Status != gtFail {
+	if back.Mode != "ground-truth-diagnostic" || !back.Complete || back.GroundTruth.Status != gt.Status || back.Completeness.Pass || back.Pass {
 		t.Fatalf("report on disk = %+v", back)
+	}
+}
+
+// Every HTTP client the bench uses inside a ground-truth session is the counted
+// one: with a daemon that ends each connection, so that every request is one
+// connect, the connects the daemon accepted after the closing /metrics read
+// before the session are the ones the counter saw, and K is those less the
+// session's own first read.
+func TestRatePointCountsEveryHTTPConnect(t *testing.T) {
+	skipIfShort(t)
+	fastSequence(t)
+	shortLiveWaits(t)
+	fakePATH(t, map[string]string{})
+	target := selfTarget(t)
+	live := newFakeLiveDaemon(t)
+	var d *fakeDaemon
+	var atOuterPre atomic.Uint64
+	metrics := func(call int) fakeReply {
+		m := allCounters(map[string]uint64{"bpf_connect_started_emitted": 10 * uint64(call), "go_live_subscriber_drops": 0})
+		m["live_subscribers"] = live.subs.Load()
+		if call == 1 { // the outer pre read: the second /metrics read of a run
+			atOuterPre.Store(d.newConns.Load())
+		}
+		return okReply(m)
+	}
+	d = newFakeDaemon(t, metrics, func(int) fakeReply { return okReply(topBody(1_000)) })
+	d.closeConns.Store(true)
+
+	cfg := quickRateConfig(d, target)
+	cfg.DaemonSocket = live.path
+	cfg.LossTolerance, cfg.HasLossTolerance = 3, true
+	res, err := runRatePoint(context.Background(), cfg, 200, 0, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := d.newConns.Load() - atOuterPre.Load()
+	if res.ObserverConnects <= 1 || uint64(res.ObserverConnects) != after {
+		t.Fatalf("the daemon accepted %d connections after the outer pre read, the counter saw %d", after, res.ObserverConnects)
+	}
+	gt := res.GroundTruth
+	if gt == nil || gt.BenchConnects != uint64(res.ObserverConnects)-1 {
+		t.Fatalf("K = %+v, want the counter's %d less the session's first read", gt, res.ObserverConnects)
+	}
+}
+
+func TestGroundTruthCmdCountsEveryHTTPConnect(t *testing.T) {
+	fastSequence(t)
+	shortLiveWaits(t)
+	target := selfTarget(t)
+	live := newFakeLiveDaemon(t)
+	var d *fakeDaemon
+	var atBefore atomic.Uint64
+	metrics := func(call int) fakeReply {
+		m := allCounters(map[string]uint64{"go_live_subscriber_drops": 0, "bpf_connect_started_emitted": 5})
+		m["live_subscribers"] = live.subs.Load()
+		if call == 1 { // the session's own first read, taken just before K starts
+			atBefore.Store(d.newConns.Load())
+		}
+		return okReply(m)
+	}
+	d = newFakeDaemon(t, metrics, nil)
+	d.closeConns.Store(true)
+	cfg := groundTruthConfig{
+		AgentPID: os.Getpid(), MetricsAddr: d.URL(), DaemonSocket: live.path, Workers: 2, NumIPs: 1,
+		Duration: 150 * time.Millisecond, DialCap: 1 << 14, MaxEvents: 1 << 14, Comm: "gt-test", ClkTck: 100,
+		Out:       filepath.Join(t.TempDir(), "gt.json"),
+		censusFor: func(string) censusSource { return censusSource{} },
+	}
+	rep, err := runGroundTruth(context.Background(), cfg, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := d.newConns.Load() - atBefore.Load()
+	if want < 2 || rep.GroundTruth.BenchConnects != want {
+		t.Fatalf("K = %d, the daemon accepted %d connections after the session's first read", rep.GroundTruth.BenchConnects, want)
 	}
 }

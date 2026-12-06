@@ -93,7 +93,7 @@ func (l *fakeLoad) Snapshot() loadCounts {
 	if l.rate > 0 {
 		l.vsync()
 	}
-	return loadCounts{Attempts: l.attempts.Load(), Errors: l.errs.Load(), Preconnect: l.pre.Load()}
+	return loadCounts{Attempts: l.attempts.Load(), Errors: l.errs.Load(), Preconnect: l.pre.Load(), ConnectCalls: l.attempts.Load() - l.pre.Load()}
 }
 
 type fakeHandle struct {

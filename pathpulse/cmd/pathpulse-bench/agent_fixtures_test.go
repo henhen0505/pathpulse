@@ -50,7 +50,7 @@ func cleanGTCPU() *cpuArmGroundTruth {
 }
 
 func cleanGTLoss() *groundTruthResult {
-	return &groundTruthResult{Status: gtPass, InputsMissing: []string{}, Failures: []string{}, gtJoin: gtJoin{}, Completeness: gtCompleteness{Pass: true}}
+	return &groundTruthResult{Status: gtPass, InputsMissing: []string{}, Failures: []string{}, gtJoin: gtJoin{}}
 }
 
 // cleanAgentRecord is a complete record of a new-schema bracket that every

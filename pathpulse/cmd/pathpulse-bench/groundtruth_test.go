@@ -15,176 +15,577 @@ const (
 var (
 	gtLoop   = [4]byte{127, 0, 0, 1}
 	gtTarget = gtEndpoint{Addr: gtLoop, Port: 9000}
-	gtOther  = gtEndpoint{Addr: gtLoop, Port: 9001}
+	gtOther  = gtEndpoint{Addr: [4]byte{127, 0, 0, 2}, Port: 9000}
+	gtDaemon = gtEndpoint{Addr: gtLoop, Port: 7780}
+	// gtTIDs is the thread pool of the generator: a few goroutine threads, so
+	// events of different connects share a tid and only the start time tells
+	// them apart.
+	gtTIDs = [4]uint32{7, 8, 9, 10}
 )
 
-// gtFix builds a synthetic dial list and event stream.
+// gtFix builds a synthetic dial list and event stream in the shape the agent
+// emits: a started event has no source address (0.0.0.0:0) and its
+// observed_at_ns is the connect_start_ns every later event of the connect
+// carries, and an outcome or retransmit has the real source port.
 type gtFix struct {
+	t      *testing.T
 	dials  []dialRecord
 	events []gtEvent
 	strs   *gtStrings
+	// targets are the generator's destinations (gtTarget by default).
+	targets []gtEndpoint
+	// extraCalls are connect calls beyond one per recorded dial (failed dials
+	// and redials); dialErrors the dials Go reported as failed.
+	extraCalls, dialErrors uint64
+	daemon                 *gtEndpoint
+	benchConnects          uint64
 }
 
-func newGTFix() *gtFix { return &gtFix{strs: newGTStrings()} }
+func newGTFix(t *testing.T) *gtFix {
+	t.Helper()
+	return &gtFix{t: t, strs: newGTStrings(), targets: []gtEndpoint{gtTarget}}
+}
 
-// dial adds a successful dial from 127.0.0.1:port over [start, end] and returns its index.
+// dial adds a successful dial from 127.0.0.1:port over [start, end] to the first target.
 func (f *gtFix) dial(port uint16, start, end uint64) int {
-	f.dials = append(f.dials, dialRecord{StartNS: start, EndNS: end, Addr: gtLoop, Port: port})
+	return f.dialTo(port, start, end, 0)
+}
+
+func (f *gtFix) dialTo(port uint16, start, end uint64, dest uint16) int {
+	f.dials = append(f.dials, dialRecord{StartNS: start, EndNS: end, Addr: gtLoop, Port: port, Dest: dest})
 	return len(f.dials) - 1
 }
 
-// ev adds an event from 127.0.0.1:port to dst.
-func (f *gtFix) ev(kind uint8, comm, outcome string, tgid, tid uint32, port uint16, dst gtEndpoint, start uint64, old uint8) {
+// add appends an event. A started event must have no source: the fixtures
+// cannot encode a stream the agent never produces.
+func (f *gtFix) add(kind uint8, comm, outcome string, tgid, tid uint32, src, dst gtEndpoint, start uint64, old uint8) {
+	f.t.Helper()
+	if kind == gtKindStarted && src != (gtEndpoint{}) {
+		f.t.Fatalf("a started event has no source address, fixture gave %v", src)
+	}
+	if kind != gtKindStarted && src.Port == 0 && outcome != gtOutcomeSetupError {
+		f.t.Fatalf("an outcome or retransmit carries its real port, fixture gave %v", src)
+	}
 	f.events = append(f.events, gtEvent{
-		StartNS: start, TGID: tgid, TID: tid, Src: gtEndpoint{Addr: gtLoop, Port: port}, Dst: dst,
+		StartNS: start, TGID: tgid, TID: tid, Src: src, Dst: dst,
 		Comm: f.strs.id(comm), Outcome: f.strs.id(outcome), Kind: kind, OldState: old,
 	})
 }
 
+func from(port uint16) gtEndpoint { return gtEndpoint{Addr: gtLoop, Port: port} }
+
+func tidFor(port uint16) uint32 { return gtTIDs[int(port)%len(gtTIDs)] }
+
+// started adds the generator's started event for the connect that began at at.
+func (f *gtFix) started(tid uint32, at uint64, dst gtEndpoint) {
+	f.t.Helper()
+	f.add(gtKindStarted, gtTestComm, "", gtTestTGID, tid, gtEndpoint{}, dst, at, 0)
+}
+
+// outcome adds the generator's outcome for the connect that began at at.
+func (f *gtFix) outcome(name string, tid uint32, port uint16, dst gtEndpoint, at uint64) {
+	f.t.Helper()
+	old := uint8(tcpSynSentState)
+	if name == gtOutcomeSetupError {
+		old = 0
+	}
+	f.add(gtKindOutcome, gtTestComm, name, gtTestTGID, tid, from(port), dst, at, old)
+}
+
+func (f *gtFix) retransmit(tid uint32, port uint16, dst gtEndpoint, at uint64) {
+	f.t.Helper()
+	f.add(gtKindRetransmit, gtTestComm, "", gtTestTGID, tid, from(port), dst, at, 0)
+}
+
 // pair adds a started and an established outcome for a dial of the generator.
 func (f *gtFix) pair(port uint16, at uint64) {
-	f.ev(gtKindStarted, gtTestComm, "", gtTestTGID, 7, port, gtTarget, at, 0)
-	f.ev(gtKindOutcome, gtTestComm, gtOutcomeEstablished, gtTestTGID, 7, port, gtTarget, at, tcpSynSentState)
+	f.t.Helper()
+	tid := tidFor(port)
+	f.started(tid, at, gtTarget)
+	f.outcome(gtOutcomeEstablished, tid, port, gtTarget, at)
+}
+
+// okDial is a dial with its pair: the window brackets at.
+func (f *gtFix) okDial(port uint16, at uint64) {
+	f.t.Helper()
+	f.dial(port, at-5, at+20)
+	f.pair(port, at)
 }
 
 func (f *gtFix) input(checkable bool) gtJoinInput {
 	return gtJoinInput{
-		Dials: f.dials, Events: f.events, Strings: f.strs, Targets: []gtEndpoint{gtTarget},
+		Dials: f.dials, Events: f.events, Strings: f.strs, Targets: f.targets,
 		GenComm: gtTestComm, GenTGID: gtTestTGID, TGIDCheckable: checkable,
+		Daemon: f.daemon, ConnectCalls: uint64(len(f.dials)) + f.extraCalls, BenchConnects: f.benchConnects, DialErrors: f.dialErrors,
 	}
-}
-
-func okLossMetrics() (pre, post map[string]uint64) {
-	pre, post = map[string]uint64{}, map[string]uint64{}
-	for _, k := range gtLossKeys {
-		pre[k], post[k] = 10, 10
-	}
-	pre["go_live_subscriber_drops"], post["go_live_subscriber_drops"] = 0, 0
-	return pre, post
 }
 
 func (f *gtFix) run(initNS bool) gtRun {
-	pre, post := okLossMetrics()
+	pre, post := map[string]uint64{"go_live_subscriber_drops": 0}, map[string]uint64{"go_live_subscriber_drops": 0}
 	ns := pidNSCheck{Status: pidNSInit, Namespace: initPIDNamespace}
 	if !initNS {
 		ns = pidNSCheck{Status: pidNSNotInit, Namespace: "pid:[4026532221]"}
 	}
 	zero := int64(0)
-	u := int64(0)
 	return gtRun{
-		Dials: f.dials, DialCap: 100, Successes: uint64(len(f.dials)), Events: f.events, Strings: f.strs,
+		Dials: f.dials, DialCap: 100, ConnectCalls: uint64(len(f.dials)) + f.extraCalls, Successes: uint64(len(f.dials)),
+		DialErrors: f.dialErrors, Events: f.events, Strings: f.strs,
 		EventsTotal: uint64(len(f.events)), QuietReached: true, GenComm: gtTestComm, GenTGID: gtTestTGID,
-		PIDNS: ns, Targets: []gtEndpoint{gtTarget}, Drops: &zero, MetricsPre: pre, MetricsPost: post, DeltaU: &u, Drained: true,
+		PIDNS: ns, Targets: f.targets, Daemon: f.daemon, BenchConnects: f.benchConnects,
+		Drops: &zero, MetricsPre: pre, MetricsPost: post, Drained: true,
 	}
 }
 
-func TestJoinCleanRun(t *testing.T) {
-	f := newGTFix()
+func hasFailure(res groundTruthResult, name string) bool { return slices.Contains(res.Failures, name) }
+
+// A clean run has source-less started events, as the agent emits them: every
+// started event links to its outcome by (tid, connect start), and nothing is
+// misattributed.
+func TestJoinSourcelessStartedEvents(t *testing.T) {
+	f := newGTFix(t)
 	for i := uint16(0); i < 50; i++ {
-		at := 1000 + uint64(i)*100
-		f.dial(40000+i, at-5, at+20)
-		f.pair(40000+i, at)
+		f.okDial(40000+i, 1000+uint64(i)*100)
 	}
 	j := joinGroundTruth(f.input(true))
-	if j.Matched != 100 || j.StartedMatched != 50 || j.OutcomesMatched != 50 || j.EstablishedMatchedDial != 50 {
+	if j.StartedEvents != 50 || j.StartedLinked != 50 || j.StartedUnlinked != 0 || j.OutcomesUnlinked != 0 || j.NeitherEvent != 0 || j.EstablishedMatchedDial != 50 {
 		t.Fatalf("join = %+v", j)
 	}
-	if j.Misattributed != 0 || j.Misclassified != 0 || j.OneToOneViolations != 0 || j.EventsIgnored != 0 {
+	if j.Misattributed != 0 || j.Misclassified != 0 || j.OneToOneViolations != 0 || j.EventsIgnored != 0 || j.EstablishedNotFromSynSent != 0 {
 		t.Fatalf("clean run flagged: %+v", j)
-	}
-	if j.DialsWithoutStarted != 0 || j.DialsWithoutOutcome != 0 || j.EstablishedNotFromSynSent != 0 {
-		t.Fatalf("clean run has gaps: %+v", j)
 	}
 	res := evaluateGroundTruth(f.run(true))
 	if res.Status != gtPass || len(res.Failures) != 0 || len(res.InputsMissing) != 0 {
 		t.Fatalf("status %s failures %v missing %v", res.Status, res.Failures, res.InputsMissing)
 	}
+	if res.ConnectCalls != 50 || res.DialSuccesses != 50 || res.StartedLinked != 50 {
+		t.Fatalf("P, C and S should agree: %+v", res)
+	}
 }
 
 func TestJoinSourcePortReuse(t *testing.T) {
-	f := newGTFix()
-	// The same port, twice, in distinct windows: each event joins its own dial.
-	f.dial(41000, 100, 200)
-	f.dial(41000, 500, 600)
-	f.pair(41000, 150)
-	f.pair(41000, 550)
+	f := newGTFix(t)
+	// The same port, twice, in distinct windows: each outcome joins its own dial.
+	f.okDial(41000, 150)
+	f.okDial(41000, 550)
 	j := joinGroundTruth(f.input(true))
-	if j.Matched != 4 || j.EstablishedMatchedDial != 2 || j.OneToOneViolations != 0 || j.Misattributed != 0 {
+	if j.EstablishedMatchedDial != 2 || j.OneToOneViolations != 0 || j.Misattributed != 0 {
 		t.Fatalf("port reuse join = %+v", j)
 	}
-	if j.DialsWithoutStarted != 0 || j.DialsWithoutOutcome != 0 {
-		t.Fatalf("a reused port's dial lost its events: %+v", j)
-	}
 
-	// An event between the windows has no containing dial. It looks like the
-	// generator's, so it is misattributed.
+	// An established outcome between the windows has no containing dial.
 	f.pair(41000, 350)
 	j = joinGroundTruth(f.input(true))
-	if j.Misattributed != 2 || j.MisattributedByReason["no_containing_dial"] != 2 {
+	if j.Misattributed != 1 || j.MisattributedByReason["no_containing_dial"] != 1 {
 		t.Fatalf("an event between the windows: %+v", j)
 	}
-	if len(j.MisattributedExamples) != 2 || j.MisattributedExamples[0].StartNS != 350 {
+	if len(j.MisattributedExamples) != 1 || j.MisattributedExamples[0].StartNS != 350 {
 		t.Fatalf("examples = %+v", j.MisattributedExamples)
 	}
 }
 
 func TestJoinIgnoresUnrelatedTraffic(t *testing.T) {
-	f := newGTFix()
-	f.dial(42000, 100, 200)
-	f.pair(42000, 150)
+	f := newGTFix(t)
+	f.okDial(42000, 150)
 	// Another process, another port, another destination: not the generator's.
-	f.ev(gtKindStarted, "curl", "", 11, 11, 55555, gtEndpoint{Addr: [4]byte{10, 1, 1, 1}, Port: 443}, 160, 0)
+	f.add(gtKindStarted, "curl", "", 11, 11, gtEndpoint{}, gtEndpoint{Addr: [4]byte{10, 1, 1, 1}, Port: 443}, 160, 0)
+	f.add(gtKindOutcome, "curl", gtOutcomeEstablished, 11, 11, from(55555), gtEndpoint{Addr: [4]byte{10, 1, 1, 1}, Port: 443}, 160, tcpSynSentState)
 	j := joinGroundTruth(f.input(true))
-	if j.EventsIgnored != 1 || j.Misattributed != 0 {
-		t.Fatalf("unrelated event: %+v", j)
+	if j.EventsIgnored != 2 || j.Misattributed != 0 || j.ForeignTraffic != 0 {
+		t.Fatalf("unrelated events: %+v", j)
 	}
 }
 
-func TestJoinForeignIdentityOnGeneratorPort(t *testing.T) {
-	cases := []struct {
-		name   string
-		comm   string
-		tgid   uint32
-		dst    gtEndpoint
-		reason string
-	}{
-		{"another comm", "nginx", gtTestTGID, gtTarget, "comm"},
-		{"another tgid", gtTestComm, 999, gtTarget, "tgid"},
-		{"another destination", gtTestComm, gtTestTGID, gtOther, "destination"},
+// A dial that timed out: the kernel gave up after its SYN retransmits, so there
+// is a started event, an unknown_canceled outcome with the real port and a linked
+// retransmit, and no dial record. It is a failure after connect returned.
+func TestJoinTimedOutDial(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(40100, 1000)
+	f.started(7, 2000, gtTarget)
+	f.retransmit(7, 40101, gtTarget, 2000)
+	f.outcome(gtOutcomeUnknownCanceled, 7, 40101, gtTarget, 2000)
+	f.extraCalls, f.dialErrors = 1, 1
+	j := joinGroundTruth(f.input(true))
+	if j.PostConnectFailures != 1 || j.RetransmitsLinked != 1 || j.Misclassified != 0 || j.Misattributed != 0 {
+		t.Fatalf("join = %+v", j)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newGTFix()
-			f.dial(43000, 100, 200)
-			f.ev(gtKindStarted, tc.comm, "", tc.tgid, 7, 43000, tc.dst, 150, 0)
-			f.ev(gtKindOutcome, tc.comm, gtOutcomeEstablished, tc.tgid, 7, 43000, tc.dst, 150, tcpSynSentState)
-			j := joinGroundTruth(f.input(true))
-			if j.Misattributed != 2 || j.MisattributedByReason[tc.reason] != 2 {
-				t.Fatalf("join = %+v", j)
-			}
-			res := evaluateGroundTruth(f.run(true))
-			if res.Status != gtFail || !slices.Contains(res.Failures, gtFailMisattribution) {
-				t.Fatalf("status %s failures %v", res.Status, res.Failures)
-			}
-		})
+	if j.StartedLinked != 2 || j.StartedUnlinked != 0 || j.OutcomesUnlinked != 0 || j.NeitherEvent != 0 {
+		t.Fatalf("every connect should be accounted for: %+v", j)
+	}
+	if res := evaluateGroundTruth(f.run(true)); res.Status != gtPass {
+		t.Fatalf("status %s failures %v missing %v", res.Status, res.Failures, res.InputsMissing)
+	}
+}
+
+func TestJoinRefusedDial(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(40200, 1000)
+	f.started(8, 2000, gtTarget)
+	f.outcome(gtOutcomeCloseError, 8, 40201, gtTarget, 2000)
+	f.extraCalls, f.dialErrors = 1, 1
+	j := joinGroundTruth(f.input(true))
+	if j.PostConnectFailures != 1 || j.Misclassified != 0 || j.Misattributed != 0 {
+		t.Fatalf("join = %+v", j)
+	}
+	if res := evaluateGroundTruth(f.run(true)); res.Status != gtPass {
+		t.Fatalf("status %s failures %v missing %v", res.Status, res.Failures, res.InputsMissing)
+	}
+}
+
+// A failed-looking outcome that source-joins a successful dial is the agent
+// reporting a connect Go saw succeed as failed.
+func TestJoinCloseErrorOnSuccessfulDial(t *testing.T) {
+	f := newGTFix(t)
+	f.dial(40300, 995, 1020)
+	f.started(tidFor(40300), 1000, gtTarget)
+	f.outcome(gtOutcomeCloseError, tidFor(40300), 40300, gtTarget, 1000)
+	j := joinGroundTruth(f.input(true))
+	if j.Misclassified != 1 || j.MisclassifiedByOutcome[gtOutcomeCloseError] != 1 || j.PostConnectFailures != 0 {
+		t.Fatalf("join = %+v", j)
+	}
+	if len(j.MisclassifiedExamples) != 1 || j.MisclassifiedExamples[0].Reason != "outcome_close_error_on_successful_dial" {
+		t.Fatalf("examples = %+v", j.MisclassifiedExamples)
+	}
+	if res := evaluateGroundTruth(f.run(true)); res.Status != gtFail || !hasFailure(res, gtFailMisclass) {
+		t.Fatalf("status %s failures %v", res.Status, res.Failures)
+	}
+}
+
+func TestJoinUnmatchedEstablished(t *testing.T) {
+	build := func() *gtFix {
+		f := newGTFix(t)
+		f.okDial(40400, 1000)
+		// An established outcome on a port no dial used: a second connect call.
+		f.pair(40401, 2000)
+		f.extraCalls = 1
+		return f
+	}
+
+	// With dial records dropped the outcome may belong to one: inputs missing.
+	f := build()
+	r := f.run(true)
+	r.Unrecorded, r.Successes = 1, r.Successes+1
+	res := evaluateGroundTruth(r)
+	if res.Status != gtInputsMissing || res.UnmatchedEstablished != 1 || res.Misattributed != 0 || !slices.Contains(res.InputsMissing, gtMissDialTruncated) {
+		t.Fatalf("status %s unmatched %d misattributed %d missing %v", res.Status, res.UnmatchedEstablished, res.Misattributed, res.InputsMissing)
+	}
+
+	// With every dial recorded it is on no dial of the generator's.
+	res = evaluateGroundTruth(build().run(true))
+	if res.Status != gtFail || res.MisattributedByReason["no_containing_dial"] != 1 || !hasFailure(res, gtFailMisattribution) {
+		t.Fatalf("status %s by reason %v", res.Status, res.MisattributedByReason)
+	}
+}
+
+// Go redials a connect that failed at once (a setup_error from 127.0.0.1:0): one
+// more connect call than dials, no dial error.
+func TestJoinRedial(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(40500, 1000)
+	f.started(9, 1500, gtTarget)
+	f.outcome(gtOutcomeSetupError, 9, 0, gtTarget, 1500)
+	f.extraCalls = 1
+	j := joinGroundTruth(f.input(true))
+	if j.SetupErrors != 1 || j.Misattributed != 0 || j.Misclassified != 0 {
+		t.Fatalf("join = %+v", j)
+	}
+	if res := evaluateGroundTruth(f.run(true)); res.Status != gtPass {
+		t.Fatalf("status %s failures %v missing %v", res.Status, res.Failures, res.InputsMissing)
+	}
+}
+
+func TestJoinFailedAttemptOvercount(t *testing.T) {
+	// Two dials, one fully lost and one phantom failure: C - S is 0 but a
+	// setup_error with its started event was seen.
+	f := newGTFix(t)
+	f.okDial(40600, 1000)
+	f.dial(40601, 2000, 2025)
+	f.started(9, 1500, gtTarget)
+	f.outcome(gtOutcomeSetupError, 9, 0, gtTarget, 1500)
+	res := evaluateGroundTruth(f.run(true))
+	if res.Status != gtFail || !hasFailure(res, gtFailFailedAttemptOvercount) || hasFailure(res, gtFailAttemptOvercount) {
+		t.Fatalf("status %s failures %v neither %d", res.Status, res.Failures, res.NeitherEvent)
+	}
+}
+
+// The pre-fix agent reported a started event's identity on a later outcome of
+// the same thread: the outcome carries an older connect start on a new dial's
+// port. It joins no dial, shares its started event with the older outcome, and
+// leaves the new started event without one.
+func TestJoinPreFixShape(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(41000, 150)
+	f.dial(41001, 545, 570)
+	f.started(tidFor(41000), 550, gtTarget)
+	// An older started event's (tid, start) on the new dial's port.
+	f.outcome(gtOutcomeEstablished, tidFor(41000), 41001, gtTarget, 150)
+	j := joinGroundTruth(f.input(true))
+	if j.MisattributedByReason["no_containing_dial"] != 1 || j.OneToOneByReason["started_has_several_outcomes"] != 1 {
+		t.Fatalf("join = %+v", j)
+	}
+	if j.StartedUnlinked != 1 {
+		t.Fatalf("the new started event should have no outcome: %+v", j)
+	}
+	if res := evaluateGroundTruth(f.run(true)); res.Status != gtFail || !hasFailure(res, gtFailMisattribution) || !hasFailure(res, gtFailOneToOne) {
+		t.Fatalf("status %s failures %v", res.Status, res.Failures)
+	}
+}
+
+func TestJoinStartedKeyDuplicate(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(41100, 150)
+	f.started(tidFor(41100), 150, gtTarget)
+	j := joinGroundTruth(f.input(true))
+	if j.OneToOneByReason["started_key_duplicate"] != 1 || j.StartedEvents != 2 {
+		t.Fatalf("join = %+v", j)
+	}
+	if res := evaluateGroundTruth(f.run(true)); res.Status != gtFail || !hasFailure(res, gtFailOneToOne) {
+		t.Fatalf("status %s failures %v", res.Status, res.Failures)
+	}
+}
+
+func TestJoinStartedOutcomeDisagree(t *testing.T) {
+	f := newGTFix(t)
+	f.targets = []gtEndpoint{gtTarget, gtOther}
+	f.dialTo(41200, 145, 170, 1)
+	f.started(7, 150, gtTarget)
+	f.outcome(gtOutcomeEstablished, 7, 41200, gtOther, 150)
+	j := joinGroundTruth(f.input(true))
+	if j.MisattributedByReason["started_outcome_disagree"] != 1 || j.Misattributed != 1 {
+		t.Fatalf("join = %+v", j)
+	}
+}
+
+func TestJoinForeignIdentity(t *testing.T) {
+	t.Run("foreign started event to a target", func(t *testing.T) {
+		f := newGTFix(t)
+		f.okDial(41300, 150)
+		f.add(gtKindStarted, "nginx", "", 99, 5, gtEndpoint{}, gtTarget, 300, 0)
+		res := evaluateGroundTruth(f.run(true))
+		if res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissForeignTraffic) || res.Misattributed != 0 {
+			t.Fatalf("status %s missing %v misattributed %d", res.Status, res.InputsMissing, res.Misattributed)
+		}
+	})
+	t.Run("foreign outcome that joins a dial", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			comm   string
+			tgid   uint32
+			reason string
+		}{{"another comm", "nginx", gtTestTGID, "comm"}, {"another tgid", gtTestComm, 999, "tgid"}} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newGTFix(t)
+				f.dial(41301, 100, 200)
+				f.add(gtKindOutcome, tc.comm, gtOutcomeEstablished, tc.tgid, 7, from(41301), gtTarget, 150, tcpSynSentState)
+				res := evaluateGroundTruth(f.run(true))
+				if res.Status != gtFail || res.MisattributedByReason[tc.reason] != 1 || slices.Contains(res.InputsMissing, gtMissForeignTraffic) {
+					t.Fatalf("status %s by reason %v missing %v", res.Status, res.MisattributedByReason, res.InputsMissing)
+				}
+			})
+		}
+	})
+	t.Run("foreign outcome that joins nothing", func(t *testing.T) {
+		f := newGTFix(t)
+		f.okDial(41302, 150)
+		f.add(gtKindOutcome, "nginx", gtOutcomeEstablished, 99, 5, from(41399), gtTarget, 150, tcpSynSentState)
+		res := evaluateGroundTruth(f.run(true))
+		if res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissForeignTraffic) || res.Misattributed != 0 {
+			t.Fatalf("status %s missing %v misattributed %d", res.Status, res.InputsMissing, res.Misattributed)
+		}
+	})
+	t.Run("generator event to another destination", func(t *testing.T) {
+		f := newGTFix(t)
+		f.okDial(41303, 150)
+		f.started(7, 400, gtOther)
+		f.outcome(gtOutcomeEstablished, 7, 41390, gtOther, 400)
+		j := joinGroundTruth(f.input(true))
+		if j.MisattributedByReason["started_unexpected_destination"] != 1 || j.MisattributedByReason["outcome_unexpected_destination"] != 1 {
+			t.Fatalf("join = %+v", j.MisattributedByReason)
+		}
+	})
+}
+
+func TestJoinRetransmits(t *testing.T) {
+	f := newGTFix(t)
+	f.targets = []gtEndpoint{gtTarget, gtOther}
+	f.okDial(41400, 150)
+	f.retransmit(tidFor(41400), 41400, gtTarget, 150)
+	j := joinGroundTruth(f.input(true))
+	if j.RetransmitsLinked != 1 || j.Misattributed != 0 {
+		t.Fatalf("a linked retransmit: %+v", j)
+	}
+
+	// A retransmit that agrees with no started event in destination.
+	f.retransmit(tidFor(41400), 41400, gtOther, 150)
+	j = joinGroundTruth(f.input(true))
+	if j.MisattributedByReason["retransmit_disagrees_with_started"] != 1 {
+		t.Fatalf("a disagreeing retransmit: %+v", j.MisattributedByReason)
+	}
+
+	// A generator retransmit with no started event is counted, not a failure.
+	f = newGTFix(t)
+	f.okDial(41401, 150)
+	f.retransmit(7, 41499, gtTarget, 999)
+	res := evaluateGroundTruth(f.run(true))
+	if res.RetransmitsUnlinked != 1 || res.Status != gtPass {
+		t.Fatalf("status %s unlinked %d failures %v", res.Status, res.RetransmitsUnlinked, res.Failures)
+	}
+}
+
+func TestJoinDaemonEndpoint(t *testing.T) {
+	build := func(k uint64) *gtFix {
+		f := newGTFix(t)
+		f.okDial(41500, 150)
+		f.daemon, f.benchConnects = &gtDaemon, k
+		// The bench's own poll of the daemon: the generator's identity, its comm
+		// and tgid, to the daemon's HTTP port.
+		f.started(7, 300, gtDaemon)
+		f.outcome(gtOutcomeEstablished, 7, 52000, gtDaemon, 300)
+		return f
+	}
+	t.Run("excluded within K", func(t *testing.T) {
+		res := evaluateGroundTruth(build(1).run(true))
+		if res.Status != gtPass || res.ExcludedStarted != 1 || res.ExcludedOutcomes != 1 || res.StartedEvents != 1 {
+			t.Fatalf("status %s failures %v excluded %d/%d started %d", res.Status, res.Failures, res.ExcludedStarted, res.ExcludedOutcomes, res.StartedEvents)
+		}
+		if res.DaemonEndpoint != gtDaemon.String() || res.BenchConnects != 1 {
+			t.Fatalf("endpoint %q K %d", res.DaemonEndpoint, res.BenchConnects)
+		}
+	})
+	t.Run("K too small", func(t *testing.T) {
+		res := evaluateGroundTruth(build(0).run(true))
+		if res.Status != gtFail || res.MisattributedByReason["daemon_endpoint_overcount"] != 1 || !hasFailure(res, gtFailMisattribution) {
+			t.Fatalf("status %s by reason %v", res.Status, res.MisattributedByReason)
+		}
+	})
+	t.Run("one HTTP dial with two connect calls", func(t *testing.T) {
+		// Go redialed: two Control calls, so K is 2, and the agent saw two
+		// started events and two outcomes (a setup_error, then the success).
+		f := newGTFix(t)
+		f.okDial(41501, 150)
+		f.daemon, f.benchConnects = &gtDaemon, 2
+		f.started(7, 300, gtDaemon)
+		f.outcome(gtOutcomeSetupError, 7, 0, gtDaemon, 300)
+		f.started(7, 310, gtDaemon)
+		f.outcome(gtOutcomeEstablished, 7, 52001, gtDaemon, 310)
+		res := evaluateGroundTruth(f.run(true))
+		if res.Status != gtPass || res.ExcludedStarted != 2 || res.ExcludedOutcomes != 2 {
+			t.Fatalf("status %s failures %v excluded %d/%d", res.Status, res.Failures, res.ExcludedStarted, res.ExcludedOutcomes)
+		}
+	})
+	t.Run("a foreign identity at the endpoint is ignored", func(t *testing.T) {
+		f := build(1)
+		f.add(gtKindStarted, "curl", "", 12, 12, gtEndpoint{}, gtDaemon, 400, 0)
+		f.add(gtKindOutcome, "curl", gtOutcomeEstablished, 12, 12, from(52002), gtDaemon, 400, tcpSynSentState)
+		res := evaluateGroundTruth(f.run(true))
+		if res.Status != gtPass || res.EventsIgnored != 2 || res.ExcludedStarted != 1 {
+			t.Fatalf("status %s failures %v ignored %d excluded %d", res.Status, res.Failures, res.EventsIgnored, res.ExcludedStarted)
+		}
+	})
+}
+
+// With several target addresses a source port is shared between dials to
+// different ones, and the destination tells the dials apart.
+func TestJoinNumIPs(t *testing.T) {
+	f := newGTFix(t)
+	f.targets = []gtEndpoint{gtTarget, gtOther}
+	f.dialTo(43000, 100, 300, 0)
+	f.dialTo(43000, 200, 400, 1)
+	f.started(7, 250, gtTarget)
+	f.outcome(gtOutcomeEstablished, 7, 43000, gtTarget, 250)
+	f.started(8, 260, gtOther)
+	f.outcome(gtOutcomeEstablished, 8, 43000, gtOther, 260)
+	j := joinGroundTruth(f.input(true))
+	if j.EstablishedMatchedDial != 2 || j.OneToOneViolations != 0 || j.Misattributed != 0 {
+		t.Fatalf("overlapping dials to different destinations: %+v", j)
+	}
+
+	// A failed attempt to .2 on the port of a successful dial to .1 is not that dial's.
+	f = newGTFix(t)
+	f.targets = []gtEndpoint{gtTarget, gtOther}
+	f.dialTo(43001, 100, 200, 0)
+	f.started(7, 150, gtTarget)
+	f.outcome(gtOutcomeEstablished, 7, 43001, gtTarget, 150)
+	f.started(8, 150, gtOther)
+	f.outcome(gtOutcomeCloseError, 8, 43001, gtOther, 150)
+	f.extraCalls, f.dialErrors = 1, 1
+	j = joinGroundTruth(f.input(true))
+	if j.PostConnectFailures != 1 || j.Misclassified != 0 || j.Misattributed != 0 {
+		t.Fatalf("a failed attempt on a reused port: %+v", j)
+	}
+}
+
+func TestJoinInternalInconsistencyIsMisclassified(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(44000, 150)
+	f.started(7, 300, gtTarget)
+	f.outcome("internal_inconsistency", 7, 44001, gtTarget, 300)
+	res := evaluateGroundTruth(f.run(true))
+	if res.Status != gtFail || !hasFailure(res, gtFailMisclass) || res.MisclassifiedByOutcome["internal_inconsistency"] != 1 {
+		t.Fatalf("status %s failures %v", res.Status, res.Failures)
+	}
+}
+
+// The kernel can establish a dial that Go reported as failed (a timeout racing
+// the handshake): an established outcome with no dial, and a dial error. It is
+// its own failure, not misattribution.
+func TestJoinEstablishedAfterDialError(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(44100, 150)
+	f.pair(44101, 300)
+	f.extraCalls, f.dialErrors = 1, 1
+	res := evaluateGroundTruth(f.run(true))
+	if res.Status != gtFail || res.EstablishedAfterDialError != 1 || !hasFailure(res, gtFailEstablishedAfterDialError) {
+		t.Fatalf("status %s failures %v", res.Status, res.Failures)
+	}
+	if res.Misattributed != 0 || hasFailure(res, gtFailMisattribution) {
+		t.Fatalf("labelled as misattribution: %v", res.MisattributedByReason)
+	}
+	// Without a dial error Go reported, the same outcome is on no dial.
+	f.dialErrors = 0
+	if res := evaluateGroundTruth(f.run(true)); res.EstablishedAfterDialError != 0 || res.MisattributedByReason["no_containing_dial"] != 1 {
+		t.Fatalf("no dial error: %+v", res.MisattributedByReason)
+	}
+}
+
+func TestEvaluateNoLoadAndUnknownKind(t *testing.T) {
+	f := newGTFix(t)
+	res := evaluateGroundTruth(f.run(true))
+	if res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissNoLoad) {
+		t.Fatalf("no dials: status %s missing %v", res.Status, res.InputsMissing)
+	}
+	// Dial calls without a success are no load either.
+	r := f.run(true)
+	r.ConnectCalls = 5
+	if res := evaluateGroundTruth(r); !slices.Contains(res.InputsMissing, gtMissNoLoad) {
+		t.Fatalf("no successes: missing %v", res.InputsMissing)
+	}
+
+	f = newGTFix(t)
+	f.okDial(44200, 150)
+	f.events = append(f.events, gtEvent{Kind: 9, Comm: f.strs.id(gtTestComm), Dst: gtTarget})
+	res = evaluateGroundTruth(f.run(true))
+	if res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissUnknownKind) || res.EventsUnknownKind != 1 {
+		t.Fatalf("unknown kind: status %s missing %v", res.Status, res.InputsMissing)
 	}
 }
 
 // Without a usable tgid the tgid is not compared, the result says why, and
 // the event-against-event cross-check still sees the odd one out.
 func TestJoinPIDNamespaceNotInit(t *testing.T) {
-	f := newGTFix()
+	f := newGTFix(t)
 	for i := uint16(0); i < 4; i++ {
 		at := 1000 + uint64(i)*100
-		f.dial(44000+i, at-5, at+20)
+		port := 45000 + i
+		f.dial(port, at-5, at+20)
 		// The bench's pid (4242) is not the kernel's tgid here: every event says 777.
-		f.ev(gtKindStarted, gtTestComm, "", 777, 7, 44000+i, gtTarget, at, 0)
-		f.ev(gtKindOutcome, gtTestComm, gtOutcomeEstablished, 777, 7, 44000+i, gtTarget, at, tcpSynSentState)
+		f.add(gtKindStarted, gtTestComm, "", 777, tidFor(port), gtEndpoint{}, gtTarget, at, 0)
+		f.add(gtKindOutcome, gtTestComm, gtOutcomeEstablished, 777, tidFor(port), from(port), gtTarget, at, tcpSynSentState)
 	}
-	// One event on a generator port under a third tgid.
-	f.dial(44100, 5000, 5100)
-	f.ev(gtKindStarted, gtTestComm, "", 888, 9, 44100, gtTarget, 5050, 0)
-	f.ev(gtKindOutcome, gtTestComm, gtOutcomeEstablished, 888, 9, 44100, gtTarget, 5050, tcpSynSentState)
+	// One connect under a third tgid.
+	f.dial(45100, 5000, 5100)
+	f.add(gtKindStarted, gtTestComm, "", 888, 9, gtEndpoint{}, gtTarget, 5050, 0)
+	f.add(gtKindOutcome, gtTestComm, gtOutcomeEstablished, 888, 9, from(45100), gtTarget, 5050, tcpSynSentState)
 
 	res := evaluateGroundTruth(f.run(false))
 	if res.TGIDChecked || res.GeneratorTGID != 0 {
@@ -203,75 +604,44 @@ func TestJoinPIDNamespaceNotInit(t *testing.T) {
 
 func TestJoinOneToOne(t *testing.T) {
 	t.Run("several outcomes on one dial", func(t *testing.T) {
-		f := newGTFix()
-		f.dial(45000, 100, 200)
-		f.pair(45000, 150)
-		f.ev(gtKindOutcome, gtTestComm, gtOutcomeEstablished, gtTestTGID, 7, 45000, gtTarget, 150, tcpSynSentState)
+		f := newGTFix(t)
+		f.okDial(46000, 150)
+		f.started(tidFor(46000), 155, gtTarget)
+		f.outcome(gtOutcomeEstablished, tidFor(46000), 46000, gtTarget, 155)
 		j := joinGroundTruth(f.input(true))
 		if j.OneToOneByReason["dial_has_several_outcomes"] != 1 {
-			t.Fatalf("join = %+v", j)
+			t.Fatalf("join = %+v", j.OneToOneByReason)
 		}
-		if res := evaluateGroundTruth(f.run(true)); res.Status != gtFail || !slices.Contains(res.Failures, gtFailOneToOne) {
+		if res := evaluateGroundTruth(f.run(true)); res.Status != gtFail || !hasFailure(res, gtFailOneToOne) {
 			t.Fatalf("status %s failures %v", res.Status, res.Failures)
 		}
 	})
-	t.Run("several started on one dial", func(t *testing.T) {
-		f := newGTFix()
-		f.dial(45001, 100, 200)
-		f.pair(45001, 150)
-		f.ev(gtKindStarted, gtTestComm, "", gtTestTGID, 7, 45001, gtTarget, 150, 0)
+	t.Run("several outcomes on one started event", func(t *testing.T) {
+		f := newGTFix(t)
+		f.okDial(46001, 150)
+		f.outcome(gtOutcomeEstablished, tidFor(46001), 46001, gtTarget, 150)
 		j := joinGroundTruth(f.input(true))
-		if j.OneToOneByReason["dial_has_several_started"] != 1 {
-			t.Fatalf("join = %+v", j)
+		if j.OneToOneByReason["started_has_several_outcomes"] != 1 {
+			t.Fatalf("join = %+v", j.OneToOneByReason)
 		}
 	})
 	t.Run("one event in two dials", func(t *testing.T) {
-		f := newGTFix()
-		f.dial(45002, 100, 300)
-		f.dial(45002, 200, 400) // overlapping windows on one port
-		f.pair(45002, 250)
+		f := newGTFix(t)
+		f.dial(46002, 100, 300)
+		f.dial(46002, 200, 400) // overlapping windows on one port, one destination
+		f.pair(46002, 250)
 		j := joinGroundTruth(f.input(true))
-		if j.OneToOneByReason["event_matches_several_dials"] != 2 || j.Matched != 0 {
+		if j.OneToOneByReason["event_matches_several_dials"] != 1 || j.EstablishedMatchedDial != 0 {
 			t.Fatalf("join = %+v", j)
 		}
 	})
-	t.Run("started and outcome disagree", func(t *testing.T) {
-		f := newGTFix()
-		f.dial(45003, 100, 200)
-		f.ev(gtKindStarted, gtTestComm, "", gtTestTGID, 7, 45003, gtTarget, 150, 0)
-		f.ev(gtKindOutcome, gtTestComm, gtOutcomeEstablished, gtTestTGID, 8, 45003, gtTarget, 150, tcpSynSentState)
-		j := joinGroundTruth(f.input(true))
-		if j.OneToOneByReason["started_and_outcome_disagree"] != 1 {
-			t.Fatalf("join = %+v", j)
-		}
-	})
-}
-
-func TestJoinMisclassified(t *testing.T) {
-	f := newGTFix()
-	f.dial(46000, 100, 200)
-	f.dial(46001, 100, 200)
-	f.pair(46000, 150)
-	f.ev(gtKindStarted, gtTestComm, "", gtTestTGID, 7, 46001, gtTarget, 150, 0)
-	f.ev(gtKindOutcome, gtTestComm, "setup_error", gtTestTGID, 7, 46001, gtTarget, 150, 0)
-	j := joinGroundTruth(f.input(true))
-	if j.Misclassified != 1 || j.MisclassifiedByOutcome["setup_error"] != 1 || j.EstablishedMatchedDial != 1 {
-		t.Fatalf("join = %+v", j)
-	}
-	res := evaluateGroundTruth(f.run(true))
-	if res.Status != gtFail || !slices.Contains(res.Failures, gtFailMisclass) {
-		t.Fatalf("status %s failures %v", res.Status, res.Failures)
-	}
-	if len(res.MisclassifiedExamples) != 1 || res.MisclassifiedExamples[0].Outcome != "setup_error" {
-		t.Fatalf("examples = %+v", res.MisclassifiedExamples)
-	}
 }
 
 func TestExamplesAreCapped(t *testing.T) {
-	f := newGTFix()
+	f := newGTFix(t)
 	for i := uint16(0); i < 40; i++ {
 		f.dial(47000+i, 100, 200)
-		f.ev(gtKindOutcome, "nginx", gtOutcomeEstablished, gtTestTGID, 7, 47000+i, gtTarget, 150, tcpSynSentState)
+		f.add(gtKindOutcome, "nginx", gtOutcomeEstablished, gtTestTGID, 7, from(47000+i), gtTarget, 150, tcpSynSentState)
 	}
 	j := joinGroundTruth(f.input(true))
 	if j.Misattributed != 40 || len(j.MisattributedExamples) != gtExampleCap {
@@ -279,125 +649,9 @@ func TestExamplesAreCapped(t *testing.T) {
 	}
 }
 
-func TestCompleteness(t *testing.T) {
-	build := func(dials, lost int) *gtFix {
-		f := newGTFix()
-		for i := 0; i < dials; i++ {
-			port := uint16(30000 + i)
-			f.dial(port, 100, 200)
-			f.ev(gtKindStarted, gtTestComm, "", gtTestTGID, 7, port, gtTarget, 150, 0)
-			if i >= lost {
-				f.ev(gtKindOutcome, gtTestComm, gtOutcomeEstablished, gtTestTGID, 7, port, gtTarget, 150, tcpSynSentState)
-			}
-		}
-		return f
-	}
-	t.Run("every outcome present", func(t *testing.T) {
-		res := evaluateGroundTruth(build(20, 0).run(true))
-		if res.Status != gtPass || res.Completeness.Shortfall != 0 {
-			t.Fatalf("status %s shortfall %d", res.Status, res.Completeness.Shortfall)
-		}
-	})
-	t.Run("loss with no counted loss fails", func(t *testing.T) {
-		res := evaluateGroundTruth(build(20, 3).run(true))
-		if res.Status != gtFail || !slices.Contains(res.Failures, gtFailCompleteness) {
-			t.Fatalf("status %s failures %v", res.Status, res.Failures)
-		}
-		if c := res.Completeness; c.Shortfall != 3 || c.CountedLosses != 0 || c.Pass {
-			t.Fatalf("completeness = %+v", c)
-		}
-	})
-	t.Run("counted losses cover the shortfall", func(t *testing.T) {
-		r := build(20, 3).run(true)
-		r.MetricsPost["bpf_outcome_dropped"] += 2
-		r.MetricsPost["bpf_stale_outcome_lost"] += 1
-		res := evaluateGroundTruth(r)
-		if res.Status != gtPass || res.Completeness.CountedLosses != 3 {
-			t.Fatalf("status %s completeness %+v", res.Status, res.Completeness)
-		}
-	})
-	t.Run("counted losses one short fail", func(t *testing.T) {
-		r := build(20, 3).run(true)
-		r.MetricsPost["bpf_outcome_dropped"] += 2
-		if res := evaluateGroundTruth(r); res.Status != gtFail {
-			t.Fatalf("status %s", res.Status)
-		}
-	})
-	t.Run("census U counts as a loss", func(t *testing.T) {
-		r := build(20, 3).run(true)
-		u := int64(3)
-		r.DeltaU = &u
-		if res := evaluateGroundTruth(r); res.Status != gtPass {
-			t.Fatalf("status %s", res.Status)
-		}
-	})
-}
-
-// The pre-fix agent lost 680 and 548 outcomes at closed load and counted none
-// of them, and its metrics lack the stale_outcome_lost and insert_fail_e2big
-// terms. This is the synthetic stream of such a run: the checker must fail it
-// on completeness, in the diagnostic mode that tolerates the absent terms and
-// in the strict one.
-func TestPreFixLikeStreamFailsCompleteness(t *testing.T) {
-	for _, lost := range []int{680, 548} {
-		f := newGTFix()
-		const dials = 5000
-		for i := 0; i < dials; i++ {
-			port := uint16(20000 + i%30000)
-			at := 1000 + uint64(i)*1000
-			f.dial(port, at-100, at+400)
-			f.ev(gtKindStarted, gtTestComm, "", gtTestTGID, 7, port, gtTarget, at, 0)
-			if i >= lost {
-				f.ev(gtKindOutcome, gtTestComm, gtOutcomeEstablished, gtTestTGID, 7, port, gtTarget, at, tcpSynSentState)
-			}
-		}
-		for _, allow := range []bool{true, false} {
-			r := f.run(true)
-			r.DeltaU = nil // the pre-fix agent has no census
-			r.AllowMissingLoss = allow
-			r.Diagnostic = allow
-			delete(r.MetricsPre, "bpf_stale_outcome_lost")
-			delete(r.MetricsPost, "bpf_stale_outcome_lost")
-			delete(r.MetricsPre, "bpf_insert_fail_e2big")
-			delete(r.MetricsPost, "bpf_insert_fail_e2big")
-			res := evaluateGroundTruth(r)
-			if res.Status != gtFail || !slices.Contains(res.Failures, gtFailCompleteness) {
-				t.Fatalf("lost %d allow %v: status %s failures %v", lost, allow, res.Status, res.Failures)
-			}
-			c := res.Completeness
-			if c.Shortfall != int64(lost) || c.CountedLosses != 0 || c.Pass {
-				t.Fatalf("lost %d: completeness = %+v", lost, c)
-			}
-			if got := c.Losses.Missing; !slices.Contains(got, "bpf_stale_outcome_lost") || !slices.Contains(got, termU) {
-				t.Fatalf("missing terms = %v", got)
-			}
-			if res.Diagnostic != allow {
-				t.Fatalf("diagnostic = %v", res.Diagnostic)
-			}
-		}
-	}
-}
-
-func TestMissingLossTermsAreInputsMissingOutsideDiagnostic(t *testing.T) {
-	f := newGTFix()
-	f.dial(31000, 100, 200)
-	f.pair(31000, 150)
-	r := f.run(true)
-	delete(r.MetricsPost, "bpf_stale_outcome_lost")
-	res := evaluateGroundTruth(r)
-	if res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissLossTerms) {
-		t.Fatalf("strict: status %s missing %v", res.Status, res.InputsMissing)
-	}
-	r.AllowMissingLoss = true
-	if res := evaluateGroundTruth(r); res.Status != gtPass {
-		t.Fatalf("diagnostic: status %s missing %v", res.Status, res.InputsMissing)
-	}
-}
-
 func TestSubscriberDrops(t *testing.T) {
-	f := newGTFix()
-	f.dial(32000, 100, 200)
-	f.pair(32000, 150)
+	f := newGTFix(t)
+	f.okDial(32000, 150)
 	r := f.run(true)
 	drops := int64(3)
 	r.Drops = &drops
@@ -408,69 +662,43 @@ func TestSubscriberDrops(t *testing.T) {
 	if res := evaluateGroundTruth(r); res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissDropsRead) {
 		t.Fatalf("unreadable: status %s missing %v", res.Status, res.InputsMissing)
 	}
+	r = f.run(true)
+	r.MetricsPost = nil
+	if res := evaluateGroundTruth(r); !slices.Contains(res.InputsMissing, gtMissLossesUnread) {
+		t.Fatalf("no snapshots: missing %v", res.InputsMissing)
+	}
 }
 
-// Missing events caused by a broken stream must not read as a completeness
-// failure, but identity evidence in the events that did arrive still fails.
-func TestBrokenStreamDoesNotFailCompleteness(t *testing.T) {
-	f := newGTFix()
-	for i := 0; i < 10; i++ {
-		f.dial(uint16(33000+i), 100, 200)
-	}
-	f.pair(33000, 150)
+// Identity evidence in the events that did arrive fails whatever the stream's
+// integrity.
+func TestBrokenStreamStillFailsOnMisattribution(t *testing.T) {
+	f := newGTFix(t)
+	f.okDial(33000, 150)
+	f.add(gtKindOutcome, "nginx", gtOutcomeEstablished, 1, 1, from(33000), gtTarget, 150, tcpSynSentState)
 	r := f.run(true)
 	drops := int64(5)
 	r.Drops = &drops
-	res := evaluateGroundTruth(r)
-	if res.Completeness.Pass || res.Status != gtInputsMissing || len(res.Failures) != 0 {
-		t.Fatalf("status %s failures %v completeness %+v", res.Status, res.Failures, res.Completeness)
-	}
-	f.ev(gtKindOutcome, "nginx", gtOutcomeEstablished, 1, 1, 33001, gtTarget, 150, tcpSynSentState)
-	r = f.run(true)
-	r.Drops = &drops
-	if res := evaluateGroundTruth(r); res.Status != gtFail || !slices.Contains(res.Failures, gtFailMisattribution) {
+	if res := evaluateGroundTruth(r); res.Status != gtFail || !hasFailure(res, gtFailMisattribution) {
 		t.Fatalf("status %s failures %v", res.Status, res.Failures)
 	}
 }
 
 func TestTruncationIsInputsMissing(t *testing.T) {
-	f := newGTFix()
-	f.dial(34000, 100, 200)
-	f.pair(34000, 150)
+	f := newGTFix(t)
+	f.okDial(34000, 150)
 	r := f.run(true)
 	r.Unrecorded = 4
 	r.Successes += 4
+	r.ConnectCalls += 4
 	res := evaluateGroundTruth(r)
-	if !res.Truncated || !res.DialsTruncated || res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissDialTruncated) {
+	if !res.Truncated || !res.DialsTruncated || res.DialsUnrecorded != 4 || res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissDialTruncated) {
 		t.Fatalf("dial truncation: %+v", res.InputsMissing)
-	}
-	if slices.Contains(res.Failures, gtFailCompleteness) {
-		t.Fatal("truncated dial records were read as a completeness failure")
 	}
 	r = f.run(true)
 	r.EventsTruncated = true
 	res = evaluateGroundTruth(r)
 	if !res.Truncated || !res.EventsTruncated || !slices.Contains(res.InputsMissing, gtMissEventTrunc) {
 		t.Fatalf("event truncation: %+v", res.InputsMissing)
-	}
-}
-
-func TestDialErrorsDoNotMakeOrphanEventsMisattribution(t *testing.T) {
-	f := newGTFix()
-	f.dial(35000, 100, 200)
-	f.pair(35000, 150)
-	// An event of a dial that failed after connect(2) began has no record.
-	f.ev(gtKindOutcome, gtTestComm, "setup_error", gtTestTGID, 7, 35001, gtTarget, 500, 0)
-	in := f.input(true)
-	in.DialErrors = 1
-	j := joinGroundTruth(in)
-	if j.Misattributed != 0 || j.UnmatchedGenerator != 1 {
-		t.Fatalf("join = %+v", j)
-	}
-	r := f.run(true)
-	r.DialErrors = 1
-	if res := evaluateGroundTruth(r); res.Status != gtInputsMissing || !slices.Contains(res.InputsMissing, gtMissDialErrors) {
-		t.Fatalf("status %s missing %v", res.Status, res.InputsMissing)
 	}
 }
 
@@ -495,29 +723,5 @@ func TestCheckPIDNamespace(t *testing.T) {
 				t.Fatalf("error = %q", got.Error)
 			}
 		})
-	}
-}
-
-func TestCountedLosses(t *testing.T) {
-	pre, post := okLossMetrics()
-	post["bpf_outcome_dropped"] += 4
-	post["go_queue_overflow"] += 1
-	neg := int64(-6)
-	l := countedLosses(pre, post, &neg)
-	if l.Total != 5 || l.Error != "" || len(l.Missing) != 0 || l.Terms[termU] != -6 {
-		t.Fatalf("losses = %+v", l)
-	}
-	pos := int64(2)
-	if l := countedLosses(pre, post, &pos); l.Total != 7 {
-		t.Fatalf("total with U = %d, want 7", l.Total)
-	}
-	delete(post, "go_decode_errors")
-	if l := countedLosses(pre, post, nil); !slices.Equal(l.Missing, []string{"go_decode_errors", termU}) {
-		t.Fatalf("missing = %v", l.Missing)
-	}
-	pre, post = okLossMetrics()
-	post["bpf_outcome_dropped"] = 1
-	if l := countedLosses(pre, post, nil); !strings.Contains(l.Error, "went down") {
-		t.Fatalf("error = %q", l.Error)
 	}
 }

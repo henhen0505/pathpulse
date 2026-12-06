@@ -181,6 +181,13 @@ type gtSession struct {
 	quietDone bool
 	quiet     bool
 	startedAt time.Time
+
+	// daemon is the daemon's HTTP endpoint, which the bench polls. benchConnects
+	// reads the count of connects the bench's HTTP client has made and k0 is its
+	// value when the subscription started.
+	daemon        *gtEndpoint
+	benchConnects func() uint64
+	k0            uint64
 }
 
 // gtOptions configure a session.
@@ -191,6 +198,13 @@ type gtOptions struct {
 	DialCap    int
 	MaxEvents  int
 	Diagnostic bool
+	// BenchConnects reads the connects the bench's own HTTP client has made
+	// (connCounter.Count). Every HTTP client the run uses inside the session must
+	// be the counted one.
+	BenchConnects func() uint64
+	// DaemonEndpoint is the daemon's HTTP address as an IPv4-literal "ip:port".
+	// The generator's events to it are the bench's polling and are excluded.
+	DaemonEndpoint string
 }
 
 // startGTSession subscribes and waits until the daemon reports the subscriber
@@ -198,7 +212,7 @@ type gtOptions struct {
 // /metrics. A failure is kept in the session, not returned: the run goes on
 // and its ground truth reports a stream error.
 func startGTSession(ctx context.Context, opts gtOptions, fetch func() (map[string]uint64, error)) *gtSession {
-	s := &gtSession{comm: opts.Comm, pid: os.Getpid(), pidNS: checkPIDNamespace(readPIDNamespaceLink), diag: opts.Diagnostic}
+	s := &gtSession{comm: opts.Comm, pid: os.Getpid(), pidNS: checkPIDNamespace(readPIDNamespaceLink), diag: opts.Diagnostic, benchConnects: opts.BenchConnects}
 	for _, t := range opts.Targets {
 		ap, err := netip.ParseAddrPort(t)
 		if err != nil {
@@ -206,6 +220,15 @@ func startGTSession(ctx context.Context, opts gtOptions, fetch func() (map[strin
 			return s
 		}
 		s.targets = append(s.targets, endpointOf(ap))
+	}
+	if opts.DaemonEndpoint != "" {
+		ap, err := netip.ParseAddrPort(opts.DaemonEndpoint)
+		if err != nil || !ap.Addr().Is4() {
+			s.startErr = fmt.Errorf("daemon endpoint %q is not an IPv4 ip:port", opts.DaemonEndpoint)
+			return s
+		}
+		ep := endpointOf(ap)
+		s.daemon = &ep
 	}
 	if opts.Socket == "" {
 		s.noSocket = true
@@ -218,6 +241,9 @@ func startGTSession(ctx context.Context, opts gtOptions, fetch func() (map[strin
 	}
 	s.nsPerRec = measureRecordCost(100_000)
 	s.log = newDialLog(opts.DialCap)
+	if s.benchConnects != nil {
+		s.k0 = s.benchConnects()
+	}
 	col, err := startLiveCollector(ctx, opts.Socket, opts.MaxEvents)
 	if err != nil {
 		s.startErr = err
@@ -295,23 +321,18 @@ func (s *gtSession) abort() {
 // gtFinish is what a run supplies when it ends.
 type gtFinish struct {
 	MetricsPre, MetricsPost map[string]uint64
-	Accounting              *exactAccounting // for U; nil without one
 	Drained                 bool
 	RunSeconds              float64
-	AllowMissingLoss        bool
 }
 
-// finish closes the subscription and evaluates the run.
+// finish closes the subscription and evaluates the run. The bench's connects
+// are read after the subscription is closed, so every event the stream could
+// carry for them has been counted by then.
 func (s *gtSession) finish(f gtFinish) *groundTruthResult {
 	run := gtRun{
-		GenComm: s.comm, GenTGID: uint32(s.pid), PIDNS: s.pidNS, Targets: s.targets,
-		MetricsPre: f.MetricsPre, MetricsPost: f.MetricsPost, AllowMissingLoss: f.AllowMissingLoss,
+		GenComm: s.comm, GenTGID: uint32(s.pid), PIDNS: s.pidNS, Targets: s.targets, Daemon: s.daemon,
+		MetricsPre: f.MetricsPre, MetricsPost: f.MetricsPost,
 		Drained: f.Drained, Diagnostic: s.diag, Strings: newGTStrings(), QuietReached: true,
-	}
-	if f.Accounting != nil {
-		if u, ok := f.Accounting.Terms[termU]; ok {
-			run.DeltaU = &u
-		}
 	}
 	if f.MetricsPre != nil && f.MetricsPost != nil {
 		if d, err := counterDelta(f.MetricsPre, f.MetricsPost, "go_live_subscriber_drops"); err == nil {
@@ -333,9 +354,12 @@ func (s *gtSession) finish(f gtFinish) *groundTruthResult {
 			run.StreamErr = s.col.err.Error()
 		}
 	}
+	if s.benchConnects != nil && s.col != nil {
+		run.BenchConnects = s.benchConnects() - s.k0
+	}
 	if s.log != nil {
 		d := s.log.snapshot()
-		run.Dials, run.DialCap, run.Successes, run.DialErrors, run.Unrecorded = d.Recs, d.Cap, d.Successes, d.Errors, d.Unrecorded
+		run.Dials, run.DialCap, run.ConnectCalls, run.Successes, run.DialErrors, run.Unrecorded = d.Recs, d.Cap, d.ConnectCalls, d.Successes, d.Errors, d.Unrecorded
 		run.Recording = recordingInfo(d, s.nsPerRec, f.RunSeconds)
 	}
 	res := evaluateGroundTruth(run)

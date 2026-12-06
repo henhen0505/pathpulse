@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -88,7 +92,7 @@ func truthSetup(t *testing.T, f *truthFake) (*overheadEnv, cpuTruthInput) {
 	return env, cpuTruthInput{
 		Target: truthTarget, NumIPs: 1, Socket: truthSocket, Base: truthBaseURL, IntervalID: id,
 		LoadStartNS: truthStart, LoadEndNS: truthEnd, Drained: true,
-		Final: loadCounts{Attempts: 600},
+		Final: loadCounts{Attempts: 600, ConnectCalls: 600},
 	}
 }
 
@@ -131,18 +135,79 @@ func TestCPUArmTruthPassesOnSummedWindows(t *testing.T) {
 	}
 }
 
-func TestCPUArmTruthExpectedCountsComeFromTheGenerator(t *testing.T) {
+func TestCPUArmTruthCountsComeFromTheGenerator(t *testing.T) {
 	f := &truthFake{windows: goodWindows(), current: truthEnd + 1}
 	env, in := truthSetup(t, f)
-	// 8 dials failed before connect and 2 failed at connect: the hook saw 592
-	// attempts and 590 of them were established.
-	in.Final = loadCounts{Attempts: 600, Errors: 10, Preconnect: 8}
+	// 8 dials failed before connect and 2 failed at connect: the dialer made 592
+	// connect calls and 590 of them succeeded. The agent's 600 are more than
+	// the generator made.
+	in.Final = loadCounts{Attempts: 600, Errors: 10, Preconnect: 8, ConnectCalls: 592}
 	g, _ := env.cpuArmTruth(context.Background(), in)
-	if g.Status != gtFail || g.Check == nil || g.Check.ExpectedAttempts != 592 || g.Check.ExpectedSuccesses != 590 {
-		t.Fatalf("expected counts: %+v", g.Check)
+	if g.Status != gtFail || g.Check == nil || g.Check.ConnectCalls != 592 || g.Check.Successes != 590 || g.Check.FailedConnects != 2 {
+		t.Fatalf("generator counts: %+v", g.Check)
 	}
-	if !slices.Contains(g.Check.Failures, "established_count_mismatch") {
+	if !slices.Contains(g.Check.Failures, gtFailAttemptsOvercount) || !slices.Contains(g.Check.Failures, gtFailEstablishedOvercount) {
 		t.Fatalf("failures %v", g.Check.Failures)
+	}
+}
+
+func TestCPUArmTruthEdgeOverflowIsInputsMissing(t *testing.T) {
+	f := &truthFake{windows: goodWindows(), current: truthEnd + 1}
+	f.windows.Windows[1].EdgeCardinalityOverflow = 3 // a window the arm uses
+	env, in := truthSetup(t, f)
+	g, _ := env.cpuArmTruth(context.Background(), in)
+	if g.Status != gtInputsMissing || !slices.Contains(g.InputsMissing, gtMissEdgeOverflow) || g.UsedEdgeOverflow != 3 || g.Check != nil {
+		t.Fatalf("status %q missing %v used overflow %d", g.Status, g.InputsMissing, g.UsedEdgeOverflow)
+	}
+	// An overflow in a window the arm does not use does not matter.
+	f2 := &truthFake{windows: goodWindows(), current: truthEnd + 1}
+	f2.windows.Windows[0].EdgeCardinalityOverflow = 3
+	env2, in2 := truthSetup(t, f2)
+	if g, _ := env2.cpuArmTruth(context.Background(), in2); g.Status != gtPass {
+		t.Fatalf("an unused window's overflow: %q %v", g.Status, g.InputsMissing)
+	}
+}
+
+// Each poll for the last window must be a new connection to the daemon, since
+// the aggregator closes a window on the next event and a connect is the event,
+// and the arm records how many connects its polls made.
+func TestCPUArmTruthNudgesAreFreshCounted(t *testing.T) {
+	var polls, conns atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/top" {
+			http.NotFound(w, r)
+			return
+		}
+		polls.Add(1)
+		// The window starts after the load's end on the third poll.
+		start := uint64(truthEnd)
+		if polls.Load() >= 3 {
+			start = truthEnd + 1
+		}
+		w.Header().Set(syncedHeader, "1")
+		_, _ = fmt.Fprintf(w, `{"window":{"start_ns":%d,"end_ns":%d},"ranked":[]}`, start, start+5)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	f := &truthFake{windows: goodWindows()}
+	env, in := truthSetup(t, f)
+	env.windowTruth.CurrentStart = liveWindowTruthSource().CurrentStart
+	in.Base = srv.URL
+	g, err := env.cpuArmTruth(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Status != gtPass {
+		t.Fatalf("status %q missing %v", g.Status, g.InputsMissing)
+	}
+	if polls.Load() != 3 || conns.Load() != polls.Load() || g.Nudges != uint64(polls.Load()) {
+		t.Fatalf("polls %d server connections %d recorded nudges %d", polls.Load(), conns.Load(), g.Nudges)
 	}
 }
 
@@ -292,7 +357,7 @@ func TestOnArmRecordsGroundTruthFromWindows(t *testing.T) {
 			f.since = since
 			return windowsWire{Windows: []windowWire{{StartNS: 1, EndNS: 1 << 60, Edges: []windowEdgeWire{{
 				TGID: uint32(os.Getpid()), Command: gtTestComm, DestinationAddr: host, DestinationPort: p,
-				Attempts: c.Attempts - c.Preconnect, Established: c.Attempts - c.Errors,
+				Attempts: c.ConnectCalls, Established: c.Attempts - c.Errors,
 			}}}}}, nil
 		},
 		CurrentStart: func(*http.Client, string) (uint64, error) { return 1 << 61, nil },

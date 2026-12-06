@@ -500,7 +500,10 @@ func agentGateReasons(kind string, rec agentRecord) agentGateResult {
 // groundTruthFindings applies the ground-truth result that fits the kind: a
 // loss run's stream join, or a CPU arm's window check. A mismatch blocks in
 // every kind; a missing result is missing inputs. An old schema carries none,
-// and says so through its missing accounting terms.
+// and says so through its missing accounting terms. A passing result still has
+// to cover its lost events with the bracket's counted losses, which the mapper
+// decides here from the recorded counts (gtCompleteness); a recorded pass is
+// never trusted for it.
 func groundTruthFindings(kind string, rec agentRecord, legacy bool, res *agentGateResult, miss func(string, ...any)) {
 	if kind == kindLossRun {
 		g := rec.GT
@@ -514,10 +517,11 @@ func groundTruthFindings(kind string, rec agentRecord, legacy bool, res *agentGa
 		default:
 			switch g.Status {
 			case gtPass:
+				completenessFinding(kind, g.counts(), res, miss)
 			case gtFail:
 				res.Findings = append(res.Findings, agentFinding{codeGroundTruthMismatch, "ground_truth",
-					fmt.Sprintf("failed: %s (misattributed %d, misclassified %d, one-to-one %d, completeness shortfall %d against %d counted)",
-						strings.Join(g.Failures, ", "), g.Misattributed, g.Misclassified, g.OneToOneViolations, g.Completeness.Shortfall, g.Completeness.CountedLosses)})
+					fmt.Sprintf("failed: %s (misattributed %d, misclassified %d, one-to-one %d)",
+						strings.Join(g.Failures, ", "), g.Misattributed, g.Misclassified, g.OneToOneViolations)})
 			default:
 				miss("ground_truth is %s: %s", g.Status, strings.Join(g.InputsMissing, ","))
 			}
@@ -531,6 +535,11 @@ func groundTruthFindings(kind string, rec agentRecord, legacy bool, res *agentGa
 			miss("ground_truth_cpu was not recorded for the arm")
 		}
 	case g.Status == gtPass:
+		if g.Check == nil {
+			miss("ground_truth_cpu passed with no check recorded")
+			break
+		}
+		completenessFinding(kind, g.Check.counts(), res, miss)
 	case g.Status == gtFail:
 		failures := "failed"
 		if g.Check != nil && len(g.Check.Failures) > 0 {
@@ -544,6 +553,146 @@ func groundTruthFindings(kind string, rec agentRecord, legacy bool, res *agentGa
 		}
 		miss("ground_truth_cpu is %s: %s", g.Status, why)
 	}
+}
+
+// completenessFinding checks that the lost events of a passing ground-truth
+// result are covered by the bracket's counted losses. A term the bracket lacks
+// is a missing input. A census whose sum identities failed has no readable
+// terms and already blocks as agent_impossible, so it is not also missing.
+func completenessFinding(kind string, c gtCounts, res *agentGateResult, miss func(string, ...any)) {
+	if slices.ContainsFunc(res.Findings, func(f agentFinding) bool { return f.Item == "sum_checks" }) {
+		return
+	}
+	terms, absent := gtTermsFor(kind, res.Measures)
+	if len(absent) > 0 {
+		for _, name := range absent {
+			miss("completeness_term_missing:%s", name)
+		}
+		return
+	}
+	if pass, detail := gtCompleteness(kind, c, terms); !pass {
+		res.Findings = append(res.Findings, agentFinding{codeGroundTruthMismatch, "ground_truth_completeness", strings.Join(detail, "; ")})
+	}
+}
+
+// gtCounts are the generator and ground-truth figures the completeness check
+// reads. C is the generator's connect calls and S its successful dials.
+type gtCounts struct {
+	C, S int64
+	// Stream is a stream join's counts, Edges a CPU arm's window sums. The
+	// checks that apply are the ones whose counts are present.
+	Stream *gtStreamCounts
+	Edges  *gtEdgeCounts
+}
+
+// gtStreamCounts are a stream join's lost-event counts: W started events with
+// no outcome, V outcomes with no started event, Z connects with no event, ME
+// (M_E) the dials with an established outcome, and the setup_error and
+// post-connect failure outcomes that account for failed connects.
+type gtStreamCounts struct {
+	W, V, Z, ME, SetupErrors, PostConnectFailures int64
+}
+
+// gtEdgeCounts are the sums of the generator's edges over a CPU arm's windows.
+type gtEdgeCounts struct {
+	Attempts, Established, Failed int64
+}
+
+// counts is the completeness input of a loss run's stream join.
+func (g *groundTruthResult) counts() gtCounts {
+	return gtCounts{
+		C: int64(g.ConnectCalls), S: int64(g.DialSuccesses),
+		Stream: &gtStreamCounts{
+			W: int64(g.StartedUnlinked), V: int64(g.OutcomesUnlinked), Z: g.NeitherEvent, ME: int64(g.EstablishedMatchedDial),
+			SetupErrors: int64(g.SetupErrors), PostConnectFailures: int64(g.PostConnectFailures),
+		},
+	}
+}
+
+// counts is the completeness input of a CPU arm's window check.
+func (c *cpuBlockGroundTruth) counts() gtCounts {
+	return gtCounts{
+		C: int64(c.ConnectCalls), S: int64(c.Successes),
+		Edges: &gtEdgeCounts{Attempts: int64(c.GeneratorAttempts), Established: int64(c.GeneratorEstablished), Failed: int64(c.GeneratorFailed)},
+	}
+}
+
+// gtTerms are the counted-loss deltas over a bracket that can cover lost
+// events: started_reserve_failed, outcome_dropped, go_queue_overflow,
+// stale_outcome_lost, insert_fail_e2big and dead_unclaimed. The census's change
+// in unclaimed entries and the decode and ring-read errors are not terms: they
+// cannot move on a clean bracket, and crediting them would hide a harm.
+type gtTerms struct {
+	StartedReserveFailed int64 `json:"started_reserve_failed"`
+	OutcomeDropped       int64 `json:"outcome_dropped"`
+	QueueOverflow        int64 `json:"go_queue_overflow"`
+	StaleOutcomeLost     int64 `json:"stale_outcome_lost"`
+	InsertFailE2big      int64 `json:"insert_fail_e2big"`
+	DeadUnclaimed        int64 `json:"dead_unclaimed"`
+}
+
+// gtTermsFor reads the terms a kind's budgets need from a result's measures.
+// The names of the ones missing are returned, and those count 0.
+func gtTermsFor(kind string, m map[string]int64) (t gtTerms, absent []string) {
+	read := func(name string) int64 {
+		v, ok := m[name]
+		if !ok {
+			absent = append(absent, name)
+		}
+		return v
+	}
+	t.StartedReserveFailed = read(statStartedReserveFail)
+	t.OutcomeDropped = read(statOutcomeDropped)
+	t.QueueOverflow = read(itemQueueOverflow)
+	if !strictKind(kind) {
+		t.StaleOutcomeLost = read(statStaleOutcomeLost)
+		t.InsertFailE2big = read(statInsertFailE2big)
+		t.DeadUnclaimed = read(itemDeadUnclaimed)
+	}
+	return t, absent
+}
+
+// gtCompleteness decides whether the generator's lost events are covered by the
+// bracket's counted losses. The budgets are B_s for lost started events, B_o for
+// lost outcomes and J for the two together:
+//
+//	fixed_block, loss_run           B_s = srf + gqo   B_o = od + gqo
+//	closed_block, excluded_block    B_s = srf + gqo   B_o = od + sol + e2big + gqo + du
+//
+// J is B_s + B_o with go_queue_overflow counted once, so a queue overflow that
+// lost one event cannot excuse both a started event and an outcome. A stream's
+// checks are W+Z <= B_o, V+Z <= B_s, (W+Z)+(V+Z) <= J, S-M_E <= B_o and the
+// failed connects that no setup_error or post-connect failure outcome accounts
+// for <= B_o. A CPU arm's, with X = C-S and the generator's edge sums A, E and
+// F, are C-A <= B_s, (S-E)+(X-F) <= B_o and their sum <= J. detail names each
+// check that failed.
+func gtCompleteness(kind string, c gtCounts, t gtTerms) (pass bool, detail []string) {
+	bs := t.StartedReserveFailed + t.QueueOverflow
+	bo := t.OutcomeDropped + t.QueueOverflow
+	if !strictKind(kind) {
+		bo += t.StaleOutcomeLost + t.InsertFailE2big + t.DeadUnclaimed
+	}
+	j := bs + bo - t.QueueOverflow
+	over := func(name string, lost, budget int64) {
+		if lost > budget {
+			detail = append(detail, fmt.Sprintf("%s %d exceeds the counted losses %d", name, lost, budget))
+		}
+	}
+	if s := c.Stream; s != nil {
+		over("outcomes lost (W+Z)", s.W+s.Z, bo)
+		over("started events lost (V+Z)", s.V+s.Z, bs)
+		over("events lost, started and outcome ((W+Z)+(V+Z))", s.W+s.V+2*s.Z, j)
+		over("dials without an established outcome (S-M_E)", c.S-s.ME, bo)
+		over("failed connects with no failure outcome", (c.C-c.S)-(s.SetupErrors+s.PostConnectFailures), bo)
+	}
+	if e := c.Edges; e != nil {
+		dA := c.C - e.Attempts
+		dO := (c.S - e.Established) + ((c.C - c.S) - e.Failed)
+		over("attempts the agent missed (C-A)", dA, bs)
+		over("established and failed edges the agent missed", dO, bo)
+		over("edge counts the agent missed, attempts and outcomes", dA+dO, j)
+	}
+	return len(detail) == 0, detail
 }
 
 // statDeltasFor returns the kernel stats' deltas over the bracket. The two

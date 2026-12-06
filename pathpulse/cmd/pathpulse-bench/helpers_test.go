@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,6 +98,10 @@ type fakeDaemon struct {
 	unsynced bool
 	// topUnsynced does the same for /api/v1/top only.
 	topUnsynced bool
+	// newConns counts the connections the server accepted. With closeConns set
+	// every reply ends its connection, so each request is one connect.
+	newConns   atomic.Uint64
+	closeConns atomic.Bool
 
 	mu           sync.Mutex
 	metricsCalls int
@@ -110,7 +115,18 @@ func newFakeDaemon(t *testing.T, metrics, top func(call int) fakeReply) *fakeDae
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", d.serveMetrics)
 	mux.HandleFunc("/api/v1/top", d.serveTop)
-	d.srv = httptest.NewServer(mux)
+	d.srv = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if d.closeConns.Load() {
+			w.Header().Set("Connection", "close")
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	d.srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			d.newConns.Add(1)
+		}
+	}
+	d.srv.Start()
 	t.Cleanup(d.srv.Close)
 	return d
 }

@@ -29,6 +29,9 @@ type loadCounts struct {
 	Attempts   uint64
 	Errors     uint64
 	Preconnect uint64
+	// ConnectCalls is C: the connect(2) calls the load's dialer made, counted in
+	// its Control hook. A redial inside one attempt counts again.
+	ConnectCalls uint64
 	// Pacer is the fixed-rate pacer's accounting; nil for a load without one.
 	Pacer *pacerSnapshot
 }
@@ -167,7 +170,7 @@ func (f *fixedLoad) Wait(timeout time.Duration) bool { return f.gen.Wait(timeout
 
 func (f *fixedLoad) Snapshot() loadCounts {
 	a, e := f.gen.Snapshot()
-	return loadCounts{Attempts: a, Errors: e, Preconnect: f.gen.PreconnectErrors(), Pacer: f.gen.PacerSnapshot()}
+	return loadCounts{Attempts: a, Errors: e, Preconnect: f.gen.PreconnectErrors(), ConnectCalls: f.gen.ConnectCalls(), Pacer: f.gen.PacerSnapshot()}
 }
 
 // closedLoopDialer is the closed-loop load: workers goroutines, each dialing
@@ -181,7 +184,9 @@ type closedLoopDialer struct {
 	attempts   atomic.Uint64
 	errors     atomic.Uint64
 	preconnect atomic.Uint64
-	wg         sync.WaitGroup
+	// connectCalls counts the dialer's Control calls.
+	connectCalls atomic.Uint64
+	wg           sync.WaitGroup
 	// log, when set, records every successful dial. Overhead arms never set it.
 	log *dialLog
 }
@@ -219,10 +224,10 @@ func (c *closedLoopDialer) worker(ctx context.Context, w int) {
 		var err error
 		var start, end uint64
 		if c.log != nil {
-			conn, start, err = dialStamped(c.targets[i%len(c.targets)], 2*time.Second)
+			conn, start, err = dialStamped(c.targets[i%len(c.targets)], 2*time.Second, &c.connectCalls, c.log)
 			end = monoNowNS()
 		} else {
-			conn, err = net.DialTimeout("tcp4", c.targets[i%len(c.targets)], 2*time.Second)
+			conn, err = dialCounted(c.targets[i%len(c.targets)], 2*time.Second, &c.connectCalls)
 		}
 		if err != nil {
 			c.log.noteError()
@@ -244,5 +249,5 @@ func (c *closedLoopDialer) worker(ctx context.Context, w int) {
 func (c *closedLoopDialer) Wait(timeout time.Duration) bool { return waitGroupTimeout(&c.wg, timeout) }
 
 func (c *closedLoopDialer) Snapshot() loadCounts {
-	return loadCounts{Attempts: c.attempts.Load(), Errors: c.errors.Load(), Preconnect: c.preconnect.Load()}
+	return loadCounts{Attempts: c.attempts.Load(), Errors: c.errors.Load(), Preconnect: c.preconnect.Load(), ConnectCalls: c.connectCalls.Load()}
 }

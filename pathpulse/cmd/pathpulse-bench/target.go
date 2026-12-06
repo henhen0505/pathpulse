@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 )
 
@@ -44,4 +45,22 @@ func rejectDaemonTarget(target, metricsAddr string) error {
 		return fmt.Errorf("--target %s is the daemon's HTTP address; the bench's own polling connects would count as generator dials", target)
 	}
 	return nil
+}
+
+// daemonEndpoint is the daemon's HTTP address as the "ip:port" the agent sees
+// the bench connect to, or "" when the base URL's host is not an IPv4 literal.
+func daemonEndpoint(metricsAddr string) string {
+	u, err := url.Parse(metricsAddr)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		port = "80"
+	}
+	ap, err := netip.ParseAddrPort(net.JoinHostPort(u.Hostname(), port))
+	if err != nil || !ap.Addr().Is4() {
+		return ""
+	}
+	return ap.String()
 }

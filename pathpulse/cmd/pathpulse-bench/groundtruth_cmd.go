@@ -23,9 +23,10 @@ package main
 // counts them 0, which is exactly the pre-fix state. Run the same command
 // against the fixed agent for the post-fix reading.
 //
-// The exit status is non-zero unless the status is pass, so the expected
-// pre-fix result is a non-zero exit with status fail and completeness in
-// failures.
+// The exit status is non-zero unless the status is pass and the completeness
+// check passes, so the expected pre-fix result is a non-zero exit with the
+// report's completeness section failed. The run is judged as a closed load
+// (gtCompleteness with kindClosedBlock); a loss term the agent lacks counts 0.
 
 import (
 	"context"
@@ -82,8 +83,36 @@ type groundTruthReport struct {
 	MetricsPost map[string]uint64 `json:"metrics_post"`
 	accountingEvidence
 
-	GroundTruth *groundTruthResult `json:"ground_truth"`
-	Pass        bool               `json:"pass"`
+	GroundTruth  *groundTruthResult   `json:"ground_truth"`
+	Completeness gtCompletenessRecord `json:"completeness"`
+	Pass         bool                 `json:"pass"`
+}
+
+// gtCompletenessRecord is the run's completeness check as a closed load: the
+// terms it read (missing ones counted 0) and which of them were missing.
+type gtCompletenessRecord struct {
+	Pass    bool     `json:"pass"`
+	Detail  []string `json:"detail"`
+	Terms   gtTerms  `json:"terms"`
+	Missing []string `json:"missing_terms"`
+}
+
+// closedLoopMeasures reads the completeness terms of a bracket from its
+// /metrics snapshots and dead-entry join. A term that cannot be read is absent.
+func closedLoopMeasures(pre, post map[string]uint64, dead *deadJoinResult) map[string]int64 {
+	m := map[string]int64{}
+	for _, name := range []string{statStartedReserveFail, statOutcomeDropped, statStaleOutcomeLost, statInsertFailE2big} {
+		if d, err := counterDelta(pre, post, metricsStatPrefix+name); err == nil {
+			m[name] = d
+		}
+	}
+	if d, err := counterDelta(pre, post, "go_queue_overflow"); err == nil {
+		m[itemQueueOverflow] = d
+	}
+	if dead != nil && dead.Status == deadJoinOK {
+		m[itemDeadUnclaimed] = int64(dead.DeadUnclaimed)
+	}
+	return m
 }
 
 func runGroundTruthCmd(ctx context.Context, args []string) error {
@@ -152,10 +181,13 @@ func runGroundTruthCmd(ctx context.Context, args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "pathpulse-bench: wrote %s\n", cfg.Out)
 	gt := rep.GroundTruth
-	fmt.Fprintf(os.Stderr, "pathpulse-bench: ground truth %s: failures %v, inputs missing %v; successes %d, matched established %d, counted losses %d, shortfall %d\n",
-		gt.Status, gt.Failures, gt.InputsMissing, gt.Completeness.Successes, gt.Completeness.MatchedEstablished, gt.Completeness.CountedLosses, gt.Completeness.Shortfall)
+	fmt.Fprintf(os.Stderr, "pathpulse-bench: ground truth %s: failures %v, inputs missing %v; connects %d, successes %d, started without outcome %d, outcomes without started %d, neither %d\n",
+		gt.Status, gt.Failures, gt.InputsMissing, gt.ConnectCalls, gt.DialSuccesses, gt.StartedUnlinked, gt.OutcomesUnlinked, gt.NeitherEvent)
+	if !rep.Completeness.Pass {
+		fmt.Fprintf(os.Stderr, "pathpulse-bench: completeness failed: %s\n", strings.Join(rep.Completeness.Detail, "; "))
+	}
 	if !rep.Pass {
-		return fmt.Errorf("ground truth status is %s", gt.Status)
+		return fmt.Errorf("ground truth status is %s, completeness pass is %v", gt.Status, rep.Completeness.Pass)
 	}
 	return nil
 }
@@ -170,7 +202,7 @@ func runGroundTruth(ctx context.Context, cfg groundTruthConfig, target string) (
 	if err != nil {
 		return groundTruthReport{}, err
 	}
-	client, _, closeIdle := newCountingClient(5 * time.Second)
+	client, benchConns, closeIdle := newCountingClient(5 * time.Second)
 	defer closeIdle()
 	fetch := func() (map[string]uint64, error) { return fetchMetrics(client, cfg.MetricsAddr) }
 
@@ -187,6 +219,7 @@ func runGroundTruth(ctx context.Context, cfg groundTruthConfig, target string) (
 	sess := startGTSession(ctx, gtOptions{
 		Socket: cfg.DaemonSocket, Comm: cfg.Comm, Targets: targets,
 		DialCap: cfg.DialCap, MaxEvents: cfg.MaxEvents, Diagnostic: true,
+		BenchConnects: benchConns.Count, DaemonEndpoint: daemonEndpoint(cfg.MetricsAddr),
 	}, fetch)
 	defer sess.abort()
 	if err := sess.Err(); err != nil {
@@ -221,9 +254,11 @@ func runGroundTruth(ctx context.Context, cfg groundTruthConfig, target string) (
 	evidence.closeAccounting(ctx, census)
 	counts := load.Snapshot()
 	gt := sess.finish(gtFinish{
-		MetricsPre: pre, MetricsPost: post, Accounting: evidence.Accounting,
-		Drained: drained && stable, RunSeconds: dialSeconds, AllowMissingLoss: true,
+		MetricsPre: pre, MetricsPost: post, Drained: drained && stable, RunSeconds: dialSeconds,
 	})
+	terms, absent := gtTermsFor(kindClosedBlock, closedLoopMeasures(pre, post, evidence.DeadJoin))
+	completePass, detail := gtCompleteness(kindClosedBlock, gt.counts(), terms)
+	detail, absent = append([]string{}, detail...), append([]string{}, absent...)
 
 	rep := groundTruthReport{
 		reportHeader:  reportHeader{Provenance: cfg.Provenance, Complete: true},
@@ -231,7 +266,8 @@ func runGroundTruth(ctx context.Context, cfg groundTruthConfig, target string) (
 		GeneratedAt: time.Now().Format(time.RFC3339), Target: target, Workers: cfg.Workers, Diagnostic: true,
 		Attempts: counts.Attempts, DialErrors: counts.Errors, Preconnect: counts.Preconnect, DialSecs: dialSeconds,
 		MetricsPre: pre, MetricsPost: post, accountingEvidence: evidence, GroundTruth: gt,
-		Pass: gt.Status == gtPass,
+		Completeness: gtCompletenessRecord{Pass: completePass, Detail: detail, Terms: terms, Missing: absent},
+		Pass:         gt.Status == gtPass && completePass,
 	}
 	finishProvenance(&rep.Provenance, liveProvenance)
 	if err := writeFinal(cfg.Out, rep); err != nil {

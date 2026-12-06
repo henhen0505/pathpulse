@@ -18,8 +18,11 @@ type dialLog struct {
 	recs []dialRecord
 	next atomic.Uint64 // slots claimed, which can pass len(recs)
 
-	successes atomic.Uint64 // every successful dial
-	errs      atomic.Uint64 // every failed dial
+	// connectCalls counts the dialer's Control calls: one per connect(2) the
+	// kernel is about to see from this run's dials, whether or not it succeeds.
+	connectCalls atomic.Uint64
+	successes    atomic.Uint64 // every successful dial
+	errs         atomic.Uint64 // every failed dial
 	// unrecorded counts successes with no record: past the cap, or without a
 	// usable local IPv4 address or clock reading.
 	unrecorded atomic.Uint64
@@ -72,11 +75,13 @@ func (l *dialLog) addSuccess(conn net.Conn, start, end uint64, dest uint16) {
 
 // gtDials is a log's contents after the dials have drained.
 type gtDials struct {
-	Recs       []dialRecord
-	Cap        int
-	Successes  uint64
-	Errors     uint64
-	Unrecorded uint64
+	Recs []dialRecord
+	Cap  int
+	// ConnectCalls is C, the connect(2) calls the dials made.
+	ConnectCalls uint64
+	Successes    uint64
+	Errors       uint64
+	Unrecorded   uint64
 }
 
 // snapshot returns the log's records. Call it only after every dial goroutine
@@ -85,16 +90,35 @@ type gtDials struct {
 // read.
 func (l *dialLog) snapshot() gtDials {
 	n := min(l.next.Load(), uint64(len(l.recs)))
-	return gtDials{Recs: l.recs[:n], Cap: len(l.recs), Successes: l.successes.Load(), Errors: l.errs.Load(), Unrecorded: l.unrecorded.Load()}
+	return gtDials{
+		Recs: l.recs[:n], Cap: len(l.recs), ConnectCalls: l.connectCalls.Load(),
+		Successes: l.successes.Load(), Errors: l.errs.Load(), Unrecorded: l.unrecorded.Load(),
+	}
 }
 
-// dialStamped dials addr over tcp4 and returns the raw CLOCK_MONOTONIC reading
-// taken from the dialer's Control hook, which runs after socket(2) and before
-// connect(2). The reading is therefore before the agent's connect hook and as
-// close to it as the dial path allows.
-func dialStamped(addr string, timeout time.Duration) (net.Conn, uint64, error) {
+// dialCounted dials addr over tcp4 and adds one to calls for every connect(2)
+// the dial makes. The count is taken in the dialer's Control hook, which Go
+// runs once per kernel connect attempt (a redial included), after socket(2) and
+// before connect(2), so it matches what the agent's connect hook sees.
+func dialCounted(addr string, timeout time.Duration, calls *atomic.Uint64) (net.Conn, error) {
+	d := net.Dialer{Timeout: timeout, Control: func(string, string, syscall.RawConn) error {
+		calls.Add(1)
+		return nil
+	}}
+	return d.Dial("tcp4", addr)
+}
+
+// dialStamped is dialCounted that also returns the raw CLOCK_MONOTONIC reading
+// taken in the Control hook. The reading is therefore before the agent's
+// connect hook and as close to it as the dial path allows. It counts in calls
+// and in log. The returned reading is that of the last connect attempt.
+func dialStamped(addr string, timeout time.Duration, calls *atomic.Uint64, log *dialLog) (net.Conn, uint64, error) {
 	var start uint64
 	d := net.Dialer{Timeout: timeout, Control: func(string, string, syscall.RawConn) error {
+		calls.Add(1)
+		if log != nil {
+			log.connectCalls.Add(1)
+		}
 		start = monoNowNS()
 		return nil
 	}}

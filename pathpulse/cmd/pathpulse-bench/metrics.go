@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"pathpulse/internal/aggregate"
@@ -305,16 +305,25 @@ type connCounter struct {
 	n atomic.Uint64
 }
 
-// newCountingClient returns an HTTP client whose transport counts each dial.
+// countingTransport returns a transport that counts in c each connect(2) it is
+// about to make. The count is taken in the dialer's Control hook, which runs
+// once per kernel connect attempt and before connect(2), so a dial that fails
+// or is redialed is counted as often as the kernel hook sees it.
+func countingTransport(c *connCounter) *http.Transport {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	dialer := &net.Dialer{Control: func(string, string, syscall.RawConn) error {
+		c.n.Add(1)
+		return nil
+	}}
+	tr.DialContext = dialer.DialContext
+	return tr
+}
+
+// newCountingClient returns an HTTP client whose transport counts each connect.
 // Callers should close idle connections when done.
 func newCountingClient(timeout time.Duration) (*http.Client, *connCounter, func()) {
 	c := &connCounter{}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	dialer := &net.Dialer{}
-	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		c.n.Add(1)
-		return dialer.DialContext(ctx, network, addr)
-	}
+	tr := countingTransport(c)
 	return &http.Client{Timeout: timeout, Transport: tr}, c, tr.CloseIdleConnections
 }
 

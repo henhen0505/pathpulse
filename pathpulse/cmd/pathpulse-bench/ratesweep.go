@@ -651,8 +651,9 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	if cfg.HasLossTolerance {
 		gtSess = startGTSession(ctx, gtOptions{
 			Socket: cfg.DaemonSocket, Comm: cfg.Comm, Targets: []string{cfg.Target},
-			DialCap:   gtDialCapFor(rate, cfg.Warmup+cfg.Steady+cfg.Cooldown),
-			MaxEvents: gtMaxEventsFor(rate, cfg.Warmup+cfg.Steady+cfg.Cooldown),
+			DialCap:       gtDialCapFor(rate, cfg.Warmup+cfg.Steady+cfg.Cooldown),
+			MaxEvents:     gtMaxEventsFor(rate, cfg.Warmup+cfg.Steady+cfg.Cooldown),
+			BenchConnects: observer.Count, DaemonEndpoint: daemonEndpoint(cfg.MetricsAddr),
 		}, fetch)
 		defer gtSess.abort()
 		if err := gtSess.Err(); err != nil {
@@ -820,7 +821,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	var groundTruth *groundTruthResult
 	if gtSess != nil {
 		groundTruth = gtSess.finish(gtFinish{
-			MetricsPre: outerPre, MetricsPost: outerPost, Accounting: evidence.Accounting,
+			MetricsPre: outerPre, MetricsPost: outerPost,
 			Drained: genDrained, RunSeconds: outerElapsed.Seconds(),
 		})
 	}

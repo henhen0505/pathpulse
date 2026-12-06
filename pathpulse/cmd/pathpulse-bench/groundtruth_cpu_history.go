@@ -18,7 +18,8 @@ package main
 //
 // The arm's ground truth lacks inputs when the daemon errors, the history
 // dropped a window of the span, the wait for the last window ran out, a used
-// window also overlaps another arm's load interval, or the load did not drain.
+// window also overlaps another arm's load interval, a used window dropped edges
+// to the aggregator's cardinality bound, or the load did not drain.
 // Missing inputs are recorded, never checked around. This only records; the
 // gates read it elsewhere.
 //
@@ -243,8 +244,10 @@ type cpuArmGroundTruth struct {
 	LoadStartNS uint64 `json:"load_start_ns,omitempty"`
 	LoadEndNS   uint64 `json:"load_end_ns,omitempty"`
 	SinceNS     uint64 `json:"since_ns,omitempty"`
-	// WaitedMS is how long the arm waited for the last window to complete.
+	// WaitedMS is how long the arm waited for the last window to complete, and
+	// Nudges the connects its polls made to the daemon to get there.
 	WaitedMS         int64  `json:"waited_ms"`
+	Nudges           uint64 `json:"nudges"`
 	WindowsRead      int    `json:"windows_read"`
 	WindowsUsed      int    `json:"windows_used"`
 	HistoryDropped   bool   `json:"history_dropped"`
@@ -323,8 +326,9 @@ func (e *overheadEnv) cpuArmTruth(ctx context.Context, in cpuTruthInput) (*cpuAr
 		return finish()
 	}
 
-	waited, err := e.waitLastWindow(ctx, in, windowLen, g)
-	g.WaitedMS = waited.Milliseconds()
+	nudge, nudges := newNudgeClient()
+	waited, err := e.waitLastWindow(ctx, in, windowLen, nudge, g)
+	g.WaitedMS, g.Nudges = waited.Milliseconds(), nudges.Count()
 	if err != nil {
 		return nil, err
 	}
@@ -357,6 +361,9 @@ func (e *overheadEnv) cpuArmTruth(ctx context.Context, in cpuTruthInput) (*cpuAr
 		}
 		windows = append(windows, windowEdges(w))
 	}
+	if g.UsedEdgeOverflow > 0 {
+		g.missing(gtMissEdgeOverflow, fmt.Sprintf("%d edges did not fit the aggregator's bound in the windows used", g.UsedEdgeOverflow))
+	}
 	if len(g.InputsMissing) > 0 {
 		return finish()
 	}
@@ -367,23 +374,34 @@ func (e *overheadEnv) cpuArmTruth(ctx context.Context, in cpuTruthInput) (*cpuAr
 	}
 	check := checkCPUBlock(cpuBlockInput{
 		Windows: windows, Comm: comm, TGID: uint32(os.Getpid()), PIDNS: checkPIDNamespace(readPIDNamespaceLink),
-		Targets:          tgts,
-		ExpectedAttempts: in.Final.Attempts - in.Final.Preconnect, ExpectedSuccesses: in.Final.Attempts - in.Final.Errors,
+		Targets:      tgts,
+		ConnectCalls: in.Final.ConnectCalls, Successes: in.Final.Attempts - in.Final.Errors,
 	})
 	g.Check = &check
 	g.Status = check.Status
 	return g, nil
 }
 
-// waitLastWindow polls until the daemon's in-progress window started after the
-// load's end, for at most one window length plus windowWaitMargin. It records
-// a missing input on a daemon error or a timeout and returns the time spent. A
-// non-nil error is the context ending.
-func (e *overheadEnv) waitLastWindow(ctx context.Context, in cpuTruthInput, windowLen time.Duration, g *cpuArmGroundTruth) (time.Duration, error) {
+// newNudgeClient returns the arm's client for polling the daemon's in-progress
+// window. The aggregator closes a window only when the next event arrives, and
+// a connect is the event, so every poll has to open a new connection: no
+// keep-alive. The counter reads how many connects the polls made.
+func newNudgeClient() (*http.Client, *connCounter) {
+	c := &connCounter{}
+	tr := countingTransport(c)
+	tr.DisableKeepAlives = true
+	return &http.Client{Timeout: 10 * time.Second, Transport: tr}, c
+}
+
+// waitLastWindow polls with client until the daemon's in-progress window
+// started after the load's end, for at most one window length plus
+// windowWaitMargin. It records a missing input on a daemon error or a timeout
+// and returns the time spent. A non-nil error is the context ending.
+func (e *overheadEnv) waitLastWindow(ctx context.Context, in cpuTruthInput, windowLen time.Duration, client *http.Client, g *cpuArmGroundTruth) (time.Duration, error) {
 	t0 := e.now()
 	deadline := t0.Add(windowLen + windowWaitMargin)
 	for {
-		start, err := e.windowTruth.CurrentStart(e.client, in.Base)
+		start, err := e.windowTruth.CurrentStart(client, in.Base)
 		if err != nil {
 			if ctx.Err() != nil {
 				return e.now().Sub(t0), ctx.Err()

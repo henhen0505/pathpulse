@@ -524,11 +524,23 @@ func TestStateChangeAndRetransmitMissesAreReportedAtTheFixedRate(t *testing.T) {
 // Closed load: counted harm is published, with per-connection rates, and does
 // not block; go_queue_overflow and retransmit misses do.
 func TestClosedLoadCountedHarmIsReportedAndDoesNotBlock(t *testing.T) {
-	closed := func(mut func(*onArmResult)) regateResult {
+	// The arm made 1000 connects and the agent's windows are short of them by
+	// what the counted harm below can explain: 2 attempts (started_reserve_failed)
+	// and 9 outcomes of the 11 the closed budget holds (outcome_dropped 2,
+	// stale_outcome_lost 3, insert_fail_e2big 4, dead_unclaimed 2).
+	shortArm := func(established uint64) *cpuArmGroundTruth {
+		g := cleanGTCPU()
+		g.Check.ConnectCalls, g.Check.Successes = 1000, 1000
+		g.Check.GeneratorAttempts, g.Check.GeneratorEstablished = 998, established
+		return g
+	}
+	closedWith := func(gt *cpuArmGroundTruth, mut func(*onArmResult)) regateResult {
 		rep := ohrReport(overheadOnOff, "closed:64", ohrOnDeltas, make([]float64, 10))
+		ohrArmByLabel(&rep, 3, "on").GroundTruthCPU = gt
 		mut(ohrOnArm(&rep, 3))
 		return regateInput(ohrWrite(t, rep, nil), roleClosedOnOff)
 	}
+	closed := func(mut func(*onArmResult)) regateResult { return closedWith(shortArm(991), mut) }
 	harm := map[string]uint64{
 		statInsertFailE2big: 4, statStaleOutcomeLost: 3, statEstablishedInferred: 6,
 		statStartedReserveFail: 2, statRetransmitReserveFail: 1, statOutcomeDropped: 2,
@@ -589,8 +601,17 @@ func TestClosedLoadCountedHarmIsReportedAndDoesNotBlock(t *testing.T) {
 		}
 	}
 
+	// One outcome more than the closed budget covers blocks the block.
+	res = closedWith(shortArm(988), func(g *onArmResult) {
+		g.CensusPost = cleanCensus(statsWith(1000, harm))
+		g.DeadJoin.Dead, g.DeadJoin.DeadUnclaimed = 2, 2
+	})
+	if b := res.Input.Rep.Blocks[3]; b.Status != blockInvalid || len(res.Failures) != 1 || res.Failures[0].Code != codeGroundTruthMismatch {
+		t.Errorf("a shortfall past the budget: status %q failures %+v", b.Status, res.Failures)
+	}
+
 	// A closed block with R != 0 or a ground-truth mismatch blocks too.
-	if res := closed(func(g *onArmResult) {
+	if res := closedWith(cleanGTCPU(), func(g *onArmResult) {
 		post := map[string]uint64{}
 		for k, v := range g.CensusPost.Counters {
 			post[k] = v

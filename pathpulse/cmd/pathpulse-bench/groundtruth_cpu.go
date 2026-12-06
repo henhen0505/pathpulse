@@ -9,14 +9,18 @@ package main
 // groundtruth_cpu_history.go gets them from the daemon's window history (see
 // the runbook, "Generator ground truth").
 //
-// Checks, with the arm's identity (comm, and tgid where the pid namespace
-// makes it checkable):
+// The generator counts C, the connect(2) calls its dialer made (in its Control
+// hook), and S, the dials that succeeded; X = C - S failed. Checks, with the
+// arm's identity (comm, and tgid where the pid namespace makes it checkable):
 //
 //	foreign identity   an edge to the target under another comm or tgid
-//	failed             generator edges report Failed == 0 (every dial succeeded)
-//	count completeness sum(generator Established) == arm successes and
-//	                   sum(generator Attempts) == arm attempts that reached
-//	                   connect(2), exactly: every counted loss is 0 in a block
+//	overcounts         the generator's edge sums A (attempts), E (established)
+//	                   and F (failed) must not exceed C, S and X: the agent
+//	                   cannot see more than the generator made
+//
+// That the agent saw as many as the generator made is not decided here: the
+// agent-gate mapper covers C - A, S - E and X - F with the bracket's counted
+// losses (gtCompleteness).
 
 import (
 	"fmt"
@@ -72,7 +76,18 @@ func sumEdgeWindows(windows [][]gtEdge) map[edgeStatsKey]aggregate.EdgeStats {
 }
 
 // Reasons a CPU-block ground-truth result has missing inputs.
-const gtMissNoWindows = "no_completed_windows"
+const (
+	gtMissNoWindows    = "no_completed_windows"
+	gtMissEdgeOverflow = "edge_cardinality_overflow"
+)
+
+// Failures of a CPU-block ground-truth result.
+const (
+	gtFailForeignEdges         = "foreign_identity_edges"
+	gtFailAttemptsOvercount    = "attempts_overcount"
+	gtFailEstablishedOvercount = "established_overcount"
+	gtFailFailedOvercount      = "failed_overcount"
+)
 
 // cpuBlockInput is one arm.
 type cpuBlockInput struct {
@@ -84,10 +99,9 @@ type cpuBlockInput struct {
 	PIDNS   pidNSCheck
 	// Targets are the generator's "ip:port" destinations.
 	Targets map[string]bool
-	// ExpectedAttempts is the arm's attempts less its pre-connect errors (the
-	// connect hook never saw those); ExpectedSuccesses its dials that returned
-	// no error.
-	ExpectedAttempts, ExpectedSuccesses uint64
+	// ConnectCalls is C, the connect(2) calls the arm's dialer made, and
+	// Successes is S, its dials that returned no error.
+	ConnectCalls, Successes uint64
 }
 
 // cpuBlockGroundTruth is the ground_truth section of a CPU arm.
@@ -99,17 +113,19 @@ type cpuBlockGroundTruth struct {
 	PIDNamespace pidNSCheck `json:"pid_namespace"`
 	TGIDChecked  bool       `json:"tgid_checked"`
 
-	WindowsSummed         int       `json:"windows_summed"`
-	ForeignEdges          uint64    `json:"foreign_identity_edges"`
-	ForeignExamples       []gtEdgeX `json:"foreign_identity_examples"`
-	GeneratorEdges        int       `json:"generator_edges"`
-	GeneratorFailed       uint64    `json:"generator_failed"`
-	GeneratorEstablished  uint64    `json:"generator_established"`
-	ExpectedSuccesses     uint64    `json:"expected_successes"`
-	EstablishedMatches    bool      `json:"established_matches_successes"`
+	WindowsSummed   int       `json:"windows_summed"`
+	ForeignEdges    uint64    `json:"foreign_identity_edges"`
+	ForeignExamples []gtEdgeX `json:"foreign_identity_examples"`
+	GeneratorEdges  int       `json:"generator_edges"`
+	// ConnectCalls is C, Successes is S and FailedConnects is X = C - S.
+	ConnectCalls   uint64 `json:"connect_calls"`
+	Successes      uint64 `json:"successes"`
+	FailedConnects uint64 `json:"failed_connects"`
+	// GeneratorAttempts, GeneratorEstablished and GeneratorFailed are the
+	// generator's edge sums A, E and F over the arm's windows.
 	GeneratorAttempts     uint64    `json:"generator_attempts"`
-	ExpectedAttempts      uint64    `json:"expected_attempts"`
-	AttemptsMatch         bool      `json:"attempts_match"`
+	GeneratorEstablished  uint64    `json:"generator_established"`
+	GeneratorFailed       uint64    `json:"generator_failed"`
 	GeneratorEdgeExamples []gtEdgeX `json:"generator_edges_listed"`
 }
 
@@ -129,7 +145,13 @@ func checkCPUBlock(in cpuBlockInput) cpuBlockGroundTruth {
 	res := cpuBlockGroundTruth{
 		InputsMissing: []string{}, Failures: []string{}, PIDNamespace: in.PIDNS, TGIDChecked: in.PIDNS.tgidUsable(),
 		WindowsSummed: len(in.Windows), ForeignExamples: []gtEdgeX{}, GeneratorEdgeExamples: []gtEdgeX{},
-		ExpectedSuccesses: in.ExpectedSuccesses, ExpectedAttempts: in.ExpectedAttempts,
+		ConnectCalls: in.ConnectCalls, Successes: in.Successes,
+	}
+	if in.Successes <= in.ConnectCalls {
+		res.FailedConnects = in.ConnectCalls - in.Successes
+	}
+	if in.ConnectCalls == 0 || in.Successes == 0 {
+		res.InputsMissing = append(res.InputsMissing, gtMissNoLoad)
 	}
 	if len(in.Windows) == 0 {
 		res.InputsMissing = append(res.InputsMissing, gtMissNoWindows)
@@ -173,23 +195,18 @@ func checkCPUBlock(in cpuBlockInput) cpuBlockGroundTruth {
 			res.GeneratorEdgeExamples = append(res.GeneratorEdgeExamples, x)
 		}
 	}
-	res.EstablishedMatches = res.GeneratorEstablished == in.ExpectedSuccesses
-	res.AttemptsMatch = res.GeneratorAttempts == in.ExpectedAttempts
 
 	if res.ForeignEdges > 0 {
-		res.Failures = append(res.Failures, "foreign_identity_edges")
+		res.Failures = append(res.Failures, gtFailForeignEdges)
 	}
-	if res.GeneratorFailed != 0 {
-		res.Failures = append(res.Failures, "generator_failed_nonzero")
+	if res.GeneratorAttempts > in.ConnectCalls {
+		res.Failures = append(res.Failures, gtFailAttemptsOvercount)
 	}
-	// Totals over a run with no windows are not evidence of anything.
-	if len(in.Windows) > 0 {
-		if !res.EstablishedMatches {
-			res.Failures = append(res.Failures, "established_count_mismatch")
-		}
-		if !res.AttemptsMatch {
-			res.Failures = append(res.Failures, "attempts_count_mismatch")
-		}
+	if res.GeneratorEstablished > in.Successes {
+		res.Failures = append(res.Failures, gtFailEstablishedOvercount)
+	}
+	if res.GeneratorFailed > res.FailedConnects {
+		res.Failures = append(res.Failures, gtFailFailedOvercount)
 	}
 	switch {
 	case len(res.Failures) > 0:
