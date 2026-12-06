@@ -145,7 +145,9 @@ func TestRuleMapperTable(t *testing.T) {
 		{"stale_mismatch_fexit", statStaleMismatchFexit, mutStat(statStaleMismatchFexit, 3), xReported, xReported},
 		{"stale_mismatch_state_change", statStaleMismatchState, mutStat(statStaleMismatchState, 3), xReported, xReported},
 		{"stale_mismatch_retransmit", statStaleMismatchRetrans, mutStat(statStaleMismatchRetrans, 3), xReported, xReported},
-		{"metadata_miss_fexit", statMetadataMissFexit, mutStat(statMetadataMissFexit, 3), xReported, xReported},
+		// A fexit miss with no failed insert or skipped fentry behind it is
+		// impossible; TestMetadataMissFexitBound has the bounded cases.
+		{"metadata_miss_fexit", statMetadataMissFexit, mutStat(statMetadataMissFexit, 3), xBlock(imp), xBlock(imp)},
 		{"metadata_miss_retransmit", statMetadataMissRetrans, mutStat(statMetadataMissRetrans, 3), xReported, xReported},
 		{"connect_v4mapped_skipped", statConnectV4Mapped, mutStat(statConnectV4Mapped, 3), xReported, xReported},
 		{"retransmit_failed_ignored", statRetransmitFailedIgn, mutStat(statRetransmitFailedIgn, 3), xReported, xReported},
@@ -156,12 +158,13 @@ func TestRuleMapperTable(t *testing.T) {
 		// Under the loss tolerance at the fixed rate, blocking a closed input.
 		{"retransmit misses", "recursion_misses_retransmit", func(r *agentRecord, _ string) { r.Recursion.MissesRetransmit = 4 }, xReported, xBlock(unl)},
 		{"go_queue_overflow", itemQueueOverflow, func(r *agentRecord, _ string) { r.MetricsPost["go_queue_overflow"] = 4 }, xReported, xBlock(unl)},
+		{"go_edge_cardinality_overflow", itemEdgeOverflow, func(r *agentRecord, _ string) { r.MetricsPost["go_edge_cardinality_overflow"] = 4 }, xReported, xBlock(unl)},
 
 		// A stat the agent has and the rule does not know.
 		{"unknown stat", "future_stat", func(r *agentRecord, kind string) {
 			*r = recWithStats(kind, map[string]uint64{"future_stat": 2})
 			r.CensusPre.Counters["future_stat"] = 0 // the agent reports it in both censuses
-		}, xReported, xBlock(unl)},
+		}, xBlock(imp), xBlock(imp)},
 	}
 	for _, c := range rows {
 		t.Run(c.name, func(t *testing.T) {

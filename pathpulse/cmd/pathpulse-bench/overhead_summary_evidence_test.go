@@ -746,8 +746,8 @@ func TestCrossoverRederivation(t *testing.T) {
 	wantRefusal(t, "file without block_failures", f.refusals(), "no block_failures key")
 }
 
-func TestSummarySchemaVersion3(t *testing.T) {
-	if summarySchemaVersion != 3 {
+func TestSummarySchemaVersion(t *testing.T) {
+	if summarySchemaVersion != 4 {
 		t.Errorf("summarySchemaVersion = %d", summarySchemaVersion)
 	}
 	f := newSumFixture(t, false)
@@ -755,7 +755,7 @@ func TestSummarySchemaVersion3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.SchemaVersion != 3 {
+	if s.SchemaVersion != 4 {
 		t.Errorf("schema_version = %d", s.SchemaVersion)
 	}
 }

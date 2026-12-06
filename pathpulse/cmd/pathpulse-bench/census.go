@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -60,6 +61,49 @@ type censusRecord struct {
 	Stuck        []censusEntry `json:"stuck,omitempty"`
 
 	StatSumsError string `json:"stat_sums_error,omitempty"`
+}
+
+// statSumIdentities are the exact identities between a total stat and its split
+// buckets. The two newest stats (repair connects and vanished lookups) are in
+// none of them.
+var statSumIdentities = []struct {
+	total string
+	parts []string
+}{
+	{statInsertFail, []string{statInsertFailE2big, statInsertFailLock, statInsertFailOther}},
+	{statMetadataMiss, []string{statMetadataMissFexit, statMetadataMissRetrans}},
+	{statRingReserveFailed, []string{statStartedReserveFail, statRetransmitReserveFail}},
+}
+
+// sumsError is the first sum identity the census's counters break, or "". It
+// is the daemon's own verdict when it recorded one; otherwise the bench checks
+// the snapshot itself (the counters as they stand, not their change over a
+// bracket), so a daemon that recorded no violation is not taken on its word. A
+// counter the snapshot lacks is not judged here: the stat read reports it.
+func (c *censusRecord) sumsError() string {
+	if c.StatSumsError != "" {
+		return c.StatSumsError
+	}
+	for _, id := range statSumIdentities {
+		total, ok := c.Counters[id.total]
+		if !ok {
+			continue
+		}
+		var sum uint64
+		complete := true
+		for _, p := range id.parts {
+			v, ok := c.Counters[p]
+			if !ok {
+				complete = false
+				break
+			}
+			sum += v
+		}
+		if complete && sum != total {
+			return fmt.Sprintf("%s = %d, but its parts %v sum to %d", id.total, total, id.parts, sum)
+		}
+	}
+	return ""
 }
 
 // unusableReason is why this census cannot feed H and R, or "" when it can.

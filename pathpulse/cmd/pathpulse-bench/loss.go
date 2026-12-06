@@ -27,9 +27,11 @@ var (
 // M_outer_post (taken after the generator stopped and the pipeline drained);
 // the inner bracket is the steady phase only.
 type lossResult struct {
-	// Item 1: (ring_reserve_failed + outcome_dropped + go_queue_overflow)
-	// over (connect_started + outcome + retransmit emitted + ring_reserve_failed
-	// + outcome_dropped), outer bracket.
+	// Item 1: (ring_reserve_failed + outcome_dropped + go_queue_overflow +
+	// recursion_misses_retransmit) over (connect_started + outcome + retransmit
+	// emitted + ring_reserve_failed + outcome_dropped +
+	// recursion_misses_retransmit), outer bracket. A skipped retransmit run is an
+	// event the agent never emitted, so it is in both.
 	EventLossNumerator   int64   `json:"event_loss_numerator"`
 	EventLossDenominator int64   `json:"event_loss_denominator"`
 	EventLossFraction    float64 `json:"event_loss_fraction"`
@@ -88,7 +90,7 @@ func computeLoss(outerPre, outerPost, innerPre, innerPost map[string]uint64, gen
 		emittedKeys[0], emittedKeys[1], emittedKeys[2],
 		"bpf_ring_reserve_failed", "bpf_outcome_dropped", "go_queue_overflow",
 		"go_events_processed", "bpf_metadata_insert_ok", "bpf_metadata_insert_fail",
-		"go_decode_errors", "go_ring_read_errors")
+		"go_decode_errors", "go_ring_read_errors", "bpf_recursion_misses_retransmit")
 	if err != nil {
 		return lossResult{}, fmt.Errorf("outer bracket: %w", err)
 	}
@@ -96,6 +98,7 @@ func computeLoss(outerPre, outerPost, innerPre, innerPost map[string]uint64, gen
 	ringFail, outcomeDropped, queueOverflow := o[3], o[4], o[5]
 	processed, insertOk, insertFail := o[6], o[7], o[8]
 	decodeErrors, ringReadErrors := o[9], o[10]
+	retransmitMisses := o[11]
 	runs, err := metricsFentryRuns(outerPre, outerPost)
 	if err != nil {
 		return lossResult{}, fmt.Errorf("outer bracket: %w", err)
@@ -112,8 +115,8 @@ func computeLoss(outerPre, outerPost, innerPre, innerPost map[string]uint64, gen
 	}
 
 	res := lossResult{
-		EventLossNumerator:        ringFail + outcomeDropped + queueOverflow,
-		EventLossDenominator:      started + outcome + retransmit + ringFail + outcomeDropped,
+		EventLossNumerator:        ringFail + outcomeDropped + queueOverflow + retransmitMisses,
+		EventLossDenominator:      started + outcome + retransmit + ringFail + outcomeDropped + retransmitMisses,
 		PipelineResidual:          started + outcome + retransmit - processed - queueOverflow - decodeErrors,
 		DecodeErrorsDelta:         decodeErrors,
 		RingReadErrorsDelta:       ringReadErrors,

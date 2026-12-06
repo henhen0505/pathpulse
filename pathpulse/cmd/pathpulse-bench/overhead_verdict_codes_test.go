@@ -476,11 +476,11 @@ func TestUnavailableRecursionOnAnOnArmFailsClosed(t *testing.T) {
 	if v.Publishable || v.CPUDelta.OnOff.Invalid != 1 {
 		t.Fatalf("publishable %v invalid %d", v.Publishable, v.CPUDelta.OnOff.Invalid)
 	}
-	want := blockFailure{Role: roleFixedOnOff, Block: 3, Arm: "on", AgentPresent: true, Code: codeGateInputsMissing, Cause: causeHarness}
+	want := blockFailure{Role: roleFixedOnOff, Block: 3, Arm: "on", AgentPresent: true, Code: codeAgentInputsMissing, Cause: causeAgent}
 	if len(v.BlockFailures) != 1 || v.BlockFailures[0] != want {
 		t.Errorf("block failures %+v, want %+v", v.BlockFailures, want)
 	}
-	if !hasReason(v.Unpublishable, "block 3 arm on: "+codeGateInputsMissing+" (harness)") {
+	if !hasReason(v.Unpublishable, "block 3 arm on: "+codeAgentInputsMissing+" (agent)") {
 		t.Errorf("reasons %v", v.Unpublishable)
 	}
 

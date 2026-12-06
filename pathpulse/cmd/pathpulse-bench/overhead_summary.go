@@ -35,8 +35,9 @@ const protocolInstancesPerSetup = 3
 
 // summarySchemaVersion is the schema of the summary JSON. Version 3 adds the
 // skipped-work bound label of a carried result and of the setup's maximum
-// adjusted upper bound.
-const summarySchemaVersion = 3
+// adjusted upper bound. Version 4 adds the counted-harm rows of every on arm
+// and loss repeat, used and replaced instances alike (agent_counted_harm).
+const summarySchemaVersion = 4
 
 // summaryNote is printed with every summary and recorded in it.
 const summaryNote = "four setups are four headlines, all published; apply Bonferroni if one is singled out."
@@ -844,6 +845,19 @@ type overheadSummary struct {
 	Setups            []setupSummary   `json:"setups"`
 	Memory            summaryMemory    `json:"memory"`
 	Replaced          []replacedRecord `json:"replaced_instances"`
+	// AgentHarm is the saturation characterization: the counted harm of every on
+	// arm and loss repeat, of the used instances' verdicts and, for a replaced
+	// instance, of the verdict in its hash-bound evidence.
+	AgentHarm []summaryHarmRow `json:"agent_counted_harm"`
+}
+
+// summaryHarmRow is a verdict's counted-harm row with the instance it belongs to.
+type summaryHarmRow struct {
+	Setup      string `json:"setup"`
+	InstanceID string `json:"instance_id"`
+	// Replaced marks a row from a replaced instance's evidence.
+	Replaced bool `json:"replaced"`
+	agentHarmRow
 }
 
 // buildOverheadSummary refuses unless every check passes, then summarizes.
@@ -867,8 +881,9 @@ func buildOverheadSummary(ins []summaryInput, labels []string, log instanceLogIn
 			InstanceType: h0.InstanceType, FixedLoad: h0.Fixed.Load, ClosedPresent: h0.Closed != nil,
 			DaemonFlags: h0.DaemonFlags,
 		},
-		Memory:   summaryMemory{BudgetBytes: ins[0].V.Memory.BudgetBytes},
-		Replaced: []replacedRecord{},
+		Memory:    summaryMemory{BudgetBytes: ins[0].V.Memory.BudgetBytes},
+		Replaced:  []replacedRecord{},
+		AgentHarm: []summaryHarmRow{},
 	}
 	for _, l := range labels {
 		var g []summaryInput
@@ -888,6 +903,19 @@ func buildOverheadSummary(ins []summaryInput, labels []string, log instanceLogIn
 			return overheadSummary{}, err
 		}
 		s.Setups = append(s.Setups, ss)
+		for _, in := range g {
+			for _, row := range in.V.AgentHarm {
+				s.AgentHarm = append(s.AgentHarm, summaryHarmRow{Setup: l, InstanceID: in.V.Host.InstanceID, agentHarmRow: row})
+			}
+		}
+		for _, rr := range replaced {
+			if rr.Setup != l || rr.Carried == nil {
+				continue
+			}
+			for _, row := range rr.Carried.AgentHarm {
+				s.AgentHarm = append(s.AgentHarm, summaryHarmRow{Setup: l, InstanceID: rr.InstanceID, Replaced: true, agentHarmRow: row})
+			}
+		}
 		s.Memory.MaxVmHWMBytes = max(s.Memory.MaxVmHWMBytes, ss.Memory.MaxVmHWM)
 		for _, in := range g {
 			s.Inputs = append(s.Inputs, recordInput("verdict:"+l, overheadInput{Path: in.Path, Raw: in.Raw}))
@@ -1052,6 +1080,13 @@ func (s overheadSummary) summary() string {
 		}
 	}
 	p("\nMemory overall: max VmHWM %.2f MiB, budget %.2f MiB: %s\n", mib(s.Memory.MaxVmHWMBytes), mib(s.Memory.BudgetBytes), s.Memory.VerdictCode)
+	replacedRows := 0
+	for _, r := range s.AgentHarm {
+		if r.Replaced {
+			replacedRows++
+		}
+	}
+	p("Counted harm: %d rows per on arm and loss repeat (%d from replaced instances), with their connects and per-connection rates, in agent_counted_harm\n", len(s.AgentHarm), replacedRows)
 	if len(s.Replaced) == 0 {
 		p("Replaced instances: none\n")
 	} else {

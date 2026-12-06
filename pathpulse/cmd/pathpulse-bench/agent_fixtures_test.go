@@ -42,7 +42,7 @@ func cleanEvidence(n uint64) accountingEvidence {
 // rules read, flat.
 func cleanMetrics() (pre, post map[string]uint64) {
 	m := func() map[string]uint64 {
-		return map[string]uint64{"go_queue_overflow": 0, "go_internal_inconsistency": 0, "go_events_processed": 0}
+		return map[string]uint64{"go_queue_overflow": 0, "go_edge_cardinality_overflow": 0, "go_internal_inconsistency": 0, "go_events_processed": 0}
 	}
 	return m(), m()
 }

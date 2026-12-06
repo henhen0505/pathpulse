@@ -12,6 +12,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -179,6 +180,18 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 			}
 		}
 	}
+	// An arm with no measured window is skipped by the checks below, which is only
+	// sound if the block already says why. A reason that names another arm, or
+	// none, leaves the arm unexplained.
+	for i := range b.Arms {
+		a := &b.Arms[i]
+		if a.WindowSeconds > 0 || !hasAgent(*a) {
+			continue
+		}
+		if !slices.ContainsFunc(reasons, func(r invalidReason) bool { return r.Arm == a.Label }) {
+			add(newInvalidReason(codeGateInputsMissing, a, "arm %s has no measured window and no recorded reason for it", a.Label))
+		}
+	}
 	hasCode := func(a *armResult, codes ...string) bool {
 		for _, r := range reasons {
 			if r.Arm != a.Label {
@@ -232,12 +245,6 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 		if !g.ExitClean && !hasCode(a, codeDaemonUncleanExit) {
 			add(newInvalidReason(codeDaemonUncleanExit, a, "arm %s records exit_clean false", a.Label))
 		}
-		// A gate that cannot see its input does not pass. An arm that already
-		// failed on the agent's side (the metrics read, say) has no counters for
-		// that reason, and says so.
-		if a.WindowSeconds > 0 && !g.Recursion.Available && !hasAgentCause(a) {
-			add(newInvalidReason(codeGateInputsMissing, a, "arm %s has no recursion counters (recursion_available is false), so the recursion gate cannot be applied", a.Label))
-		}
 		// A missing loss record always comes with an earlier agent reason; with
 		// none it is an edit.
 		if g.Loss == nil && !hasAgentCause(a) {
@@ -245,7 +252,7 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 		}
 		// The agent rules, one reason per code. An arm that already failed on the
 		// agent's side has no complete inputs for that reason and is not blamed
-		// again for them. An unavailable recursion record is reported above, and
+		// again for them. An unavailable recursion record is one of those inputs, and
 		// an old schema's absent ground truth is already in its missing terms.
 		armKind := kind
 		if a.Label != "on" {
@@ -262,6 +269,7 @@ func regateBlock(b overheadBlock, fields []armGateFields, load loadSpec, proto g
 		}
 	}
 
+	b.agentKind = kind
 	b.InvalidReasons = reasons
 	b.StealTriggeredBy = stealArms(b.Arms, proto.StealLimitPct)
 	b.Status, b.Reason = classifyReasons(reasons, b.Arms, proto.StealLimitPct)

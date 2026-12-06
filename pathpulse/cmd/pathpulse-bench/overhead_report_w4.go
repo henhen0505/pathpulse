@@ -15,7 +15,8 @@ package main
 //	c_p       run_time_ns / run_cnt of program p, from a calibration run
 //	L         events the agent never processed: stale_outcome_lost + ring drops
 //	          (started and retransmit reservations, outcome_dropped) +
-//	          go_queue_overflow + skipped retransmit runs
+//	          go_queue_overflow + go_edge_cardinality_overflow + skipped retransmit
+//	          runs
 //	c_e       agent CPU ns per processed event, from the same calibration (it
 //	          includes the daemon's fixed costs, so it is conservative)
 //	T_window  the arm's CPU window, in ns
@@ -412,7 +413,7 @@ type w4Result struct {
 	NTestSecond   int     `json:"n_test_second"`
 }
 
-const w4Formula = "100 x (sum_p misses_p x c_p + L x c_e) / T_window_ns; misses over the outer bracket, L = stale_outcome_lost + ring drops + go_queue_overflow + retransmit recursion misses"
+const w4Formula = "100 x (sum_p misses_p x c_p + L x c_e) / T_window_ns; misses over the outer bracket, L = stale_outcome_lost + ring drops + go_queue_overflow + go_edge_cardinality_overflow + retransmit recursion misses"
 
 // reason is the unpublishable reason this result raises, or "".
 func (w w4Result) reason() string {
@@ -526,6 +527,7 @@ func w4BlockBound(b overheadBlock, costs *bpfCosts) (w4Block, string) {
 	}
 	for _, item := range []struct{ kind, key string }{
 		{"stale_outcome_lost", statStaleOutcomeLost}, {"ring_drops", itemRingDrops}, {"go_queue_overflow", itemQueueOverflow},
+		{"go_edge_cardinality_overflow", itemEdgeOverflow},
 	} {
 		v, ok := g.Measures[item.key]
 		if !ok {

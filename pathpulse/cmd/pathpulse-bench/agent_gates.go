@@ -12,9 +12,12 @@ package main
 //     harm item that is not on the pre-registered list. Counted harm is
 //     reported, never blocking, and is published as a saturation
 //     characterization with per-connection rates.
+//   - A kernel stat the table does not list blocks in every kind, as
+//     agent_impossible: the table must cover the agent that ran.
 //   - Any input whose census is unstable or missing, whose dead-entry join
-//     failed, or whose ground truth is missing has inputs missing: it blocks
-//     as agent_inputs_missing. A gate that cannot see its input does not pass.
+//     failed, whose recursion counters are unavailable, or whose ground truth is
+//     missing has inputs missing: it blocks as agent_inputs_missing. A gate that
+//     cannot see its input does not pass.
 //
 // agentGateReasons is the only place these decisions are made. The block
 // re-gate, the loss run's no_unexplained flag and the verdict's loss section
@@ -22,9 +25,9 @@ package main
 //
 // Reading of "ring drops": BPF ring reservations and outcome_dropped only
 // (started_reserve_failed, retransmit_reserve_failed, outcome_dropped).
-// go_queue_overflow and retransmit recursion misses are not ring drops: they
-// block closed load, and under the fixed rate they are reported and enter the
-// W4 bound.
+// go_queue_overflow, go_edge_cardinality_overflow and retransmit recursion
+// misses are not ring drops: they block closed load, and under the fixed rate
+// they are reported and enter the skipped-work bound.
 
 import (
 	"fmt"
@@ -83,6 +86,7 @@ const (
 	// Measures that are not kernel stats.
 	itemDeadUnclaimed   = "dead_unclaimed"
 	itemQueueOverflow   = "go_queue_overflow"
+	itemEdgeOverflow    = "go_edge_cardinality_overflow"
 	itemInternalInconsi = "go_internal_inconsistency"
 	itemRingDrops       = "ring_drops"
 	itemH               = "H"
@@ -142,7 +146,9 @@ var statRules = []statRule{
 	{statOutcomeEmitted, "", actVolume, actVolume},
 	{statRetransmitEmitted, "", actVolume, actVolume},
 	{statInsertOK, "", actVolume, actVolume},
-	{statInsertFail, "", actVolume, actVolume},
+	// The total of the insert_fail buckets: zero-gated at the fixed rate, so a
+	// failure the buckets do not show still blocks.
+	{statInsertFail, codeAgentHarmUnlisted, actBlock, actVolume},
 	{statMetadataDeleteOK, "", actVolume, actVolume},
 	{statFentryEntered, "", actVolume, actVolume},
 	{statRingReserveFailed, "", actVolume, actVolume},
@@ -239,6 +245,11 @@ type agentGateResult struct {
 	// Accounting is H and R recomputed from the recorded censuses (or from the
 	// old schema's /metrics counters).
 	Accounting *exactAccounting
+	// GeneratorConnects is C, the connect calls the generator made over the
+	// bracket, from a ground-truth result that passed or failed; nil when there is
+	// none. F - C is then the AF_INET connects the host made that the generator
+	// did not.
+	GeneratorConnects *int64
 }
 
 // blocks reports whether any finding blocks.
@@ -265,6 +276,33 @@ func (g agentGateResult) connections() *int64 {
 		return &f
 	}
 	return nil
+}
+
+// otherConnects is F - C: the connects the hook saw that the generator did not
+// make. Nil unless both are known.
+func (g agentGateResult) otherConnects() *int64 {
+	f := g.connections()
+	if f == nil || g.GeneratorConnects == nil {
+		return nil
+	}
+	n := *f - *g.GeneratorConnects
+	return &n
+}
+
+// generatorConnects reads C from the ground-truth result that fits the kind,
+// when that result is a counted one (passed or failed).
+func (r agentRecord) generatorConnects(kind string) *int64 {
+	counted := func(status string) bool { return status == gtPass || status == gtFail }
+	var c int64
+	switch {
+	case kind == kindLossRun && r.GT != nil && !r.GT.Diagnostic && counted(r.GT.Status):
+		c = int64(r.GT.ConnectCalls)
+	case kind != kindLossRun && r.GTCPU != nil && r.GTCPU.Check != nil && counted(r.GTCPU.Status):
+		c = int64(r.GTCPU.Check.ConnectCalls)
+	default:
+		return nil
+	}
+	return &c
 }
 
 // strictKind is true for the kinds that keep the full gate.
@@ -307,8 +345,10 @@ func agentGateReasons(kind string, rec agentRecord) agentGateResult {
 			name string
 			rec  *censusRecord
 		}{{"pre", rec.CensusPre}, {"post", rec.CensusPost}} {
-			if c.rec != nil && c.rec.Status == censusStatusOK && c.rec.StatSumsError != "" {
-				block(codeAgentImpossible, "sum_checks", "census %s: %s", c.name, c.rec.StatSumsError)
+			if c.rec != nil && c.rec.Status == censusStatusOK {
+				if why := c.rec.sumsError(); why != "" {
+					block(codeAgentImpossible, "sum_checks", "census %s: %s", c.name, why)
+				}
 			}
 		}
 	}
@@ -392,14 +432,8 @@ func agentGateReasons(kind string, rec agentRecord) agentGateResult {
 	}
 	// A stat the agent has and the table does not know is not on the list.
 	for _, name := range unknownStats(rec, statsSource) {
-		v := stats[name]
-		if v == 0 {
-			continue
-		}
-		if strict {
-			res.Reported = append(res.Reported, agentMeasure{name, v})
-		} else {
-			block(codeAgentHarmUnlisted, name, "%d != 0: not on the pre-registered harm list", v)
+		if v := stats[name]; v != 0 {
+			block(codeAgentImpossible, name, "%d != 0: a stat the claim rule does not list", v)
 		}
 	}
 	// Ring drops as one figure for the characterization and the W4 bound.
@@ -440,6 +474,18 @@ func agentGateReasons(kind string, rec agentRecord) agentGateResult {
 		} else if rm.MissesRetransmit != 0 {
 			block(codeAgentHarmUnlisted, "recursion_misses_retransmit", "%d != 0: lost retransmit events block a closed input", rm.MissesRetransmit)
 		}
+		// A fexit that finds no entry is either an insert that failed or a connect
+		// whose fentry never ran (a recursion miss of connect_entry); any more is
+		// a lookup the design cannot produce. A repair connect's fexit miss moves
+		// neither side, so the bound holds with repair connects present.
+		if miss, ok := stats[statMetadataMissFexit]; ok {
+			if limit := stats[statInsertFail] + rm.MissesConnectEntry; miss > limit {
+				block(codeAgentImpossible, statMetadataMissFexit, "%d exceeds insert_fail %d plus connect_entry recursion misses %d: a fexit with no entry that no failed insert or skipped fentry explains",
+					miss, stats[statInsertFail], rm.MissesConnectEntry)
+			}
+		}
+	} else {
+		miss("the recursion counters are unavailable, so skipped program runs cannot be counted")
 	}
 
 	// --- Go-side counters, from /metrics. ---
@@ -467,6 +513,16 @@ func agentGateReasons(kind string, rec agentRecord) agentGateResult {
 		}
 	} else if !legacy {
 		miss("go_queue_overflow is absent from /metrics")
+	}
+	if v, ok := goDelta(itemEdgeOverflow); ok {
+		res.Measures[itemEdgeOverflow] = v
+		if strict {
+			res.Reported = append(res.Reported, agentMeasure{itemEdgeOverflow, v})
+		} else if v != 0 {
+			block(codeAgentHarmUnlisted, itemEdgeOverflow, "%d != 0: an edge the aggregator dropped blocks a closed input", v)
+		}
+	} else if !legacy {
+		miss("go_edge_cardinality_overflow is absent from /metrics")
 	}
 	if v, ok := goDelta("go_internal_inconsistency"); ok {
 		res.Measures[itemInternalInconsi] = v
@@ -501,6 +557,7 @@ func agentGateReasons(kind string, rec agentRecord) agentGateResult {
 
 	// --- Ground truth. ---
 	groundTruthFindings(kind, rec, legacy, &res, miss)
+	res.GeneratorConnects = rec.generatorConnects(kind)
 
 	if len(missing) > 0 {
 		res.Missing = missing

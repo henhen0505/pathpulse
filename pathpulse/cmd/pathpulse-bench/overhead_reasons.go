@@ -6,7 +6,9 @@ import "fmt"
 // Version 2 records invalid_reasons as objects (code, arm, cause, detail)
 // instead of free-text strings. Version 3 adds the census settle
 // (census_settle_ms) and the host clocksource, criu and AppArmor provenance.
-const overheadSchemaVersion = 3
+// Version 4 counts skipped retransmit runs (recursion_misses_retransmit) as lost
+// events in the event-loss fraction.
+const overheadSchemaVersion = 4
 
 // Reason causes: who is responsible for the arm or block being unusable.
 const (

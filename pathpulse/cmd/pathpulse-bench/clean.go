@@ -212,9 +212,9 @@ func claimBlockers(in claimInputs) []string {
 	add(math.IsNaN(in.Coverage) || in.Coverage < coverageFloor, "coverage_below_floor")
 	add(in.RotationMismatch, "rotation_mismatch")
 	add(!r.Available, "recursion_unavailable")
-	// Only connect_entry and connect_exit misses block: a state_change miss is
-	// reported with the W4 bound, and a retransmit miss falls under the loss
-	// tolerance.
+	// Only connect_entry and connect_exit misses block here: a state_change miss
+	// is reported and priced in the skipped-work bound, and a retransmit miss
+	// counts as lost events in the loss fraction, which the loss tolerance judges.
 	add(r.Available && (r.MissesConnectEntry != 0 || r.MissesConnectExit != 0), "recursion_misses_nonzero")
 	if in.Agent != nil {
 		for _, f := range in.Agent.Findings {

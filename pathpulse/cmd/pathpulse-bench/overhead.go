@@ -758,6 +758,10 @@ type overheadBlock struct {
 	// inFlight is the arm a fatal error stopped; runBlock sets it with the
 	// error and it is never written as part of a block.
 	inFlight *armResult
+
+	// agentKind is the input kind regateBlock judged the block's agent records
+	// under; empty on a block that was not re-gated. It is never written.
+	agentKind string
 }
 
 // armLabels returns the two arm labels for a mode, in canonical order.

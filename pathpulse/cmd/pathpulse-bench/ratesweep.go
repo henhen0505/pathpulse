@@ -444,8 +444,9 @@ type incompleteRatePoint struct {
 // ground truth (failed_dials_recorded, failed_dial_records_truncated and
 // established_after_dial_error_unchecked). Version 5 adds the cost calibration's
 // pinned settings to bench_config (cost_calibration, self_target) and the inner
-// and CPU bracket lengths of each repeat.
-const rateSweepSchemaVersion = 5
+// and CPU bracket lengths of each repeat. Version 6 counts skipped retransmit
+// runs (recursion_misses_retransmit) as lost events in the event-loss fraction.
+const rateSweepSchemaVersion = 6
 
 type rateSweepReport struct {
 	reportHeader

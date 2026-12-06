@@ -151,6 +151,9 @@ type carriedEvidence struct {
 	CPU *carriedCPU `json:"cpu,omitempty"`
 	// CPUNote says why there is or is not a CPU result carried.
 	CPUNote string `json:"cpu_note"`
+	// AgentHarm is the counted-harm rows of the evidence's verdict, if it holds
+	// one; the summary lists them with the used instances' rows.
+	AgentHarm []agentHarmRow `json:"-"`
 	// OnArms is the number of on arms with a VmHWM, MaxVmHWMBytes the largest.
 	OnArms           int    `json:"on_arms_with_vm_hwm"`
 	MaxVmHWMBytes    uint64 `json:"max_vm_hwm_bytes"`
@@ -401,6 +404,8 @@ func verdictDerivationChecks(path string, v overheadVerdict) []string {
 	c := v.CPUDelta
 	xo := c.CrossoverCI
 	xoOK := xo != nil && xo.Error == ""
+	out = append(out, skippedWorkChecks(path, c)...)
+	out = append(out, harmRowChecks(path, v.AgentHarm)...)
 	if xoOK {
 		switch {
 		case !isFinite(xo.High) || !isFinite(xo.RateAdjustment) || !isFinite(xo.W4Pct) || !isFinite(xo.AdjustedHigh) || !isFinite(xo.Estimate) || !isFinite(xo.MeanTestFirst) || !isFinite(xo.MeanTestSecond):
@@ -431,6 +436,126 @@ func verdictDerivationChecks(path string, v overheadVerdict) []string {
 			}
 			if !(math.Abs(*c.QuotedAdjustedHigh-want) <= derivationTolerance) {
 				out = append(out, fmt.Sprintf("%s: quoted_adjusted_high %v is not the larger of the t and crossover adjusted bounds (%v)", path, *c.QuotedAdjustedHigh, want))
+			}
+		}
+	}
+	return out
+}
+
+// closeTo is whether a re-derived value matches the recorded one, relative to
+// the larger of 1 and the recorded magnitude.
+func closeTo(got, want float64) bool {
+	return math.Abs(got-want) <= derivationTolerance*math.Max(1, math.Abs(want))
+}
+
+// skippedWorkChecks re-derives what the summary cannot recompute from its own
+// inputs, the skipped-work bound: the headline's bound is the result's, the
+// result's is the mean of its blocks', each block's is its terms priced at the
+// calibration's costs, and the crossover and sign-flip bounds are the same
+// bound weighted as they weight their groups.
+func skippedWorkChecks(path string, c headlineResult) []string {
+	if c.W4 == nil || c.W4BoundPct == nil {
+		return nil
+	}
+	w, bound := c.W4, *c.W4BoundPct
+	var out []string
+	add := func(format string, args ...any) {
+		out = append(out, fmt.Sprintf("%s: skipped-work bound: "+format, append([]any{path}, args...)...))
+	}
+	if w.Status != w4Computed {
+		if bound != 0 {
+			add("the headline's bound is %v but the bound was not computed (%s)", bound, w.Status)
+		}
+		return out
+	}
+	if !closeTo(bound, w.BoundPct) {
+		add("the headline's w4_bound_pct %v is not the result's bound_pct %v", bound, w.BoundPct)
+	}
+	if n := len(w.Blocks); n > 0 {
+		var sum float64
+		for _, b := range w.Blocks {
+			sum += b.BoundPct
+		}
+		if want := sum / float64(n); !closeTo(w.BoundPct, want) {
+			add("bound_pct %v is not the mean %v of its %d blocks", w.BoundPct, want, n)
+		}
+	} else if w.BoundPct != 0 {
+		add("bound_pct is %v with no blocks", w.BoundPct)
+	}
+	if w.NTestFirst+w.NTestSecond > len(w.Blocks) {
+		add("the order groups hold %d blocks, the result has %d", w.NTestFirst+w.NTestSecond, len(w.Blocks))
+	}
+	for _, b := range w.Blocks {
+		out = append(out, skippedWorkBlockChecks(path, w, b)...)
+	}
+	if xo := c.CrossoverCI; xo != nil && xo.Error == "" && w.NTestFirst > 0 && w.NTestSecond > 0 {
+		if want := (w.SumTestFirst/float64(w.NTestFirst) + w.SumTestSecond/float64(w.NTestSecond)) / 2; !closeTo(xo.W4Pct, want) {
+			add("the crossover's w4_bound_pct %v is not the group-weighted mean %v", xo.W4Pct, want)
+		}
+	}
+	if sf := c.SignFlipCI; sf != nil && sf.Error == "" && !closeTo(sf.W4Pct, bound) {
+		add("the sign-flip's w4_bound_pct %v is not the headline's %v", sf.W4Pct, bound)
+	}
+	return out
+}
+
+// skippedWorkBlockChecks re-prices one block's bound from its recorded terms.
+func skippedWorkBlockChecks(path string, w *w4Result, b w4Block) []string {
+	var out []string
+	add := func(format string, args ...any) {
+		out = append(out, fmt.Sprintf("%s: skipped-work bound block %d: "+format, append([]any{path, b.Block}, args...)...))
+	}
+	var lost int64
+	for _, n := range b.LostByKind {
+		lost += n
+	}
+	if lost != b.LostEvents {
+		add("lost_events %d is not the sum %d of its parts", b.LostEvents, lost)
+	}
+	if w.Costs == nil {
+		add("the result records no costs to price it with")
+		return out
+	}
+	var miss float64
+	for _, p := range w4Programs {
+		m := b.MissesByProgram[p]
+		if m == 0 {
+			continue
+		}
+		c := w.Costs.ProgramNS[p]
+		if c == nil {
+			add("%d misses of %s have no recorded cost", m, p)
+			return out
+		}
+		miss += float64(m) * *c
+	}
+	if !closeTo(b.MissCostNS, miss) {
+		add("misses_cost_ns %v is not %v, its misses at the recorded costs", b.MissCostNS, miss)
+	}
+	if want := float64(b.LostEvents) * w.Costs.EventNS; !closeTo(b.LostCostNS, want) {
+		add("lost_events_cost_ns %v is not %v, %d events at %v ns", b.LostCostNS, want, b.LostEvents, w.Costs.EventNS)
+	}
+	if !(b.WindowSeconds > 0) {
+		add("window_seconds is %v", b.WindowSeconds)
+		return out
+	}
+	if want := 100 * (b.MissCostNS + b.LostCostNS) / (b.WindowSeconds * 1e9); !closeTo(b.BoundPct, want) {
+		add("bound_pct %v is not %v from its terms", b.BoundPct, want)
+	}
+	return out
+}
+
+// harmRowChecks checks the counted-harm rows' own arithmetic: a known kind and
+// F - C as recorded.
+func harmRowChecks(path string, rows []agentHarmRow) []string {
+	var out []string
+	for _, r := range rows {
+		if !slices.Contains([]string{kindFixedBlock, kindClosedBlock, kindExcludedBlock, kindLossRun}, r.Kind) {
+			out = append(out, fmt.Sprintf("%s: counted-harm row %s %s has kind %q", path, r.Role, r.Where, r.Kind))
+		}
+		if r.Connections != nil && r.GeneratorConnects != nil {
+			if r.OtherConnects == nil || *r.OtherConnects != *r.Connections-*r.GeneratorConnects {
+				out = append(out, fmt.Sprintf("%s: counted-harm row %s %s: connects_not_generated is not F %d minus C %d", path, r.Role, r.Where, *r.Connections, *r.GeneratorConnects))
 			}
 		}
 	}
@@ -551,7 +676,7 @@ func evidenceVerdictChecks(where string, e instanceLogEntry, f evidenceFile, hos
 // if valid and not favorable, and its on-arm VmHWM.
 func carryVerdict(inst string, v overheadVerdict, ctx replacementContext) carriedEvidence {
 	c := v.CPUDelta
-	ce := carriedEvidence{CPUNote: "no valid CPU section"}
+	ce := carriedEvidence{CPUNote: "no valid CPU section", AgentHarm: v.AgentHarm}
 	st := c.OnOff.Headline.Stats
 	valid := c.CIHigh != nil && c.AdjustedCIHigh != nil && c.QuotedAdjustedHigh != nil &&
 		isFinite(*c.AdjustedCIHigh) && isFinite(*c.QuotedAdjustedHigh) && isFinite(st.Mean) && isFinite(st.CILow) && isFinite(st.CIHigh) &&
@@ -869,6 +994,7 @@ func ledgerEvidenceChecks(where string, e instanceLogEntry, files []evidenceFile
 			}
 			cv := carryVerdict(e.InstanceID, v, ctx)
 			ce.CPU, ce.CPUNote = cv.CPU, cv.CPUNote
+			ce.AgentHarm = cv.AgentHarm
 			if ce.CPU == nil {
 				if b := favorableBlocker(e.InstanceID, v, ctx.Budget); b != nil {
 					ce.CPU, ce.CPUNote = b, "favorable CPU result with a result-dependent reason: blocks within"

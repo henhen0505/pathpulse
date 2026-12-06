@@ -391,6 +391,10 @@ func TestSummaryRederivesTheW4Term(t *testing.T) {
 	f := newSumFixture(t, false)
 	c := &f.ins[1].V.CPUDelta
 	c.W4BoundPct = ptr(0.25)
+	c.W4 = consistentSkippedWork(0.25)
+	if c.SignFlipCI != nil {
+		c.SignFlipCI.W4Pct = 0.25
+	}
 	c.AdjustedCIHigh = ptr(*c.CIHigh + *c.RateShortfallAdjustmentPct + 0.25)
 	c.CrossoverCI.W4Pct = 0.25
 	c.CrossoverCI.AdjustedHigh = c.CrossoverCI.High + c.CrossoverCI.RateAdjustment + 0.25

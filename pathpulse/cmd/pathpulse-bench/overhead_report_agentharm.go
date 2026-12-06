@@ -9,7 +9,7 @@ package main
 //
 // Every on arm of every on-off input and every repeat of the loss run is a row,
 // whatever its status, so a block the gates dropped still shows what the agent
-// did in it. A row's kind is the one the rules judged it under, so what counted
+// did in it. A row's kind is the one the re-gate judged it under, so what counted
 // as harm there is what the row lists.
 
 import "fmt"
@@ -21,8 +21,13 @@ type agentHarmRow struct {
 	Status string `json:"status"`
 	Kind   string `json:"kind"`
 	// Connections is F, the AF_INET connects the hook saw over the bracket; nil
-	// when exact accounting could not be formed.
-	Connections *int64 `json:"connections"`
+	// when exact accounting could not be formed. It is host-wide, so it is the
+	// denominator of the per-connection rates and is shown with C, the connects
+	// the generator made (nil without a counted ground-truth result), and F - C,
+	// the connects of everything else on the host.
+	Connections       *int64 `json:"connections"`
+	GeneratorConnects *int64 `json:"generator_connects"`
+	OtherConnects     *int64 `json:"connects_not_generated"`
 	// Counted is the counted harm, Reported the events that are reported only.
 	Counted  []agentMeasure `json:"counted_harm"`
 	Reported []agentMeasure `json:"reported"`
@@ -36,6 +41,7 @@ type agentHarmRow struct {
 func harmRow(role, where, status string, g agentGateResult) agentHarmRow {
 	row := agentHarmRow{
 		Role: role, Where: where, Status: status, Kind: g.Kind, Connections: g.connections(),
+		GeneratorConnects: g.GeneratorConnects, OtherConnects: g.otherConnects(),
 		Counted: g.Counted, Reported: g.Reported, PerConnection: map[string]float64{}, BlockingCodes: []string{},
 	}
 	if row.Counted == nil {
@@ -54,42 +60,27 @@ func harmRow(role, where, status string, g agentGateResult) agentHarmRow {
 	return row
 }
 
-// blockKindForHarm is the kind the re-gate judged block b under: a closed-load
-// block is closed; a fixed-rate block that is valid on every count the agent
-// rules did not add is the claim input; anything else is excluded.
-func blockKindForHarm(b overheadBlock, load loadSpec, stealLimitPct float64) string {
-	var kept []invalidReason
-	for _, r := range b.InvalidReasons {
-		switch r.Code {
-		case codeAgentResidual, codeAgentImpossible, codeAgentHarmUnlisted, codeGroundTruthMismatch, codeAgentInputsMissing, codeHostTCPRepair:
-			continue
-		}
-		kept = append(kept, r)
-	}
-	if status, _ := classifyReasons(kept, b.Arms, stealLimitPct); status != blockValid {
+// blockKindForHarm is the kind regateBlock recorded for block b, the one its
+// agent records were judged under. A block that was not re-gated has none and is
+// read as excluded, the kind that never relaxes a finding.
+func blockKindForHarm(b overheadBlock) string {
+	if b.agentKind == "" {
 		return kindExcludedBlock
 	}
-	if load.Kind == loadClosed {
-		return kindClosedBlock
-	}
-	return kindFixedBlock
+	return b.agentKind
 }
 
 // agentHarmFor lists the rows of the re-gated on-off inputs and the loss run.
 func agentHarmFor(onoffs []roleInput, loss *lossRunInput) []agentHarmRow {
 	rows := []agentHarmRow{}
 	for _, r := range onoffs {
-		load, err := parseLoadSpec(r.In.Rep.Load)
-		if err != nil {
-			continue // regating refused an unparsable load
-		}
 		for _, b := range r.In.Rep.Blocks {
 			for i := range b.Arms {
 				a := &b.Arms[i]
 				if a.Agent == nil {
 					continue
 				}
-				kind := blockKindForHarm(b, load, protocolStealLimitPct)
+				kind := blockKindForHarm(b)
 				g := agentGateReasons(kind, agentRecordForArm(a.Agent, a.GroundTruthCPU))
 				rows = append(rows, harmRow(r.Role, fmt.Sprintf("block %d arm %s", b.Index, a.Label), b.Status, g))
 			}

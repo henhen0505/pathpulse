@@ -32,7 +32,7 @@ func lossMaps(extra map[string]uint64) (pre, post map[string]uint64) {
 		"bpf_connect_started_emitted", "bpf_outcome_emitted", "bpf_retransmit_emitted",
 		"bpf_ring_reserve_failed", "bpf_outcome_dropped", "go_queue_overflow",
 		"go_events_processed", "bpf_metadata_insert_ok", "bpf_metadata_insert_fail",
-		"go_decode_errors", "go_ring_read_errors", "bpf_started_reserve_failed",
+		"go_decode_errors", "go_ring_read_errors", "bpf_started_reserve_failed", "bpf_recursion_misses_retransmit",
 	} {
 		pre[k] = 7
 		post[k] = 7 + lossBase[k] + extra[k]
@@ -58,6 +58,8 @@ func TestComputeLoss(t *testing.T) {
 		{name: "clean", gen: 100, wantDen: 160},
 		{name: "ring reserve failed", outer: map[string]uint64{"bpf_ring_reserve_failed": 3}, gen: 100, wantNum: 3, wantDen: 163},
 		{name: "outcome dropped", outer: map[string]uint64{"bpf_outcome_dropped": 2}, gen: 100, wantNum: 2, wantDen: 162},
+		// A skipped retransmit run is an event never emitted: in both terms.
+		{name: "retransmit recursion misses", outer: map[string]uint64{"bpf_recursion_misses_retransmit": 5}, gen: 100, wantNum: 5, wantDen: 165},
 		{name: "queue overflow", outer: map[string]uint64{"go_queue_overflow": 4}, gen: 100, wantNum: 4, wantDen: 160, wantResid: -4},
 		{name: "extra started", outer: map[string]uint64{"bpf_connect_started_emitted": 7}, gen: 100, wantDen: 167, wantResid: 7, wantGap: -7},
 		{name: "started reserve failed is a fentry run", outer: map[string]uint64{"bpf_started_reserve_failed": 3}, gen: 103, wantDen: 160},
@@ -161,6 +163,12 @@ func TestComputeLossErrors(t *testing.T) {
 			mutate:  func(pre, _, _, _ map[string]uint64) { delete(pre, "go_queue_overflow") },
 			gen:     100,
 			wantErr: "go_queue_overflow",
+		},
+		{
+			name:    "outer pre missing retransmit recursion misses",
+			mutate:  func(pre, _, _, _ map[string]uint64) { delete(pre, "bpf_recursion_misses_retransmit") },
+			gen:     100,
+			wantErr: "bpf_recursion_misses_retransmit",
 		},
 		{
 			name:    "inner post missing key",

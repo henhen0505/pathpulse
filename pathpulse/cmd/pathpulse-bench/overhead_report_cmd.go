@@ -32,8 +32,10 @@ import (
 // the failed dial windows to the ground truth. Version 6 follows the rate-sweep
 // schema that makes the cost calibration a ledger role, and adds the bound's
 // ratio to the CPU interval's half-width (bound_over_ci_half_width, null with a
-// reason when it is not finite).
-const verdictSchemaVersion = 6
+// reason when it is not finite). Version 7 follows the report schemas whose loss
+// fraction counts skipped retransmit runs, and adds the generator's connects and
+// the other connects (F - C) to each counted-harm row.
+const verdictSchemaVersion = 7
 
 // minPublishBlocks is the fewest valid on-off blocks a publishable result
 // may rest on.
@@ -725,6 +727,9 @@ func (v overheadVerdict) summary() string {
 			conn := "n/a"
 			if r.Connections != nil {
 				conn = fmt.Sprint(*r.Connections)
+			}
+			if r.GeneratorConnects != nil && r.OtherConnects != nil {
+				conn += fmt.Sprintf(" (generator %d, other %d)", *r.GeneratorConnects, *r.OtherConnects)
 			}
 			p("  %s %s [%s, %s] connects %s:", r.Role, r.Where, r.Status, r.Kind, conn)
 			for _, m := range r.Counted {
