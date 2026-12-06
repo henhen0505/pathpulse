@@ -27,7 +27,9 @@ import (
 // inputs[] and the host block. Version 3 adds the W4 bound (w4_bound_pct and
 // w4 on the CPU headline, w4_bound_pct on the crossover and sign-flip checks),
 // the agent's counted harm, and the preempt kernel config on the host block.
-const verdictSchemaVersion = 3
+// Version 4 follows the report schemas that record the census settle; the
+// summary refuses version 3.
+const verdictSchemaVersion = 4
 
 // minPublishBlocks is the fewest valid on-off blocks a publishable result
 // may rest on.

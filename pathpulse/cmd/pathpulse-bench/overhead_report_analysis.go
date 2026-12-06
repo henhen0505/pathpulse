@@ -100,6 +100,9 @@ func inputRefusals(in overheadInput) (hard, dirty []string) {
 	if v := rep.Provenance.Host.BPFStatsEnabled; v != "0" {
 		hard = append(hard, fmt.Sprintf("bpf_stats_enabled is %q, not \"0\"", v))
 	}
+	if v := rep.Provenance.Host.Clocksource; !clocksourceAllowed(v) {
+		hard = append(hard, fmt.Sprintf("clocksource is %q, not one of %s", v, strings.Join(clocksourceAllowlist, ", ")))
+	}
 	dirty = append(dirty, binaryProblems("bench binary", rep.Provenance.BenchBinary)...)
 	if rep.OverheadMode != overheadOnOff {
 		return hard, dirty

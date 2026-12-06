@@ -397,6 +397,9 @@ type reconcileConfig struct {
 	// records not_taken censuses. censusFor nil means the live source.
 	DaemonSocket string
 	censusFor    func(socketPath string) censusSource
+	// settleClock is the clock the closing census settles on; the zero value
+	// records no settle.
+	settleClock settleClock
 
 	// runTrial runs one trial; nil means runReconcileTrial.
 	runTrial func(ctx context.Context, cfg reconcileConfig, index int, plan []string) (reconcileTrial, error)
@@ -520,6 +523,7 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 		return reconcileTrial{}, fmt.Errorf("dialer ran for %v", runEnd.Sub(runStart))
 	}
 	generatorDrained := dialer.Wait(reconcileDialTimeout)
+	settling := censusSettling{Clock: cfg.settleClock, DrainEndNS: cfg.settleClock.nowNS(), Drained: generatorDrained}
 
 	stable, err := waitDrain(ctx, func() (map[string]uint64, error) { return fetchMetrics(client, base) })
 	if err != nil {
@@ -530,6 +534,9 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 		return reconcileTrial{}, fmt.Errorf("T1: %w", err)
 	}
 	stealEnd := readStealSample()
+	if err := settling.wait(ctx); err != nil {
+		return reconcileTrial{}, err
+	}
 	m1, err := fetchMetrics(client, base)
 	if err != nil {
 		return reconcileTrial{}, fmt.Errorf("M1: %w", err)
@@ -538,7 +545,7 @@ func runReconcileTrial(ctx context.Context, cfg reconcileConfig, index int, plan
 		return reconcileTrial{}, err
 	}
 	// Quiescent point: dialer done and pipeline drained.
-	evidence.closeAccounting(ctx, censusSrc)
+	evidence.closeAccounting(ctx, censusSrc, settling)
 
 	d, err := computeReconcileDeltas(m0, m1)
 	if err != nil {
@@ -750,6 +757,7 @@ func runReconcileCmd(ctx context.Context, args []string) error {
 		SuccessAddr:     successAddr,
 		RefusedAddr:     refusedAddr,
 		DaemonSocket:    *daemonSocket,
+		settleClock:     liveSettleClock(),
 		Out:             *out,
 		Provenance:      collectProvenance(liveProvenance, *agentPID, daemonMetrics, *instanceType, benchConfig),
 	}

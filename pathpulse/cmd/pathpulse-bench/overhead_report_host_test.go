@@ -35,7 +35,7 @@ func writeRaw(t *testing.T, v any) string {
 
 func TestSchemaV1Refused(t *testing.T) {
 	rep := ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas, nil)
-	for _, v := range []int{0, 1} {
+	for _, v := range []int{0, 1, overheadSchemaVersion - 1} {
 		rep.SchemaVersion = v
 		path := writeRaw(t, rep)
 		_, err := loadOverheadInput(path)
@@ -52,9 +52,9 @@ func TestSchemaV1Refused(t *testing.T) {
 	if _, err := loadOverheadInput(path); err == nil || !strings.Contains(err.Error(), "schema_version is missing") {
 		t.Errorf("missing schema_version: %v", err)
 	}
-	rep.SchemaVersion = 2
+	rep.SchemaVersion = overheadSchemaVersion
 	if _, err := loadOverheadInput(writeRaw(t, rep)); err != nil {
-		t.Errorf("schema 2: %v", err)
+		t.Errorf("current schema: %v", err)
 	}
 	if err := probeSchemaVersion("x.json", []byte(`{"schema_version": 5}`), 2); err != nil {
 		t.Errorf("probe of a newer schema: %v", err)

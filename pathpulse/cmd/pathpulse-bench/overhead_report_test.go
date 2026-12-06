@@ -86,7 +86,7 @@ func ohrReport(mode, load string, deltas, pct []float64) overheadReport {
 			BenchBinary:  cleanBinary(),
 			DaemonBinary: cleanBinary(),
 			Host: hostInfo{
-				KernelRelease: "6.6.0", VCPUs: 4, PreemptMode: "voluntary", BPFStatsEnabled: "0",
+				KernelRelease: "6.6.0", VCPUs: 4, PreemptMode: "voluntary", BPFStatsEnabled: "0", Clocksource: "tsc",
 				BootID: ohrBootID, BootIDEnd: ohrBootID, MachineID: ohrMachineID, InstanceID: "i-0123456789abcdef0",
 				ConfigHZ: "250", ConfigIRQTimeAccounting: "y", ConfigVirtCPUAccountGen: "not set", ConfigNoHZFull: "not set", NoHZFull: "none",
 				ConfigPreemptRCU: "y", ConfigPreemptDynamic: "y", ConfigPreemptLazy: "not set",
@@ -611,6 +611,8 @@ func TestRefusals(t *testing.T) {
 		{"bpf warning", func(r *overheadReport) { on0(r).BPFMemWarning = "bpftool missing" }, nil, "bpf_kernel_mem_warning"},
 		{"bpf stats on", func(r *overheadReport) { r.Provenance.Host.BPFStatsEnabled = "1" }, nil, "bpf_stats_enabled"},
 		{"bpf stats on aa", nil, func(r *overheadReport) { r.Provenance.Host.BPFStatsEnabled = "unavailable: x" }, "bpf_stats_enabled"},
+		{"clocksource jiffies", func(r *overheadReport) { r.Provenance.Host.Clocksource = "jiffies" }, nil, "clocksource"},
+		{"clocksource unavailable aa", nil, func(r *overheadReport) { r.Provenance.Host.Clocksource = "unavailable: x" }, "clocksource"},
 		{"load mismatch", nil, func(r *overheadReport) { r.Load = "fixed:2000" }, "load differs"},
 		{"warmup mismatch", nil, func(r *overheadReport) { r.Provenance.BenchConfig.(map[string]any)["warmup"] = "5s" }, "warmup differs"},
 		{"steady mismatch", nil, func(r *overheadReport) { r.Provenance.BenchConfig.(map[string]any)["steady"] = "30s" }, "steady differs"},

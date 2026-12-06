@@ -4,8 +4,9 @@ import "fmt"
 
 // overheadSchemaVersion is the schema of the overhead and calibrate reports.
 // Version 2 records invalid_reasons as objects (code, arm, cause, detail)
-// instead of free-text strings.
-const overheadSchemaVersion = 2
+// instead of free-text strings. Version 3 adds the census settle
+// (census_settle_ms) and the host clocksource, criu and AppArmor provenance.
+const overheadSchemaVersion = 3
 
 // Reason causes: who is responsible for the arm or block being unusable.
 const (

@@ -118,7 +118,9 @@ func counterSet(started, outcome, retransmit, ringFail, outcomeDropped, queueOve
 // first few reads and whose other counters never move, so the event-loss
 // denominator is positive and the drain is immediately stable.
 func risingMetrics(call int) fakeReply {
-	return okReply(allCounters(map[string]uint64{"bpf_connect_started_emitted": 10 * uint64(min(call, 3))}))
+	return okReply(allCounters(map[string]uint64{"bpf_connect_started_emitted": 10 * uint64(min(call, 3)),
+		"uptime_seconds": stubDaemonUptime + uint64(call),
+	}))
 }
 
 // TestRunRatePointAccounting pins the run sequence and the loss items. The
@@ -549,6 +551,7 @@ func TestRateSweepCmdReport(t *testing.T) {
 			"bpf_ring_reserve_failed":     uint64(call),
 			"go_ring_polls":               5 * uint64(call),
 			"bpf_connect_started_emitted": 10 * uint64(min(max(call-1, 0)%7, 3)),
+			"uptime_seconds":              stubDaemonUptime + uint64(call),
 		}))
 	}
 	top := func(int) fakeReply { return okReply(topBody(1_000)) }
@@ -1073,5 +1076,29 @@ func TestRunRatePointMissingNewKeys(t *testing.T) {
 				t.Fatalf("runRatePoint error = %v, want containing %q", err, key)
 			}
 		})
+	}
+}
+
+// A repeat waits out the census settle after its generator drains, then records
+// how long it waited.
+func TestRunRatePointSettlesBeforeTheClosingCensus(t *testing.T) {
+	skipIfShort(t)
+	fastSequence(t)
+	fakePATH(t, map[string]string{})
+	target := selfTarget(t)
+	d := newFakeDaemon(t, risingMetrics, func(int) fakeReply { return okReply(topBody(1_000)) })
+	fake := &settleFake{}
+	cfg := quickRateConfig(d, target)
+	cfg.settleClock = fake.clock()
+
+	res, err := runRatePoint(context.Background(), cfg, 200, 0, target)
+	if err != nil {
+		t.Fatalf("runRatePoint: %v", err)
+	}
+	if !slices.Equal(fake.sleeps, []time.Duration{censusSettle}) {
+		t.Errorf("settle sleeps = %v, want [%v]", fake.sleeps, censusSettle)
+	}
+	if res.CensusSettleMS == nil || *res.CensusSettleMS != minCensusSettleMS || res.LoadDrained != res.GeneratorDrained || !res.LoadDrained {
+		t.Errorf("settle %v, load drained %v, generator drained %v", res.CensusSettleMS, res.LoadDrained, res.GeneratorDrained)
 	}
 }

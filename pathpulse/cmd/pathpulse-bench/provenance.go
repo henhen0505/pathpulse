@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -95,6 +96,14 @@ type hostInfo struct {
 	NoHZFull             string `json:"nohz_full"`
 	Cmdline              string `json:"cmdline"`
 
+	// Clocksource is the kernel's current clocksource. CRIU is "absent" or the
+	// path of the criu binary; AppArmorRestrictUnprivilegedUserns is the raw
+	// sysctl value or "absent". The last two show whether this host could run the
+	// CRIU or TCP_REPAIR connects the protocol excludes.
+	Clocksource                        string `json:"clocksource"`
+	CRIU                               string `json:"criu"`
+	AppArmorRestrictUnprivilegedUserns string `json:"apparmor_restrict_unprivileged_userns"`
+
 	TCPMaxTWBuckets string `json:"tcp_max_tw_buckets"`
 	// The three TCP sysctls again at the end of the run, set by finishProvenance:
 	// a value different from the start means it changed during the run.
@@ -129,6 +138,7 @@ type provenanceSources struct {
 	benchBuildInfo  func() (*debug.BuildInfo, bool)
 	daemonBuildInfo func(exePath string) (*debug.BuildInfo, error)
 	numCPU          func() int
+	lookPath        func(file string) (string, error)
 	now             func() time.Time
 }
 
@@ -137,6 +147,7 @@ var liveProvenance = provenanceSources{
 	benchBuildInfo:  debug.ReadBuildInfo,
 	daemonBuildInfo: buildinfo.ReadFile,
 	numCPU:          runtime.NumCPU,
+	lookPath:        exec.LookPath,
 	now:             time.Now,
 }
 
@@ -152,6 +163,8 @@ const (
 	tcpTWReusePath       = "/proc/sys/net/ipv4/tcp_tw_reuse"
 	somaxconnPath        = "/proc/sys/net/core/somaxconn"
 	tcpMaxTWBucketsPath  = "/proc/sys/net/ipv4/tcp_max_tw_buckets"
+
+	apparmorUsernsPath = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
 
 	bootIDPath    = "/proc/sys/kernel/random/boot_id"
 	machineIDPath = "/etc/machine-id"
@@ -175,6 +188,31 @@ func readInstanceID(src provenanceSources) string {
 		v = v[:40] + "..."
 	}
 	return unavailable(fmt.Sprintf("%s %q is not an instance id", assetTagPath, v))
+}
+
+// readCRIU is "absent" when criu is not on the PATH, else the path found.
+func readCRIU(src provenanceSources) string {
+	path, err := src.lookPath("criu")
+	switch {
+	case err == nil:
+		return path
+	case errors.Is(err, exec.ErrNotFound):
+		return "absent"
+	}
+	return unavailable(err.Error())
+}
+
+// readAppArmorUserns is the raw value of the AppArmor unprivileged-userns
+// sysctl, or "absent" on a kernel without it.
+func readAppArmorUserns(src provenanceSources) string {
+	data, err := src.readFile(apparmorUsernsPath)
+	switch {
+	case err == nil:
+		return strings.TrimSpace(string(data))
+	case errors.Is(err, fs.ErrNotExist):
+		return "absent"
+	}
+	return unavailableErr(err)
 }
 
 // readNoHZFull reads the runtime nohz_full CPU list. The file exists on
@@ -271,6 +309,9 @@ func collectHost(src provenanceSources) hostInfo {
 	h.TCPTWReuse = readTrimmed(src, tcpTWReusePath)
 	h.Somaxconn = readTrimmed(src, somaxconnPath)
 	h.TCPMaxTWBuckets = readTrimmed(src, tcpMaxTWBucketsPath)
+	h.Clocksource = readTrimmed(src, clocksourcePath)
+	h.CRIU = readCRIU(src)
+	h.AppArmorRestrictUnprivilegedUserns = readAppArmorUserns(src)
 	h.BootID = readTrimmed(src, bootIDPath)
 	h.MachineID = readTrimmed(src, machineIDPath)
 	h.InstanceID = readInstanceID(src)

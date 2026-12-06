@@ -62,6 +62,9 @@ type rateSweepConfig struct {
 	// censusFor returns the census source for a socket path; nil means the
 	// live one.
 	censusFor func(socketPath string) censusSource
+	// settleClock is the clock the closing census settles on; the zero value
+	// records no settle.
+	settleClock settleClock
 }
 
 func (cfg rateSweepConfig) census() censusSource {
@@ -140,6 +143,7 @@ func runRateSweepCmd(ctx context.Context, args []string) error {
 		ClkTck:           detectClkTck(),
 		LossTolerance:    *lossTol,
 		HasLossTolerance: flagWasSet(flags, "loss-tolerance"),
+		settleClock:      liveSettleClock(),
 	}
 
 	rates, err := parseCSVInts(*ratesFlag)
@@ -411,8 +415,10 @@ type incompleteRatePoint struct {
 
 // rateSweepSchemaVersion is the schema of the rate-sweep report. Version 2 adds
 // schema_version itself, with the per-repeat pacer fields, TIME_WAIT deltas and
-// ledger reference that overhead-report reads from the loss run.
-const rateSweepSchemaVersion = 2
+// ledger reference that overhead-report reads from the loss run. Version 3 adds
+// the census settle (census_settle_ms) and the host clocksource, criu and
+// AppArmor provenance.
+const rateSweepSchemaVersion = 3
 
 type rateSweepReport struct {
 	reportHeader
@@ -453,13 +459,19 @@ func runRateSweep(ctx context.Context, cfg rateSweepConfig) (rateSweepReport, er
 	if runPoint == nil {
 		runPoint = runRatePoint
 	}
-	// A rate-sweep with a loss tolerance is the loss-run role. The TIME_WAIT cap
-	// is checked before the ledger start line, so a misconfigured host refuses
+	// A rate-sweep with a loss tolerance is the loss-run role. The clocksource,
+	// the daemon endpoint and the TIME_WAIT cap are checked before the ledger start line, so a misconfigured host refuses
 	// without spending the role. The sweep has no settle wait.
 	if cfg.HasLossTolerance {
 		read := cfg.readFile
 		if read == nil {
 			read = os.ReadFile
+		}
+		if err := requireClocksource(read); err != nil {
+			return rateSweepReport{}, fmt.Errorf("--loss-tolerance makes this the loss run: %w", err)
+		}
+		if err := requireDaemonEndpoint(cfg.MetricsAddr); err != nil {
+			return rateSweepReport{}, fmt.Errorf("--loss-tolerance makes this the loss run: %w", err)
 		}
 		if err := requireTWBuckets(read, slices.Max(cfg.Rates), 0); err != nil {
 			return rateSweepReport{}, fmt.Errorf("--loss-tolerance makes this the loss run: %w", err)
@@ -799,6 +811,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 	stopGen()
 	genDrained := gen.Wait(5 * time.Second)
+	settling := censusSettling{Clock: cfg.settleClock, DrainEndNS: cfg.settleClock.nowNS(), Drained: genDrained}
 	if !genDrained {
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: dials still in flight after 5s drain timeout\n", rate, runIndex)
 	}
@@ -810,6 +823,9 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: rate=%d run=%d: pipeline counters still changing after %v drain limit\n", rate, runIndex, drainLimit)
 	}
 	gtSess.quiesce(ctx)
+	if err := settling.wait(ctx); err != nil {
+		return runResult{}, err
+	}
 	outerPost, err := fetch()
 	if err != nil {
 		return runResult{}, fmt.Errorf("outer-post metrics fetch: %w", err)
@@ -817,7 +833,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	outerElapsed := time.Since(outerPreAt)
 	// Quiescent point: generator stopped and pipeline drained. Dump, census,
 	// dump; then H and R from the two censuses.
-	evidence.closeAccounting(ctx, censusSrc)
+	evidence.closeAccounting(ctx, censusSrc, settling)
 	var groundTruth *groundTruthResult
 	if gtSess != nil {
 		groundTruth = gtSess.finish(gtFinish{
@@ -873,6 +889,7 @@ func runRatePoint(ctx context.Context, cfg rateSweepConfig, rate, runIndex int, 
 	}
 	agentGate := agentGateReasons(kindLossRun, agentRecord{
 		Accounting: evidence.Accounting, CensusPre: evidence.CensusPre, CensusPost: evidence.CensusPost, DeadJoin: evidence.DeadJoin,
+		CensusSettleMS: evidence.CensusSettleMS, LoadDrained: evidence.LoadDrained,
 		MetricsPre: outerPre, MetricsPost: outerPost, Recursion: recursion,
 		Loss: &agentLossFields{
 			PipelineResidual: loss.PipelineResidual, DecodeErrorsDelta: loss.DecodeErrorsDelta,

@@ -53,11 +53,12 @@ func fakeRun(cpu float64) runResult {
 
 func rateCfg(out string, runPoint func(context.Context, rateSweepConfig, int, int, string) (runResult, error)) rateSweepConfig {
 	return rateSweepConfig{
-		AgentPID: 1,
-		Target:   "127.0.0.1:1",
-		Rates:    []int{100, 200},
-		Repeats:  2,
-		Out:      out,
+		AgentPID:    1,
+		MetricsAddr: "http://127.0.0.1:1",
+		Target:      "127.0.0.1:1",
+		Rates:       []int{100, 200},
+		Repeats:     2,
+		Out:         out,
 		// Next to the report's directory, inside the test's temp root, so tests
 		// that list the report dir do not see it.
 		LedgerPath: filepath.Join(filepath.Dir(out)+".ledger", "ledger.jsonl"),

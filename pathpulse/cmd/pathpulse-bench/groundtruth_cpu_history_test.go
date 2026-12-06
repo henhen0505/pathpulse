@@ -338,8 +338,7 @@ func TestOnArmRecordsGroundTruthFromWindows(t *testing.T) {
 	stubTruthIdentity(t)
 	h := newFakeHost(t)
 	env := h.env()
-	var clock uint64 = 1_000_000
-	env.monoNow = func() uint64 { clock += 1000; return clock }
+	env.monoNow, env.sleep = h.vMono, h.vSleepOnly
 	env.intervals = &intervalLog{}
 	var target string
 	baseNewLoad := env.newLoad
@@ -355,12 +354,12 @@ func TestOnArmRecordsGroundTruthFromWindows(t *testing.T) {
 				p = p*10 + uint16(ch-'0')
 			}
 			f.since = since
-			return windowsWire{Windows: []windowWire{{StartNS: 1, EndNS: 1 << 60, Edges: []windowEdgeWire{{
+			return windowsWire{Windows: []windowWire{{StartNS: 1, EndNS: 1 << 62, Edges: []windowEdgeWire{{
 				TGID: uint32(os.Getpid()), Command: gtTestComm, DestinationAddr: host, DestinationPort: p,
 				Attempts: c.ConnectCalls, Established: c.Attempts - c.Errors,
 			}}}}}, nil
 		},
-		CurrentStart: func(*http.Client, string) (uint64, error) { return 1 << 61, nil },
+		CurrentStart: func(*http.Client, string) (uint64, error) { return 1 << 63, nil },
 	}
 	arm, err := runArm(context.Background(), env, testOverheadConfig(t, overheadOnOff), 0, 0, "on")
 	if err != nil {

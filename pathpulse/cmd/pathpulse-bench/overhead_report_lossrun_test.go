@@ -330,7 +330,8 @@ func TestLossRunLoaderRefusals(t *testing.T) {
 		want string
 	}{
 		{"schema missing", nil, func(m map[string]any) { delete(m, "schema_version") }, "schema_version is missing"},
-		{"schema 1", nil, func(m map[string]any) { m["schema_version"] = 1 }, "below 2"},
+		{"schema 1", nil, func(m map[string]any) { m["schema_version"] = 1 }, "below 3"},
+		{"schema 2", nil, func(m map[string]any) { m["schema_version"] = 2 }, "below 3"},
 		{"overhead report", nil, func(m map[string]any) { m["mode"] = "overhead" }, "not a rate-sweep report"},
 		{"reconcile report", nil, func(m map[string]any) { m["mode"] = "reconcile" }, "not a rate-sweep report"},
 		{"partial", func(r *rateSweepReport) { r.Complete = false }, nil, "not complete"},
@@ -652,12 +653,12 @@ func TestRateSweepLossRunTWPrecondition(t *testing.T) {
 		return fakeRun(1), nil
 	}
 	reading := func(v string) func(string) ([]byte, error) {
-		return func(name string) ([]byte, error) {
+		return withTSC(func(name string) ([]byte, error) {
 			if name != tcpMaxTWBucketsPath {
 				t.Errorf("read %s", name)
 			}
 			return []byte(v), nil
-		}
+		})
 	}
 	setup := func(t *testing.T, loss bool, read func(string) ([]byte, error)) (rateSweepConfig, string) {
 		out := filepath.Join(t.TempDir(), "r.json")
@@ -675,7 +676,7 @@ func TestRateSweepLossRunTWPrecondition(t *testing.T) {
 		want string
 	}{
 		{"cap below 2*R*60 for the max rate", reading("100000\n"), "net.ipv4.tcp_max_tw_buckets is 100000, below the 120000"},
-		{"unreadable", func(string) ([]byte, error) { return nil, os.ErrPermission }, "unreadable"},
+		{"unreadable", withTSC(func(string) ([]byte, error) { return nil, os.ErrPermission }), "unreadable"},
 		{"not a number", reading("many\n"), "unreadable"},
 	} {
 		cfg, out := setup(t, true, c.read)

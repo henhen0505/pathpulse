@@ -135,19 +135,90 @@ func (s censusSource) post(ctx context.Context) (*censusRecord, *deadJoinResult)
 	return &rec, &join
 }
 
+// censusSettle is how long after the load's last dial the closing census
+// waits: the agent's CensusOldAge (1 s) plus 1 s. The census skips entries
+// younger than CensusOldAge, so a connect still in flight at the drain would
+// be neither listed nor counted as lost.
+const censusSettle = 2 * time.Second
+
+// minCensusSettleMS is the shortest settle the mapper accepts.
+const minCensusSettleMS = int64(censusSettle / time.Millisecond)
+
+// settleClock is the clock a bracket settles on. now reads CLOCK_MONOTONIC in
+// ns, the unit of drainEndNS; sleep waits. The zero value has no clock: the
+// bracket records no settle, which the mapper reads as inputs missing.
+type settleClock struct {
+	now   func() uint64
+	sleep func(context.Context, time.Duration) error
+}
+
+// liveSettleClock is the host's CLOCK_MONOTONIC and a context-aware sleep.
+func liveSettleClock() settleClock { return settleClock{now: monoNowNS, sleep: sleepCtx} }
+
+// nowNS reads the clock; 0 when there is none.
+func (c settleClock) nowNS() uint64 {
+	if c.now == nil {
+		return 0
+	}
+	return c.now()
+}
+
+// censusSettling is one bracket's settle: when its load drained, and whether
+// it did.
+type censusSettling struct {
+	Clock      settleClock
+	DrainEndNS uint64
+	Drained    bool
+}
+
+// wait sleeps until DrainEndNS + censusSettle. The drain and quiesce waits
+// before it count toward the settle. Without a clock it returns at once.
+func (s censusSettling) wait(ctx context.Context) error {
+	if s.Clock.now == nil || s.Clock.sleep == nil {
+		return nil
+	}
+	now := s.Clock.now()
+	due := s.DrainEndNS + uint64(censusSettle)
+	if now >= due {
+		return nil
+	}
+	return s.Clock.sleep(ctx, time.Duration(due-now))
+}
+
+// sinceDrainMS is the time from the drain to now, in whole ms.
+func (s censusSettling) sinceDrainMS() int64 {
+	now := s.Clock.now()
+	if now < s.DrainEndNS {
+		return 0
+	}
+	return int64((now - s.DrainEndNS) / uint64(time.Millisecond))
+}
+
 // accountingEvidence is what one bracket records about the exact accounting:
-// both censuses raw, the dead-entry join and the H/R result. It is embedded in
-// every report record that has a bracket.
+// both censuses raw, the dead-entry join, the H/R result and the settle the
+// closing census waited for. It is embedded in every report record that has a
+// bracket.
 type accountingEvidence struct {
-	CensusPre  *censusRecord    `json:"census_pre,omitempty"`
-	CensusPost *censusRecord    `json:"census_post,omitempty"`
-	DeadJoin   *deadJoinResult  `json:"dead_join,omitempty"`
-	Accounting *exactAccounting `json:"exact_accounting,omitempty"`
+	CensusPre  *censusRecord   `json:"census_pre,omitempty"`
+	CensusPost *censusRecord   `json:"census_post,omitempty"`
+	DeadJoin   *deadJoinResult `json:"dead_join,omitempty"`
+	// CensusSettleMS is the time from the load's drain to the start of the
+	// closing census read; absent when no clock was available. LoadDrained is
+	// whether the load had drained, which is what makes that drain time real.
+	CensusSettleMS *int64           `json:"census_settle_ms,omitempty"`
+	LoadDrained    bool             `json:"census_load_drained"`
+	Accounting     *exactAccounting `json:"exact_accounting,omitempty"`
 }
 
 // closeAccounting records the closing census and join and forms H and R from
-// the two censuses. pre must be the census taken at the bracket's start.
-func (e *accountingEvidence) closeAccounting(ctx context.Context, s censusSource) {
+// the two censuses. pre must be the census taken at the bracket's start. The
+// caller has already waited out the settle.
+func (e *accountingEvidence) closeAccounting(ctx context.Context, s censusSource, st censusSettling) {
+	if st.Clock.now != nil {
+		ms := st.sinceDrainMS()
+		e.CensusSettleMS = &ms
+	}
+	e.LoadDrained = st.Drained
 	e.CensusPost, e.DeadJoin = s.post(ctx)
 	a := censusAccounting(e.CensusPre, e.CensusPost)
 	e.Accounting = &a

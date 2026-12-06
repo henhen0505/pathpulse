@@ -353,10 +353,13 @@ func TestSummarySchemaRefusals(t *testing.T) {
 	if _, err := loadSummaryInput("A", future); err == nil || !strings.Contains(err.Error(), "future.json") {
 		t.Errorf("a newer schema: %v", err)
 	}
-	// Version 2 verdicts have no W4 bound and are refused, not summarized.
-	old := write("v2.json", func(c map[string]any) { c["schema_version"] = 2 })
-	if _, err := loadSummaryInput("A", old); err == nil || !strings.Contains(err.Error(), "v2.json") {
-		t.Errorf("schema 2: %v", err)
+	// Older verdicts predate the census settle and are refused, not summarized.
+	for _, v := range []int{2, verdictSchemaVersion - 1} {
+		name := fmt.Sprintf("v%d.json", v)
+		old := write(name, func(c map[string]any) { c["schema_version"] = v })
+		if _, err := loadSummaryInput("A", old); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("schema %d: %v", v, err)
+		}
 	}
 	if _, err := loadSummaryInput("A", filepath.Join(t.TempDir(), "absent.json")); err == nil {
 		t.Error("a missing file loaded")

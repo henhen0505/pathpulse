@@ -658,10 +658,16 @@ func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemo
 
 	var m1 map[string]uint64
 	stable, err := waitDrain(ctx, func() (map[string]uint64, error) { return fetchMetrics(env.client, base) })
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// The drain wait counts toward the settle. This is after the window's end
+	// read (e1), so the settle never delays an edge.
+	settling := censusSettling{Clock: settleClock{now: env.monoNow, sleep: env.sleep}, DrainEndNS: truth.LoadEndNS, Drained: a.LoadDrained}
+	if werr := settling.wait(ctx); werr != nil {
+		return werr
+	}
 	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
 		a.invalidate(codeDrainError, "%v", err)
 	} else {
 		on.DrainStable = stable
@@ -676,7 +682,7 @@ func (a *armResult) finishOn(ctx context.Context, env *overheadEnv, handle daemo
 	// Quiescent point: the load has drained and so has the pipeline. Dump,
 	// census, dump; then H and R from the two censuses. Taken even when the
 	// drain failed, so the report shows what the census saw.
-	on.closeAccounting(ctx, env.census(spec.SocketPath))
+	on.closeAccounting(ctx, env.census(spec.SocketPath), settling)
 
 	// After the census, so the nudges the wait makes cannot touch the exact
 	// accounting, and before the memory read, so VmHWM includes the history at
@@ -923,6 +929,11 @@ func runOverhead(ctx context.Context, env *overheadEnv, cfg overheadConfig) (ove
 	}
 	orders, err := blockOrders(cfg.Mode, cfg.Blocks, cfg.Seed)
 	if err != nil {
+		return overheadReport{}, err
+	}
+	// The clocksource is checked before the ledger start line too, so a refused
+	// run spends nothing.
+	if err := requireClocksource(env.readFile); err != nil {
 		return overheadReport{}, err
 	}
 	// A fixed load needs the TIME_WAIT cap checked before the ledger start line,

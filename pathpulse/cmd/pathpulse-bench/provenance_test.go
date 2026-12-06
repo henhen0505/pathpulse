@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"reflect"
 	"runtime/debug"
 	"strings"
@@ -65,8 +66,9 @@ func goodSources(files map[string]string) provenanceSources {
 				{Key: "vcs.revision", Value: "def456"}, {Key: "vcs.modified", Value: "true"}, {Key: "-race", Value: "true"},
 			}}, nil
 		},
-		numCPU: func() int { return 8 },
-		now:    func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) },
+		numCPU:   func() int { return 8 },
+		lookPath: func(file string) (string, error) { return "/usr/sbin/" + file, nil },
+		now:      func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) },
 	}
 }
 
@@ -86,6 +88,8 @@ func fullFiles() map[string]string {
 		cmdlinePath:          "ro quiet\n",
 		preemptPath:          "none voluntary (full)\n",
 		bpfStatsPath:         "1\n",
+		clocksourcePath:      "tsc\n",
+		apparmorUsernsPath:   "1\n",
 		lockdownPath:         "[none] integrity confidentiality\n",
 		"/proc/42/cmdline":   string(nul("pathpulse", "run", "--collector-url=https://u.example", "--collector-token", "tok")),
 	}
@@ -108,6 +112,7 @@ func TestCollectProvenanceFull(t *testing.T) {
 	}
 	want := hostInfo{KernelRelease: "6.6.0-test", VCPUs: 8, CPUModel: "Test CPU @ 3GHz", PreemptMode: "full", PreemptSource: "debugfs", Lockdown: "none", LockdownRaw: "[none] integrity confidentiality", BPFStatsEnabled: "1",
 		MemTotal: "16384000 kB", Hypervisor: "true", IPLocalPortRange: "32768	60999", TCPTWReuse: "2", Somaxconn: "4096",
+		Clocksource: "tsc", CRIU: "/usr/sbin/criu", AppArmorRestrictUnprivilegedUserns: "1",
 		BootID: "boot-1", MachineID: "machine-1", InstanceID: "i-0123456789abcdef0", TCPMaxTWBuckets: "32768",
 		KconfigSource: kconfigBootFile, ConfigHZ: "1000", ConfigIRQTimeAccounting: "y", ConfigVirtCPUAccountGen: "not set", ConfigNoHZFull: "not set",
 		ConfigPreemptRCU: "not set", ConfigPreemptDynamic: "not set", ConfigPreemptLazy: "not set",
@@ -165,6 +170,24 @@ func TestCollectProvenanceFailSoft(t *testing.T) {
 			func(t *testing.T, p provenance) { wantUnavailable(t, "preempt_mode", p.Host.PreemptMode) }},
 		{"bpf stats", func(f map[string]string, _ *provenanceSources, _ *map[string]uint64) { delete(f, bpfStatsPath) },
 			func(t *testing.T, p provenance) { wantUnavailable(t, "bpf_stats_enabled", p.Host.BPFStatsEnabled) }},
+		{"clocksource unreadable", func(f map[string]string, _ *provenanceSources, _ *map[string]uint64) { delete(f, clocksourcePath) },
+			func(t *testing.T, p provenance) { wantUnavailable(t, "clocksource", p.Host.Clocksource) }},
+		{"criu absent", func(_ map[string]string, s *provenanceSources, _ *map[string]uint64) {
+			s.lookPath = func(file string) (string, error) { return "", &exec.Error{Name: file, Err: exec.ErrNotFound} }
+		}, func(t *testing.T, p provenance) {
+			if p.Host.CRIU != "absent" {
+				t.Errorf("criu = %q, want absent", p.Host.CRIU)
+			}
+		}},
+		{"criu lookup fails", func(_ map[string]string, s *provenanceSources, _ *map[string]uint64) {
+			s.lookPath = func(string) (string, error) { return "", fs.ErrPermission }
+		}, func(t *testing.T, p provenance) { wantUnavailable(t, "criu", p.Host.CRIU) }},
+		{"apparmor sysctl absent", func(f map[string]string, _ *provenanceSources, _ *map[string]uint64) { delete(f, apparmorUsernsPath) },
+			func(t *testing.T, p provenance) {
+				if p.Host.AppArmorRestrictUnprivilegedUserns != "absent" {
+					t.Errorf("apparmor = %q, want absent", p.Host.AppArmorRestrictUnprivilegedUserns)
+				}
+			}},
 		{"empty file", func(f map[string]string, _ *provenanceSources, _ *map[string]uint64) { f[bpfStatsPath] = "\n" },
 			func(t *testing.T, p provenance) { wantUnavailable(t, "bpf_stats_enabled", p.Host.BPFStatsEnabled) }},
 		{"cmdline", func(f map[string]string, _ *provenanceSources, _ *map[string]uint64) { delete(f, "/proc/42/cmdline") },

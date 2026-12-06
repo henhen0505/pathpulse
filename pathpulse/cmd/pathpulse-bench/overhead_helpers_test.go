@@ -34,6 +34,9 @@ type fakeLoad struct {
 	step     uint64 // attempts per tick; 0 means 10
 	preEach  uint64
 	wg       sync.WaitGroup
+	// stopped freezes a fixed-rate load's counters at its stop, as a real
+	// generator's are once it has stopped.
+	stopped atomic.Bool
 }
 
 // vsync sets the counters to the fixed rate's count at the virtual now.
@@ -55,6 +58,8 @@ func (l *fakeLoad) Start(ctx context.Context) func() {
 		var once sync.Once
 		return func() {
 			once.Do(func() {
+				l.vsync()
+				l.stopped.Store(true)
 				cancel()
 				l.h.logf("stop-load")
 			})
@@ -90,7 +95,7 @@ func (l *fakeLoad) Wait(time.Duration) bool { return true }
 
 func (l *fakeLoad) Snapshot() loadCounts {
 	l.h.logf("load")
-	if l.rate > 0 {
+	if l.rate > 0 && !l.stopped.Load() {
 		l.vsync()
 	}
 	return loadCounts{Attempts: l.attempts.Load(), Errors: l.errs.Load(), Preconnect: l.pre.Load(), ConnectCalls: l.attempts.Load() - l.pre.Load()}
@@ -171,7 +176,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 	t.Helper()
 	return &fakeHost{
 		t: t, tw: []uint64{0}, overflow: []uint64{0}, bpfStats: "0\n", root: true, attached: true,
-		files: map[string]string{tcpMaxTWBucketsPath: "131072\n"},
+		files: map[string]string{tcpMaxTWBucketsPath: "131072\n", clocksourcePath: "tsc\n"},
 	}
 }
 
@@ -197,6 +202,19 @@ func (h *fakeHost) vSleep(ctx context.Context, d time.Duration) error {
 	h.vclock = h.vclock.Add(d)
 	h.mu.Unlock()
 	return sleepCtx(ctx, d)
+}
+
+// vMono is the virtual clock as CLOCK_MONOTONIC ns.
+func (h *fakeHost) vMono() uint64 { return uint64(h.vNow().UnixNano()) }
+
+// vSleepOnly advances the virtual clock without waiting, and logs the sleep.
+func (h *fakeHost) vSleepOnly(ctx context.Context, d time.Duration) error {
+	h.vNow()
+	h.mu.Lock()
+	h.vclock = h.vclock.Add(d)
+	h.mu.Unlock()
+	h.logf("sleep %v", d)
+	return ctx.Err()
 }
 
 func (h *fakeHost) logCopy() []string {
@@ -433,4 +451,14 @@ func (l *fakeLoad) tick() uint64 {
 		return 10
 	}
 	return l.step
+}
+
+// withTSC serves tsc as the clocksource and read for every other path.
+func withTSC(read func(string) ([]byte, error)) func(string) ([]byte, error) {
+	return func(name string) ([]byte, error) {
+		if name == clocksourcePath {
+			return []byte("tsc\n"), nil
+		}
+		return read(name)
+	}
 }

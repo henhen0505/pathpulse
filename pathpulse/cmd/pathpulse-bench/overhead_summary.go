@@ -169,7 +169,7 @@ type summaryInput struct {
 	V     overheadVerdict
 }
 
-// loadSummaryInput reads a verdict, refusing anything that is not schema 2.
+// loadSummaryInput reads a verdict, refusing any other verdict schema.
 func loadSummaryInput(setup, path string) (summaryInput, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {

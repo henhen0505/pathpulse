@@ -39,7 +39,7 @@ import (
 )
 
 const (
-	groundTruthSchemaVersion = 1
+	groundTruthSchemaVersion = 2
 	gtDefaultDialCap         = 1 << 20 // 24 MiB of records
 	gtDefaultMaxEvents       = 4 << 20
 )
@@ -60,6 +60,9 @@ type groundTruthConfig struct {
 	Provenance   provenance
 	// censusFor returns the census source for a socket path; nil means the live one.
 	censusFor func(socketPath string) censusSource
+	// settleClock is the clock the closing census settles on; the zero value
+	// records no settle.
+	settleClock settleClock
 }
 
 type groundTruthReport struct {
@@ -143,6 +146,12 @@ func runGroundTruthCmd(ctx context.Context, args []string) error {
 	case *dialCap < 1 || *maxEvents < 1:
 		return fmt.Errorf("--max-dial-records and --max-events must be at least 1")
 	}
+	if err := requireClocksource(readSysfs); err != nil {
+		return err
+	}
+	if err := requireDaemonEndpoint(*metricsAddr); err != nil {
+		return err
+	}
 	base := strings.TrimRight(*metricsAddr, "/")
 	clkTck := detectClkTck()
 	client := &http.Client{Timeout: 5 * time.Second}
@@ -173,6 +182,7 @@ func runGroundTruthCmd(ctx context.Context, args []string) error {
 		AgentPID: *agentPID, MetricsAddr: base, DaemonSocket: *daemonSocket, Workers: *workers, NumIPs: *numIPs,
 		Duration: *duration, DialCap: *dialCap, MaxEvents: *maxEvents, Comm: comm, ClkTck: clkTck, Out: *out,
 		InstanceType: *instanceType,
+		settleClock:  liveSettleClock(),
 		Provenance:   collectProvenance(liveProvenance, *agentPID, daemonMetrics, *instanceType, benchConfig),
 	}
 	rep, err := runGroundTruth(ctx, cfg, target)
@@ -239,6 +249,7 @@ func runGroundTruth(ctx context.Context, cfg groundTruthConfig, target string) (
 	stop()
 	dialSeconds := time.Since(t0).Seconds()
 	drained := load.Wait(5 * time.Second)
+	settling := censusSettling{Clock: cfg.settleClock, DrainEndNS: cfg.settleClock.nowNS(), Drained: drained}
 	stable, err := waitDrain(ctx, fetch)
 	if err != nil {
 		return groundTruthReport{}, err
@@ -247,11 +258,14 @@ func runGroundTruth(ctx context.Context, cfg groundTruthConfig, target string) (
 		fmt.Fprintf(os.Stderr, "pathpulse-bench: WARNING: pipeline counters still changing after %v drain limit\n", drainLimit)
 	}
 	sess.quiesce(ctx)
+	if err := settling.wait(ctx); err != nil {
+		return groundTruthReport{}, err
+	}
 	post, err := fetch()
 	if err != nil {
 		return groundTruthReport{}, fmt.Errorf("post metrics fetch: %w", err)
 	}
-	evidence.closeAccounting(ctx, census)
+	evidence.closeAccounting(ctx, census, settling)
 	counts := load.Snapshot()
 	gt := sess.finish(gtFinish{
 		MetricsPre: pre, MetricsPost: post, Drained: drained && stable, RunSeconds: dialSeconds,

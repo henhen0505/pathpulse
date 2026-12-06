@@ -30,9 +30,11 @@ func cleanCensus(counters map[string]uint64) *censusRecord {
 func cleanEvidence(n uint64) accountingEvidence {
 	pre, post := cleanCensus(cleanCounters(0)), cleanCensus(cleanCounters(n))
 	a := censusAccounting(pre, post)
+	settle := minCensusSettleMS + 500
 	return accountingEvidence{
 		CensusPre: pre, CensusPost: post, Accounting: &a,
-		DeadJoin: &deadJoinResult{Status: deadJoinOK, Attempts: 1, Scope: deadJoinScope},
+		DeadJoin:       &deadJoinResult{Status: deadJoinOK, Attempts: 1, Scope: deadJoinScope},
+		CensusSettleMS: &settle, LoadDrained: true,
 	}
 }
 
@@ -61,6 +63,7 @@ func cleanAgentRecord(kind string) agentRecord {
 	pre, post := cleanMetrics()
 	rec := agentRecord{
 		Accounting: ev.Accounting, CensusPre: ev.CensusPre, CensusPost: ev.CensusPost, DeadJoin: ev.DeadJoin,
+		CensusSettleMS: ev.CensusSettleMS, LoadDrained: ev.LoadDrained,
 		MetricsPre: pre, MetricsPost: post,
 		Recursion: recursionResult{Available: true},
 		Loss:      &agentLossFields{},

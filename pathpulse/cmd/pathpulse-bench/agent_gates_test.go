@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -397,9 +398,22 @@ func oldSchemaCoo(t *testing.T) map[int]*onArmResult {
 	return out
 }
 
+// preFixLossReport is the pinned pre-fix loss run with its schema label moved to
+// the current rate-sweep version so the loader reads it. The accounting in it is
+// still the old one, which is what the tests using it are about.
+func preFixLossReport(t *testing.T) []byte {
+	t.Helper()
+	raw := readFixture(t, "pre_fix_loss.json", sumLossFixture)
+	old := []byte(`"schema_version": 2,`)
+	if !bytes.Contains(raw, old) {
+		t.Fatal("pre_fix_loss.json has no schema_version 2 to move")
+	}
+	return bytes.Replace(raw, old, []byte(fmt.Sprintf(`"schema_version": %d,`, rateSweepSchemaVersion)), 1)
+}
+
 func oldSchemaLoss(t *testing.T) []runResult {
 	t.Helper()
-	l, err := parseRateSweepBytes("pre_fix_loss.json", readFixture(t, "pre_fix_loss.json", sumLossFixture))
+	l, err := parseRateSweepBytes("pre_fix_loss.json", preFixLossReport(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -571,8 +585,7 @@ func TestNegativeControlPreFixReportsFailTheVerdict(t *testing.T) {
 func lossRunFromFixture(t *testing.T) *lossRunInput {
 	t.Helper()
 	path := ohrLossFile(t, rateSweepReport{}, nil)
-	raw := readFixture(t, "pre_fix_loss.json", sumLossFixture)
-	if err := os.WriteFile(path, raw, 0o644); err != nil {
+	if err := os.WriteFile(path, preFixLossReport(t), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	l, err := loadLossRunInput(path)

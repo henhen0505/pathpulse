@@ -184,14 +184,18 @@ type agentRecord struct {
 	// Accounting is what the report recorded. The mapper recomputes H and R from
 	// the recorded censuses and never trusts it; it only tells an old schema
 	// (no accounting evidence at all) from a new one.
-	Accounting  *exactAccounting
-	CensusPre   *censusRecord
-	CensusPost  *censusRecord
-	DeadJoin    *deadJoinResult
-	MetricsPre  map[string]uint64
-	MetricsPost map[string]uint64
-	Recursion   recursionResult
-	Loss        *agentLossFields
+	Accounting *exactAccounting
+	CensusPre  *censusRecord
+	CensusPost *censusRecord
+	DeadJoin   *deadJoinResult
+	// CensusSettleMS and LoadDrained are the bracket's settle: the time from the
+	// load's drain to the closing census, and whether it had drained.
+	CensusSettleMS *int64
+	LoadDrained    bool
+	MetricsPre     map[string]uint64
+	MetricsPost    map[string]uint64
+	Recursion      recursionResult
+	Loss           *agentLossFields
 	// GTCPU is a CPU arm's ground truth, GT a loss run's. Exactly the one that
 	// fits the input kind is read.
 	GTCPU *cpuArmGroundTruth
@@ -345,6 +349,16 @@ func agentGateReasons(kind string, rec agentRecord) agentGateResult {
 					block(codeAgentHarmUnlisted, itemDeadUnclaimed, "%d dead entries never claimed an outcome", rec.DeadJoin.DeadUnclaimed)
 				}
 			}
+		}
+		// The closing census skips entries younger than CensusOldAge, so it only
+		// sees the load's last connects once the settle has passed.
+		switch {
+		case rec.CensusSettleMS == nil:
+			miss("census_settle was not recorded")
+		case *rec.CensusSettleMS < minCensusSettleMS:
+			miss("census_settle is %d ms, under the required %d ms", *rec.CensusSettleMS, minCensusSettleMS)
+		case !rec.LoadDrained:
+			miss("census_settle: the load had not drained, so the settle is not measured from its last dial")
 		}
 	}
 
@@ -791,6 +805,7 @@ func agentLossFor(l *armLoss) *agentLossFields {
 func agentRecordForArm(g *onArmResult, gt *cpuArmGroundTruth) agentRecord {
 	return agentRecord{
 		Accounting: g.Accounting, CensusPre: g.CensusPre, CensusPost: g.CensusPost, DeadJoin: g.DeadJoin,
+		CensusSettleMS: g.CensusSettleMS, LoadDrained: g.LoadDrained,
 		MetricsPre: g.MetricsPre, MetricsPost: g.MetricsPost, Recursion: g.Recursion,
 		Loss: agentLossFor(g.Loss), GTCPU: gt,
 	}
@@ -800,6 +815,7 @@ func agentRecordForArm(g *onArmResult, gt *cpuArmGroundTruth) agentRecord {
 func agentRecordForRepeat(r runResult) agentRecord {
 	return agentRecord{
 		Accounting: r.Accounting, CensusPre: r.CensusPre, CensusPost: r.CensusPost, DeadJoin: r.DeadJoin,
+		CensusSettleMS: r.CensusSettleMS, LoadDrained: r.LoadDrained,
 		MetricsPre: r.MetricsOuterPre, MetricsPost: r.MetricsOuterPost, Recursion: r.recursionResult,
 		Loss: &agentLossFields{
 			PipelineResidual: r.PipelineResidual, DecodeErrorsDelta: r.DecodeErrorsDelta,
