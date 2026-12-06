@@ -187,7 +187,9 @@ func TestSignFlipIntervalN20Runtime(t *testing.T) {
 		t.Fatalf("%+v %v", b, err)
 	}
 	t.Logf("n=20 exact interval %.4f..%.4f in %v", b.Low, b.High, el)
-	if el > 10*time.Second {
+	// The bound is for the shipped build. Under -race every slice access in the
+	// 2^20-pattern enumeration is instrumented, and that alone can exceed it.
+	if !raceDetector && el > 10*time.Second {
 		t.Errorf("n=20 took %v", el)
 	}
 }
