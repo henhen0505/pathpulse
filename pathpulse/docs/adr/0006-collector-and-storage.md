@@ -1,6 +1,6 @@
 # ADR 0006: Collector, storage, and agent-side delivery
 
-- Status: proposed
+- Status: accepted; see "Implementation notes" for where the code differs
 - Date: 2026-09-19
 
 ## Context
@@ -366,19 +366,17 @@ Scope for V1:
 - Basic time filtering (last 1h, 6h, 24h).
 - Read-only. No authentication beyond the page being public.
 
-**V1 data-exposure policy (privacy posture):** The
-public dashboard queries only a designated demo `agent_id` (the fault
-lab's synthetic workloads); real-agent data is excluded from the public
-page by default. The public dashboard must use a separate read-only
-PostgreSQL role with no ingest credentials. Alternative considered:
-redact command names and destination IPs/ports in the query layer instead
-of filtering by agent_id. The current default (demo-agent-only) is
-simpler and avoids accidental leakage; the other option is the
-redaction alternative.
+**V1 data-exposure policy:** The public dashboard queries only a
+designated demo `agent_id` (the fault lab's synthetic workloads); real-agent
+data is excluded from the public page. The public dashboard must use a
+separate read-only PostgreSQL role with no ingest credentials. Alternative
+considered: redact command names and destination IPs/ports in the query
+layer instead of filtering by agent_id. Demo-agent-only was chosen because it
+is simpler and leaves no redaction rule to get wrong.
 
 Technology: Go `html/template`, no JavaScript framework. CSS minimal or a
-small classless stylesheet. The dashboard is not a product; it is portfolio
-evidence that the pipeline works end to end.
+small classless stylesheet. The dashboard is not a product; it shows that
+the pipeline works end to end.
 
 ### Package and binary structure
 
@@ -420,8 +418,7 @@ import `internal/agent` or `internal/aggregate`; it receives
 
 ## Binding constraints
 
-These are the verifiable properties a review must confirm hold in the
-implementation:
+These are the verifiable properties the implementation must hold:
 
 1. **pipelineG never blocks on batch delivery.** The `onComplete` callback
    uses a non-blocking send on a bounded `batchChan`. Blocking here would
@@ -518,7 +515,9 @@ deferred covering-index decision were measured against a disposable
 PostgreSQL 16 container (`~1.25M` `edge_summaries` rows, 125,000 batches,
 5 agents, 30-day span; generated on a Windows 11 host, container accessed
 from WSL2). Full methodology, generation script, and raw `EXPLAIN (ANALYZE,
-BUFFERS)` output are in `docs/benchmark-sql.md`.
+BUFFERS)` output are in `docs/benchmark-sql.md`. These are single runs on a
+desktop Docker host, so the timings are indicative; the plan shape and the
+index decision are what carry over.
 
 **Result: the query meets the 250 ms target on the existing schema, with no
 new index.** `QueryEdgeSummaries` (`internal/store/postgres/queries.go`) for
@@ -548,6 +547,19 @@ committing to it; the measurement says it is not justified at V1 volumes.
 Revisit if/when the 24-hour window's row count or agent count grows enough
 to erode the current headroom (re-run `docs/benchmark-sql.md`'s script at
 the new scale rather than guessing).
+
+## Implementation notes
+
+Where the shipped code differs from the text above:
+
+- Migrations run through a small embedded runner
+  (`internal/store/postgres/migrate.go`) on `pgx`, serialized with
+  `pg_advisory_lock`, not `golang-migrate/migrate`. `go.mod` gains only
+  `pgx`.
+- `serve` and `create-agent` apply pending migrations when they connect to
+  the database; there is no `--migrate` flag.
+- The dashboard has no agent list. With one public agent, `GET /` redirects
+  to that agent's page and every other agent id returns 404.
 
 ## Consequences
 

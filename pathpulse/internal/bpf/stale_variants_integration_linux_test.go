@@ -190,7 +190,7 @@ func TestIntegrationStaleUnclaimedEntryReusedByOutbound(t *testing.T) {
 	t.Fatal("no attempt reused an injected key through fentry")
 }
 
-// (b) The same socket, C1: an earlier connect on this socket left an entry
+// (b) The same socket: an earlier connect on this socket left an entry
 // with CLOSE_READY and no FEXIT_READY (its fexit was skipped, then the connect
 // failed), and this connect's fentry does not run. fexit finds an entry with
 // this socket's own cookie. Each of the first three cases changes one input
@@ -491,8 +491,8 @@ func settleReused(t *testing.T, s *Source, injected map[uint64]connectSockMetada
 // the retransmit hook. Each client drops everything it receives (a per-socket
 // filter), so the children's data is never ACKed and they retransmit.
 //
-// The test plan asks for an iptables DROP. Neither iptables nor nft is installed on
-// the WSL dev host, so the test would only ever skip there; a socket filter
+// An iptables DROP would also work, but neither iptables nor nft is installed
+// on the WSL dev host, so the test would only ever skip there; a socket filter
 // forces the same retransmits with no external tool and no host-wide rule.
 func TestIntegrationRetransmitOnInboundSocketAtStalePointer(t *testing.T) {
 	const (
@@ -591,7 +591,7 @@ func TestIntegrationRetransmitOnInboundSocketAtStalePointer(t *testing.T) {
 	t.Fatal("no attempt put a retransmitting child on an injected key")
 }
 
-// Item 12a: with every hook running, a socket that connects twice gets two
+// With every hook running, a socket that connects twice gets two
 // correct outcomes and no stale counter moves. Two ways to reconnect:
 // connect(AF_UNSPEC) after an established connect, and a retry after a
 // refused connect.

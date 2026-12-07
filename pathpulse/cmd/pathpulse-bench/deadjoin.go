@@ -2,7 +2,7 @@ package main
 
 // Dead-entry join. A census entry is "dead" when its socket no longer exists:
 // its cookie (the census's cookie equals the idiag_cookie an inet_diag dump
-// reports, kernel facts R7) is in neither dump of the host's full TCP sockets.
+// reports) is in neither dump of the host's full TCP sockets.
 //
 // Order is dump, census, dump. A socket that closes while the census runs is
 // in one dump and not the other, so the join is accepted only when every

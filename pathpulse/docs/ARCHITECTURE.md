@@ -101,8 +101,8 @@ The metadata state machine needs `return_seen`, `close_seen`, `established`, and
 `outcome_emitted` flags. A socket can transition to `CLOSE` inside a connect
 function before its fexit program observes the return. Entry, state, and exit
 events must therefore converge on exactly one emitted outcome rather than assume
-a convenient ordering. Final close removes metadata; the LRU bound protects
-against missed cleanup.
+a convenient ordering. Final close removes metadata. The map is a plain hash
+with no expiry; ADR 0008 covers entries whose cleanup hook was skipped.
 
 ## Event ABI
 
@@ -161,8 +161,8 @@ request). It is always on and costs one append per window; the benchmark reads
 it as the ground truth for CPU arms.
 
 The human/JSON view may show these high-cardinality keys. Prometheus exposes
-agent health only by default—events, drops, misses, queue depth, attach status,
-upload failures, CPU, and RSS—rather than unbounded IP/PID labels.
+agent health only by default (events, drops, misses, queue depth, attach status,
+upload failures, CPU, and RSS) rather than unbounded IP/PID labels.
 
 Cgroup/systemd names are best-effort user-space enrichment. Numeric IDs and the
 original kernel event remain authoritative when the originating process exits

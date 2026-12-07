@@ -84,9 +84,8 @@ benchmark VM.
     `ReadBatch`, and selects on `stopping` but never on `ctx.Done()`.
     `pipelineG` is unchanged: it exits only when `eventChan` closes.
 
-Decisions: the default interval is 50 ms (0.6% against 1.9% at 10 ms
-in the profiling prototype),
-and Sync was chosen over unsynced queries (below).
+The default interval is 50 ms (0.6% against 1.9% at 10 ms in the profiling
+prototype), and Sync was chosen over unsynced queries (below).
 
 ## Loss accounting
 

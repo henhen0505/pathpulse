@@ -210,7 +210,7 @@ separate `retransmit` events (kind=3) carrying opener attribution from
 metadata. The `connect_outcome` event's `retransmit_count` carries
 pre-outcome retransmits only. If retransmit attribution proves unreliable,
 the `retransmit` event kind and its tracepoint hook go behind an
-experimental flag per the roadmap's standing instruction.
+experimental flag.
 
 ## Hook change from M0
 

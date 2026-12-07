@@ -29,9 +29,9 @@ signal handler (main goroutine)
   |                                     top: send topReq, read 1-buffered reply, close)
   |
   +-- httpServerG: net/http on 127.0.0.1:7780 (configurable)
-         /healthz, /readyz          — atomic counters/flags, no channel needed
-         /metrics                   — atomic Go-side counters + Source.ReadStats(); no channel needed
-         /api/v1/top                — sends topReq on topReqChan, same path as the Unix socket's top
+         /healthz, /readyz          : atomic counters/flags, no channel needed
+         /metrics                   : atomic Go-side counters + Source.ReadStats(); no channel needed
+         /api/v1/top                : sends topReq on topReqChan, same path as the Unix socket's top
 ```
 
 `pipelineG` is the single owner of the `Aggregator` (actor pattern). Every
@@ -42,7 +42,7 @@ existing design (a plain, non-concurrent-safe type). No goroutine other
 than `pipelineG` may call any `Aggregator` method directly, including the
 HTTP server's `/api/v1/top` handler (see "Two transports, not one" below).
 Live-subscriber registration is likewise owned exclusively by `pipelineG`
-(see "Bounded-channel boundaries and overflow policy" below) — both route
+(see "Bounded-channel boundaries and overflow policy" below). Both route
 through `pipelineG` via a channel, the same as the Unix socket's `top`
 path.
 
@@ -54,7 +54,7 @@ driven entirely by the drain chain, not by context cancellation directly:
 - `readerG` exits only when `source.Read()` returns `ErrDrained` (i.e.
   after `source.Stop()` has run and the ring buffer is fully drained). It
   then closes `eventChan`.
-- `pipelineG` exits only when `eventChan` is closed — using
+- `pipelineG` exits only when `eventChan` is closed, using
   `for e := range eventChan` or `case e, ok := <-eventChan; if !ok { ... }`,
   never a `case <-ctx.Done(): return` branch.
 
@@ -64,7 +64,7 @@ exits only on `ErrDrained` and never on `ctx.Done()`.
 
 If either goroutine selected on `ctx.Done()`, Go's `select` would pick
 between it and the channel non-deterministically once the context is
-canceled, and could exit before the drain finishes — which would make the
+canceled, and could exit before the drain finishes. That would make the
 shutdown path itself the source of the drops it exists to avoid. Context
 cancellation still drives shutdown, just indirectly: canceling it triggers
 HTTP shutdown, Unix listener close, and `source.Stop()`, which is what
@@ -91,7 +91,7 @@ count; blocking briefly is preferable to failing a diagnostic query.
 **`topRequest.resp` must be buffered with capacity 1.** If it were
 unbuffered, a requester that times out and stops reading (e.g. an HTTP
 handler past its deadline) would leave `pipelineG` blocked forever on
-`req.resp <- result` — stalling the one goroutine that drains `eventChan`
+`req.resp <- result`, stalling the one goroutine that drains `eventChan`
 and cascading into a full pipeline stall. With a 1-buffered channel,
 `pipelineG`'s send always completes immediately; an abandoned response is
 simply garbage-collected with the channel.
@@ -100,7 +100,7 @@ simply garbage-collected with the channel.
 fanout loop sends to each subscriber via
 `select { case sub.ch <- event: default: subscriberDrops++ }`, never a
 bare `sub.ch <- event`. A bare send blocks when a subscriber's buffer is
-full, which would stall `pipelineG` on one slow reader — exactly the
+full, which would stall `pipelineG` on one slow reader: the
 failure mode the per-subscriber cap and drop-newest policy exist to
 prevent, and it only holds if the send pattern is actually non-blocking.
 
@@ -109,16 +109,16 @@ a mutex.** Unix-socket connection goroutines request registration via
 `subscribeChan` (carrying the new channel to add) and deregistration via
 `unsubscribeChan` (or a single `subscriberOp` channel encoding both), and
 `pipelineG` is the only goroutine that ever reads or writes its subscriber
-set. This keeps the actor pattern intact end to end — no lock-protected
+set. This keeps the actor pattern intact end to end, with no lock-protected
 shared state anywhere in the pipeline.
 
 ## Shutdown sequence
 
 1. Signal received (SIGTERM/SIGINT).
 2. Cancel context.
-3. HTTP server `Shutdown(timeout)` — stop accepting, drain in-flight requests.
-4. Unix socket listener closes — stop accepting new connections.
-5. `source.Stop()` — detach BPF hooks, flush ring buffer, wake the reader (existing
+3. HTTP server `Shutdown(timeout)`: stop accepting, drain in-flight requests.
+4. Unix socket listener closes: stop accepting new connections.
+5. `source.Stop()`: detach BPF hooks, flush ring buffer, wake the reader (existing
    `Source` semantics, unchanged).
 6. `readerG` drains remaining ring records into `eventChan` back to back; no pacing once Stop has run.
 7. `readerG` closes `eventChan` once it observes `ErrDrained`.
@@ -182,7 +182,7 @@ daemons run by hand.
 
 `pathpulse live` and `pathpulse top --window 30s --limit N` connect to the
 daemon's Unix socket, send one request line, and stream/print the response.
-Neither loads BPF or needs root/`CAP_BPF` anymore — only `pathpulse run`
+Neither loads BPF or needs root/`CAP_BPF` anymore; only `pathpulse run`
 does. If the socket is missing or refuses the connection, the client fails
 with: `pathpulse run is not running (could not connect to
 /run/pathpulse/pathpulse.sock)`.
@@ -197,13 +197,13 @@ The kernel-side metadata hash map has no expiry. ADR 0003/0004 cover its
 cleanup hooks and attach order; Week 3 does not revisit it. Stale entries can
 still be left by a skipped hook (ADR 0003, "Paths that can still leave a stale
 entry").
-"Stale-state cleanup" and "TTL/LRU policies" in the roadmap refer to two
+"Stale-state cleanup" and "TTL/LRU policies" in this daemon refer to two
 user-space caches only:
 
 1. **Aggregator cardinality bound.** A configurable max unique `EdgeKey`
    count per window (default 10,000). Once hit, new keys are rejected and
    counted (`edge_cardinality_overflow`); existing edges keep accumulating.
-   Window rotation is already natural eviction — each window starts with an
+   Window rotation is already natural eviction: each window starts with an
    empty `Edges` map. Within-window LRU eviction (evicting an existing edge
    to admit a new one) is deferred until profiling shows the hard cap is
    insufficient.
@@ -230,7 +230,7 @@ number. Resolution:
    counted (`enrichment_miss`), never silently substituted.
 
 `internal/enrich/cgroup.go` holds the `Enricher` interface, result types,
-and cache (no build tag — the cache and interface are pure Go);
+and cache (no build tag; the cache and interface are pure Go);
 `cgroup_linux.go` holds the `/proc` and `/sys/fs/cgroup` resolution logic
 (`//go:build linux`).
 
@@ -247,7 +247,7 @@ local-only default.
 
 The `/api/v1/top` handler is not a second path into the `Aggregator`: it
 builds a `topRequest`, sends it on `topReqChan`, and returns whatever comes
-back on the request's 1-buffered response channel — identical to the Unix
+back on the request's 1-buffered response channel, identical to the Unix
 socket's `top` handling, just fronted by HTTP instead of a socket read
 loop. It never calls an `Aggregator` method itself. `/healthz`, `/readyz`,
 and `/metrics` do not need this indirection (`/metrics` needs none unless `?sync=1`, ADR 0007): they read atomic
@@ -259,7 +259,7 @@ which touch the `Aggregator`.
 ## /metrics: JSON now, Prometheus text later
 
 No Prometheus scraper or other consumer exists yet, so `/metrics` returns a
-JSON object of the agent's self-health counters — the BPF per-CPU stats
+JSON object of the agent's self-health counters: the BPF per-CPU stats
 (`bpf_ring_reserve_failed`, `bpf_metadata_miss`, `bpf_metadata_insert_ok`,
 `bpf_metadata_insert_fail`, `bpf_outcome_emitted`, `bpf_outcome_dropped`,
 `bpf_connect_started_emitted`, `bpf_retransmit_emitted`) alongside the Go
@@ -303,7 +303,7 @@ ReadWritePaths=/run/pathpulse
 ```
 
 `CAP_BPF` loads programs and manages maps; `CAP_PERFMON` attaches tracing
-programs. `CAP_NET_ADMIN` is not required at runtime — that capability is
+programs. `CAP_NET_ADMIN` is not required at runtime; that capability is
 for network-type BPF programs (XDP, TC classifiers), which PathPulse does
 not use; the integration tests need `CAP_NET_ADMIN` only for their own
 netns/`tc` fault-lab setup, not for the daemon itself. This capability set

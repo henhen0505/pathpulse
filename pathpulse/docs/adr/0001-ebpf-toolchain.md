@@ -15,9 +15,9 @@ binary and a compatible kernel, not Clang, CGo, or libbpf at runtime.
 
 ## Why
 
-This exposes the systems concepts the project is meant to teach—kernel hook
+This exposes the systems concepts the project is meant to teach (kernel hook
 selection, verifier constraints, memory layout, byte order, maps, and event
-transport—while keeping lifecycle, deployment, and services idiomatic in Go.
+transport) while keeping lifecycle, deployment, and services idiomatic in Go.
 It avoids BCC's runtime compiler dependency and avoids binding the agent to CGo.
 
 ## Consequences

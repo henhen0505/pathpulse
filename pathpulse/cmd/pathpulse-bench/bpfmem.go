@@ -37,12 +37,10 @@ type bpftoolPID struct {
 const bpfKernelMapCount = 3
 
 // bpfKernelMemory reports the BPF map memory held by the agent process in
-// bytes and which method produced it. It deliberately never returns a hard
-// error: both bpftool's WSL2 packaging and /proc/[pid]/fdinfo's BPF-map
-// memlock field are unverified in that environment, so either one failing
-// is an expected, non-fatal outcome here, not a reason to abort the whole
-// benchmark run. The caller reports source=="unavailable" plainly rather
-// than silently substituting 0 for a real reading.
+// bytes and which method produced it. It never returns an error: bpftool's
+// WSL2 packaging and the BPF-map memlock field in /proc/[pid]/fdinfo are both
+// unverified there, so either one failing is expected and must not abort the
+// run. The caller reports source=="unavailable" instead of a reading of 0.
 //
 // The bytes cover only maps the agent PID owns. On WSL2, bpftool reports
 // init-namespace TGIDs, which do not match the PID of a daemon launched via

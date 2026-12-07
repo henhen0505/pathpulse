@@ -121,10 +121,12 @@ failures plus retransmissions. `--limit N` bounds rows printed per window
 
 ## Shutdown contract
 
-The source detaches all four tracing links (fentry/fexit on
-`tcp_v4_connect`, tp_btf on `inet_sock_set_state` and `tcp_retransmit_skb`)
-before flushing the ring-buffer reader, reads every record committed before
-that flush until `ErrFlushed`, then closes the reader, programs, and maps.
+The source detaches its five tracing links in reverse attach order, fentry
+first: fentry and fexit on `tcp_v4_connect`, two identical tp_btf programs on
+`inet_sock_set_state`, and the tp_btf program on `tcp_retransmit_skb` that
+matches the kernel's tracepoint signature. It then flushes the ring-buffer
+reader and wakes the reader, which returns every record committed before the
+flush and then `ErrDrained`. `Close` releases the reader, programs, and maps.
 This minimizes shutdown loss but does not turn a ring buffer into
 exactly-once delivery.
 

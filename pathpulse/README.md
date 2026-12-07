@@ -1,4 +1,4 @@
-  # PathPulse (working title)
+# PathPulse (working title)
 
 > A Linux TCP flight recorder that shows which workload is struggling to reach
 > which remote endpoint, without application instrumentation.
@@ -34,23 +34,27 @@ WORKLOAD         DESTINATION           ATTEMPTS    ESTAB   FAIL  RETRANS MEAN CO
 checkout.service 10.20.0.8:443              150      132     18       53        740ms
 ```
 
-## Planned releases
+## Status
 
-- **M0 — vertical slice:** one outbound IPv4 TCP event crosses from an eBPF
-  program into a Go CLI.
-- **MVP — local diagnostic:** connection outcomes, TCP establishment latency,
-  retransmissions, bounded aggregation, `doctor`, `live`, and `top`, plus a
-  reproducible network-fault lab.
-- **V1 — portfolio release:** systemd packaging, self-observability, a hosted
-  ingestion API, PostgreSQL history, a small dashboard, reliability tests, and
-  published overhead/query benchmarks.
+- **M0, vertical slice (done):** one outbound IPv4 TCP event crosses from an
+  eBPF program into a Go CLI.
+- **MVP, local diagnostic (done):** connection outcomes, TCP establishment
+  latency, retransmissions, bounded aggregation, `doctor`, `live`, and `top`,
+  plus a reproducible network-fault lab.
+- **V1 (in progress):** systemd units, `/metrics` self-observability, the
+  collector (TLS ingest, PostgreSQL history, read-only dashboard) and an
+  indicative SQL benchmark are in place. The overhead benchmark harness
+  (`cmd/pathpulse-bench`) is built but has not run on the benchmark VM yet, so
+  no CPU, memory or event-loss numbers are published.
 
 ## Documents
 
 - [Project scope](docs/PROJECT_SCOPE.md)
 - [Technical architecture](docs/ARCHITECTURE.md)
-- [Roadmap and learning plan](docs/ROADMAP.md)
 - [Development guide](docs/DEVELOPMENT.md)
+- [Deployment](docs/DEPLOY.md)
+- [Operational runbook](docs/runbook.md)
+- [SQL benchmark](docs/benchmark-sql.md)
 - [Architecture decisions](docs/adr/)
 
 ## Naming note

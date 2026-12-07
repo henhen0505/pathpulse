@@ -85,15 +85,15 @@ echo ""
 echo "--- tp_btf availability ---"
 
 if bpftool btf dump file /sys/kernel/btf/vmlinux 2>/dev/null | grep -q 'btf_trace_inet_sock_set_state'; then
-    pass "btf_trace_inet_sock_set_state found — tp_btf/inet_sock_set_state should work"
+    pass "btf_trace_inet_sock_set_state found; tp_btf/inet_sock_set_state should work"
 else
-    fail "btf_trace_inet_sock_set_state not found — use raw SEC(\"tracepoint/...\") instead of tp_btf"
+    fail "btf_trace_inet_sock_set_state not found; use raw SEC(\"tracepoint/...\") instead of tp_btf"
 fi
 
 if bpftool btf dump file /sys/kernel/btf/vmlinux 2>/dev/null | grep -q 'btf_trace_tcp_retransmit_skb'; then
-    pass "btf_trace_tcp_retransmit_skb found — tp_btf/tcp_retransmit_skb should work"
+    pass "btf_trace_tcp_retransmit_skb found; tp_btf/tcp_retransmit_skb should work"
 else
-    fail "btf_trace_tcp_retransmit_skb not found — use raw SEC(\"tracepoint/...\") instead of tp_btf"
+    fail "btf_trace_tcp_retransmit_skb not found; use raw SEC(\"tracepoint/...\") instead of tp_btf"
 fi
 
 # 5. Check fentry attach capability

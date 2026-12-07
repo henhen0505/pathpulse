@@ -249,7 +249,7 @@ static __always_inline __u8 classify(__u64 state, struct sock_metadata *meta)
  * skc_cookie generates nothing: a socket that never went through fentry
  * reads 0, and a recycled socket struct has its cookie zeroed on allocation.
  * 0 therefore means "a different socket" and is a correct mismatch, not an
- * unknown to be tolerated. See the kernel facts memo, R2 and R3.
+ * unknown to be tolerated. See ADR 0008 for the kernel details.
  */
 static __always_inline int owns(const struct sock *sk, struct sock_metadata *meta)
 {

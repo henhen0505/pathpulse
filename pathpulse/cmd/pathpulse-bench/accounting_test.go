@@ -220,8 +220,8 @@ func TestAccountingStatusesRecorded(t *testing.T) {
 	}
 }
 
-// TestFullSchemaSyntheticR680 is the full-computation negative control (W1):
-// every term present in both censuses, so the legacy fallback is not in play,
+// TestFullSchemaSyntheticR680 is the full-computation negative control: every
+// term present in both censuses, so the legacy fallback is not in play,
 // and R = 680 exactly. The numbers are coo block 2's.
 func TestFullSchemaSyntheticR680(t *testing.T) {
 	pre := fullCensus(0, map[string]uint64{"connect_started_emitted": 1, "metadata_insert_ok": 1, "outcome_emitted": 1})
@@ -249,7 +249,8 @@ func TestFullSchemaSyntheticR680(t *testing.T) {
 	}
 }
 
-// Evidence hashes (WSL evidence run, 2026-11-15).
+// SHA-256 of the pre-fix reports from the 2026-11-15 WSL runs, recorded when
+// they were captured.
 const (
 	sumLossFixture = "a6eb264d6d128c594f4879c81bdfe6d4f4df8f90b892d156ad124f151b3b2823" // cpb/loss.json
 	sumCooFixture  = "cd33dda229d0afcfc0b51e2112c1d0998e25b158600b99241caa1a26b8a8dcde" // cpb2/coo.json

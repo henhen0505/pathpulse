@@ -1,7 +1,7 @@
 package main
 
-// The agent-gate rule mapper. The claim rule, fixed before any post-fix
-// run, says what each recorded agent measure does to a result:
+// The agent-gate rule mapper. The claim rule, fixed before any post-fix run,
+// says what each recorded agent measure does to a result:
 //
 //   - Fixed-rate blocks (the claim input) and the loss run keep the full gate:
 //     every zero-gated item must be 0. established_inferred and the stale_*

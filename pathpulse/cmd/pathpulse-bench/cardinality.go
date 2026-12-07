@@ -14,8 +14,7 @@ import (
 
 var defaultCardinalities = []int{5000, 10000, 15000, 20000}
 
-// flatteningTolerance is the "small tolerance" the task's spec calls for
-// when checking that RSS at the highest cardinality doesn't meaningfully
+// flatteningToleranceBytes is the tolerance used when checking that RSS at the highest cardinality doesn't meaningfully
 // exceed RSS at the cap (aggregate.DefaultMaxEdges): userspace RSS is
 // expected to flatten above the cap since the Aggregator rejects new edges
 // past maxEdges per window (see internal/aggregate/aggregate.go's edgeFor).
@@ -392,8 +391,8 @@ func lowAchievedRateWarning(p cardinalityPointResult, windowSeconds float64) str
 }
 
 // buildFlatteningCheck compares RSS at aggregate.DefaultMaxEdges against RSS
-// at the highest tested cardinality. It never hard-fails: numbers are
-// reported honestly whether or not the flattening property held. The
+// at the highest tested cardinality. It never hard-fails: the numbers are
+// reported whether or not the flattening property held. The
 // comparison is applicable only when the sweep completed, the highest level
 // is above the cap, and the highest level actually overflowed: without
 // overflow the cap was never hit and RSS has no reason to flatten.

@@ -616,59 +616,55 @@ explicitly "targets until measured":
 
 These numbers describe the target, not a result. `cmd/pathpulse-bench` is the
 tool that will produce the real measurement (section 6); until it has been
-run on a provisioned Ubuntu VM, treat any CPU%/RSS/throughput claim
-about this project as unverified.
+run on the benchmark VM, treat any CPU%/RSS/throughput claim about this
+project as unverified.
 
 ## 6. Reproducing the benchmarks
 
-### SQL benchmark (already has real numbers)
+### SQL benchmark (indicative numbers)
 
 Full methodology, dataset generation script, and raw `EXPLAIN (ANALYZE,
 BUFFERS)` output: `docs/benchmark-sql.md`. Summary: the 24-hour
-unhealthy-edge query (`QueryEdgeSummaries`) measured **52.7ms cold / 35-39ms
-warm** against 1.25M `edge_summaries` rows -- well under the 250ms target,
-with no new index added. Reproduction is a 6-step disposable-Postgres-container
+unhealthy-edge query (`QueryEdgeSummaries`) measured 52.7ms cold / 35-39ms
+warm against 1.25M `edge_summaries` rows, with no new index added. These are
+single runs against Postgres in Docker Desktop on a Windows host, so treat
+them as indicative, not as a result for a production Linux host. Reproduction is a 6-step disposable-Postgres-container
 recipe documented at the end of that file; re-run it rather than guessing if
 the schema or data volume changes materially.
 
-### Load/performance benchmark (harness built, not yet run on a real host)
+### Load and overhead benchmark (harness built, not yet run on the benchmark VM)
 
-`cmd/pathpulse-bench` has two modes:
+`cmd/pathpulse-bench` has seven modes. The header comment in
+`cmd/pathpulse-bench/main.go` and each mode's usage string list the flags.
 
-```sh
-pathpulse-bench rate-sweep --agent-pid <PID> [--http url] [--target ip:port] \
-    [--rates csv] [--repeats N] [--warmup d] [--steady d] [--cooldown d] [--out path]
-pathpulse-bench cardinality-sweep [flags]
-```
+| Mode | What it does |
+|---|---|
+| `rate-sweep` | Fixed-rate load against a running daemon: loss items, CPU and RSS per rate |
+| `cardinality-sweep` | Destination-cardinality sweep: checks that RSS flattens above the edge cap |
+| `reconcile` | Low-rate seeded mix of successes and refusals, matched against the daemon's synced `/top` |
+| `ground-truth` | Closed-load join of the agent's live stream to the generator's own dial records (see "Generator ground truth") |
+| `overhead` | Paired agent-on/agent-off blocks for the CPU and memory verdict; starts and stops its own daemon |
+| `overhead-report` | Turns `overhead` reports into a verdict |
+| `overhead-summary` | Combines per-instance verdicts into one headline per kernel setup |
 
-It dials TCP connections at controlled rates against an already-running
-`pathpulse run` daemon and reads that daemon's `/proc` entries and HTTP
-endpoints as an unprivileged observer -- it never needs root itself. Start
-`pathpulse run` first, then point `pathpulse-bench` at its PID and HTTP
-address. It has unit tests (`go test ./cmd/pathpulse-bench/`; the BPF
-memlock test needs root and skips otherwise) but has not yet produced
-numbers against a real benchmark VM. Its loss checks need synced counters:
-it must read `/metrics?sync=1` and require the `X-PathPulse-Synced: 1`
-header, otherwise `go_*` can trail `bpf_*` by up to the poll interval and read
-as loss. For an A/B baseline on the same binary, start the daemon with
-`--ring-poll-interval 0` (pacing off) and compare against the default. When it
-has produced numbers, this section should be
-updated with a pointer to the resulting report rather than duplicating
-numbers here.
+`rate-sweep`, `cardinality-sweep`, `reconcile` and `ground-truth` run against an
+already-running `pathpulse run`: start the daemon first, then point the bench
+at its PID and HTTP address. Run them with `sudo` so the daemon's build info
+and BPF map memory can be read. `overhead` always needs root.
+`overhead-report` and `overhead-summary` only read files.
 
-Known defects to fix before the first real run (found by the unit tests,
-2026-11-05):
+`rate-sweep` and `overhead` append start and end lines to a per-machine run
+ledger (default `/var/lib/pathpulse-bench/ledger.jsonl`), and every mode
+refuses to start if its output file or `<out>.partial` already exists.
 
-- It can panic at the end of a measurement run: the generator's
-  `WaitGroup.Add` can race its `Wait` after cancellation
-  (`generator.go`, called from `ratesweep.go` and `cardinality.go`). The
-  report is written only at the end, so a panic loses the whole sweep.
-  Three sweep tests skip under `-race` until this is fixed.
-- Zero samples (`--steady 0`, `--repeats 0`) report 0% CPU and 0 RSS
-  instead of an error.
-- The `bpftool` memory path counts every map on the host with a matching
-  name, including other tools' maps.
-- `--target localhost:N` never matches the daemon's numeric address, so
-  loss reads close to 100%. Use a numeric address.
-- `cardinality-sweep` fails against a daemon that has not yet seen any
-  connection; make one TCP connection first.
+Loss checks need synced counters: the bench reads `/metrics?sync=1` and
+requires the `X-PathPulse-Synced: 1` header, otherwise `go_*` can trail
+`bpf_*` by up to the poll interval and read as loss. For an A/B baseline on
+the same binary, start the daemon with `--ring-poll-interval 0` (pacing off)
+and compare against the default.
+
+`cardinality-sweep` reads the daemon's window length from `/api/v1/top` and
+fails if no window is open yet; make one TCP connection first.
+
+When the bench has produced numbers on the benchmark VM, this section should
+point to the resulting reports rather than repeat the numbers.

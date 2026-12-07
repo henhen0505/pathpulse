@@ -167,7 +167,7 @@ func TestThreeHookOrderConvergence(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Specific scenarios called out in the task and ADR 0003
+// 3. Specific scenarios called out in ADR 0003
 // ---------------------------------------------------------------------------
 
 func TestSpecificScenarios(t *testing.T) {

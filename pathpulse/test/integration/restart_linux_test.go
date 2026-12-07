@@ -44,7 +44,7 @@ import (
 //
 // This does NOT prove "no data lost across the restart." There is no disk
 // spool (an explicit V2 candidate per PROJECT_SCOPE.md), so pre-restart
-// in-flight data is gone by design — a fresh Engine has a fresh aggregator
+// in-flight data is gone by design: a fresh Engine has a fresh aggregator
 // and fresh counters. That is expected V1 behavior, not a bug.
 func TestRestartBPFReattach(t *testing.T) {
 	const shutdownTimeout = 5 * time.Second
@@ -260,7 +260,7 @@ func checkNoCarryOver(source *pathbpf.Source, comm string, oldMarker, newMarker 
 
 // waitReady polls engine.Ready() until it returns true or the timeout expires.
 // The atomic load inside Ready() synchronizes-with Run()'s atomic store,
-// which follows the non-atomic startedAt write — so after waitReady returns,
+// which follows the non-atomic startedAt write, so after waitReady returns,
 // HealthSnapshot() can safely read startedAt without a data race.
 func waitReady(t *testing.T, engine *agent.Engine, timeout time.Duration, label string) {
 	t.Helper()
