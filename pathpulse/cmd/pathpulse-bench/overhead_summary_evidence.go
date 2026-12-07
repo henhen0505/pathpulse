@@ -408,17 +408,17 @@ func verdictDerivationChecks(path string, v overheadVerdict) []string {
 	out = append(out, harmRowChecks(path, v.AgentHarm)...)
 	if xoOK {
 		switch {
-		case !isFinite(xo.High) || !isFinite(xo.RateAdjustment) || !isFinite(xo.W4Pct) || !isFinite(xo.AdjustedHigh) || !isFinite(xo.Estimate) || !isFinite(xo.MeanTestFirst) || !isFinite(xo.MeanTestSecond):
+		case !isFinite(xo.High) || !isFinite(xo.RateAdjustment) || !isFinite(xo.SkippedWorkPct) || !isFinite(xo.AdjustedHigh) || !isFinite(xo.Estimate) || !isFinite(xo.MeanTestFirst) || !isFinite(xo.MeanTestSecond):
 			out = append(out, path+": a crossover value is not finite")
 		default:
 			if xo.RateAdjustment < 0 {
 				out = append(out, fmt.Sprintf("%s: crossover rate_adjustment_pct %v is negative; the adjustment can only raise the bound", path, xo.RateAdjustment))
 			}
-			if xo.W4Pct < 0 {
-				out = append(out, fmt.Sprintf("%s: crossover w4_bound_pct %v is negative; the bound can only raise the upper bound", path, xo.W4Pct))
+			if xo.SkippedWorkPct < 0 {
+				out = append(out, fmt.Sprintf("%s: crossover skipped_work_bound_pct %v is negative; the bound can only raise the upper bound", path, xo.SkippedWorkPct))
 			}
-			if want := xo.High + xo.RateAdjustment + xo.W4Pct; !(math.Abs(xo.AdjustedHigh-want) <= derivationTolerance) {
-				out = append(out, fmt.Sprintf("%s: crossover adjusted_high %v is not high %v plus rate_adjustment_pct %v plus w4_bound_pct %v (%v)", path, xo.AdjustedHigh, xo.High, xo.RateAdjustment, xo.W4Pct, want))
+			if want := xo.High + xo.RateAdjustment + xo.SkippedWorkPct; !(math.Abs(xo.AdjustedHigh-want) <= derivationTolerance) {
+				out = append(out, fmt.Sprintf("%s: crossover adjusted_high %v is not high %v plus rate_adjustment_pct %v plus skipped_work_bound_pct %v (%v)", path, xo.AdjustedHigh, xo.High, xo.RateAdjustment, xo.SkippedWorkPct, want))
 			}
 			if want := (xo.MeanTestFirst + xo.MeanTestSecond) / 2; !(math.Abs(xo.Estimate-want) <= derivationTolerance) {
 				out = append(out, fmt.Sprintf("%s: crossover estimate %v is not the mean of the two group means (%v)", path, xo.Estimate, want))
@@ -454,22 +454,22 @@ func closeTo(got, want float64) bool {
 // calibration's costs, and the crossover and sign-flip bounds are the same
 // bound weighted as they weight their groups.
 func skippedWorkChecks(path string, c headlineResult) []string {
-	if c.W4 == nil || c.W4BoundPct == nil {
+	if c.SkippedWork == nil || c.SkippedWorkBoundPct == nil {
 		return nil
 	}
-	w, bound := c.W4, *c.W4BoundPct
+	w, bound := c.SkippedWork, *c.SkippedWorkBoundPct
 	var out []string
 	add := func(format string, args ...any) {
 		out = append(out, fmt.Sprintf("%s: skipped-work bound: "+format, append([]any{path}, args...)...))
 	}
-	if w.Status != w4Computed {
+	if w.Status != skippedWorkStatusComputed {
 		if bound != 0 {
 			add("the headline's bound is %v but the bound was not computed (%s)", bound, w.Status)
 		}
 		return out
 	}
 	if !closeTo(bound, w.BoundPct) {
-		add("the headline's w4_bound_pct %v is not the result's bound_pct %v", bound, w.BoundPct)
+		add("the headline's skipped_work_bound_pct %v is not the result's bound_pct %v", bound, w.BoundPct)
 	}
 	if n := len(w.Blocks); n > 0 {
 		var sum float64
@@ -489,18 +489,18 @@ func skippedWorkChecks(path string, c headlineResult) []string {
 		out = append(out, skippedWorkBlockChecks(path, w, b)...)
 	}
 	if xo := c.CrossoverCI; xo != nil && xo.Error == "" && w.NTestFirst > 0 && w.NTestSecond > 0 {
-		if want := (w.SumTestFirst/float64(w.NTestFirst) + w.SumTestSecond/float64(w.NTestSecond)) / 2; !closeTo(xo.W4Pct, want) {
-			add("the crossover's w4_bound_pct %v is not the group-weighted mean %v", xo.W4Pct, want)
+		if want := (w.SumTestFirst/float64(w.NTestFirst) + w.SumTestSecond/float64(w.NTestSecond)) / 2; !closeTo(xo.SkippedWorkPct, want) {
+			add("the crossover's skipped_work_bound_pct %v is not the group-weighted mean %v", xo.SkippedWorkPct, want)
 		}
 	}
-	if sf := c.SignFlipCI; sf != nil && sf.Error == "" && !closeTo(sf.W4Pct, bound) {
-		add("the sign-flip's w4_bound_pct %v is not the headline's %v", sf.W4Pct, bound)
+	if sf := c.SignFlipCI; sf != nil && sf.Error == "" && !closeTo(sf.SkippedWorkPct, bound) {
+		add("the sign-flip's skipped_work_bound_pct %v is not the headline's %v", sf.SkippedWorkPct, bound)
 	}
 	return out
 }
 
 // skippedWorkBlockChecks re-prices one block's bound from its recorded terms.
-func skippedWorkBlockChecks(path string, w *w4Result, b w4Block) []string {
+func skippedWorkBlockChecks(path string, w *skippedWorkResult, b skippedWorkBlock) []string {
 	var out []string
 	add := func(format string, args ...any) {
 		out = append(out, fmt.Sprintf("%s: skipped-work bound block %d: "+format, append([]any{path, b.Block}, args...)...))
@@ -517,7 +517,7 @@ func skippedWorkBlockChecks(path string, w *w4Result, b w4Block) []string {
 		return out
 	}
 	var miss float64
-	for _, p := range w4Programs {
+	for _, p := range skippedWorkPrograms {
 		m := b.MissesByProgram[p]
 		if m == 0 {
 			continue
@@ -1152,12 +1152,12 @@ func carryOnOffReport(inst string, g regateResult, budget float64, cost *bpfCost
 	if len(rr) > 0 {
 		return nil, "", rr
 	}
-	w4 := ledgerW4For(g.Input, cost)
-	bounded := w4.Status == w4Computed
+	skipped := ledgerSkippedWorkFor(g.Input, cost)
+	bounded := skipped.Status == skippedWorkStatusComputed
 	if !bounded {
-		w4 = noW4(rate)
+		skipped = noSkippedWork(rate)
 	}
-	cr, extra, err := cpuResultFor(an, nil, rate, w4, budget, g.Input.Raw)
+	cr, extra, err := cpuResultFor(an, nil, rate, skipped, budget, g.Input.Raw)
 	if err != nil {
 		return nil, "", []string{fmt.Sprintf("%s: %v", g.Input.Path, err)}
 	}
@@ -1187,24 +1187,24 @@ func carryOnOffReport(inst string, g regateResult, budget float64, cost *bpfCost
 	return nil, "favorable CPU result in the fixed on-off report, ignored", nil
 }
 
-// ledgerW4For is the skipped-work bound of a re-gated fixed on-off input from
-// the calibration its ledger holds. A calibration that does not match the
-// on-off report, or cannot price, leaves the bound invalid, so the caller
-// carries the result without it.
-func ledgerW4For(fixed overheadInput, cost *bpfCostInput) w4Result {
+// ledgerSkippedWorkFor is the skipped-work bound of a re-gated fixed on-off
+// input from the calibration its ledger holds. A calibration that does not
+// match the on-off report, or cannot price, leaves the bound invalid, so the
+// caller carries the result without it.
+func ledgerSkippedWorkFor(fixed overheadInput, cost *bpfCostInput) skippedWorkResult {
 	if cost == nil {
-		return w4BoundFor(fixed, nil, "", nil)
+		return skippedWorkBoundFor(fixed, nil, "", nil)
 	}
 	rec := recordInput(roleBPFCost, cost.asOverheadInput())
 	if rs := bpfCostRefusals(*cost, fixed); len(rs) > 0 {
-		return w4BoundFor(fixed, nil, strings.Join(rs, "; "), &rec)
+		return skippedWorkBoundFor(fixed, nil, strings.Join(rs, "; "), &rec)
 	}
 	load, err := parseLoadSpec(fixed.Rep.Load)
 	if err != nil {
-		return w4BoundFor(fixed, nil, err.Error(), &rec)
+		return skippedWorkBoundFor(fixed, nil, err.Error(), &rec)
 	}
 	costs, why := bpfCostsFor(*cost, load.Rate)
-	return w4BoundFor(fixed, &costs, why, &rec)
+	return skippedWorkBoundFor(fixed, &costs, why, &rec)
 }
 
 // claimRunsProblems checks the ledger's runs of the claim roles: no role has
@@ -1269,7 +1269,7 @@ func verdictLedgerProblems(where, path string, v overheadVerdict, completeSHA ma
 // skippedWorkComputed is whether a verdict's CPU headline carries a computed
 // skipped-work bound. Without one its upper bounds lack that term.
 func skippedWorkComputed(c headlineResult) bool {
-	return c.W4 != nil && c.W4.Status == w4Computed
+	return c.SkippedWork != nil && c.SkippedWork.Status == skippedWorkStatusComputed
 }
 
 // resultDependentCode is whether a reason fires because of how the numbers came
@@ -1277,7 +1277,7 @@ func skippedWorkComputed(c headlineResult) bool {
 // leave out a term that can only raise the upper bound, so a favorable result
 // that carries one is not shown favorable.
 func resultDependentCode(code string) bool {
-	return verdictReasons[code].Class == classF || code == codeW4CalibrationMissing || code == codeW4CalibrationInvalid
+	return verdictReasons[code].Class == classF || code == codeBPFCostCalibrationMissing || code == codeBPFCostCalibrationInvalid
 }
 
 // favorableBlocker is set for a supplied verdict whose CPU result is favorable

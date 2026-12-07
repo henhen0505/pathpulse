@@ -131,7 +131,7 @@ func TestRegistryClasses(t *testing.T) {
 		codeSeedNotDerived: classProtocol, codeMachineIDInvalid: classProtocol, codeLoadNotScope: classProtocol,
 		codeBudgetNotScope: classProtocol, codeBlockStatusImproved: classProtocol, codeAllowDirty: classProtocol,
 		codeProtocolNotPinned: classProtocol, codeAnalyzerRevisionMismatch: classProtocol,
-		codeW4CalibrationMissing: classProtocol, codeW4CalibrationInvalid: classProtocol,
+		codeBPFCostCalibrationMissing: classProtocol, codeBPFCostCalibrationInvalid: classProtocol,
 	}
 	if len(want) != len(verdictReasons) {
 		t.Errorf("the table has %d codes, the registry %d", len(want), len(verdictReasons))

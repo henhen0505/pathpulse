@@ -18,7 +18,7 @@ func regatedOnOff(t *testing.T, mut func(*overheadReport)) regateResult {
 }
 
 func TestCarryOnOffReportPricesTheSkippedWork(t *testing.T) {
-	work := func(r *overheadReport) { ohrApplyW4Work(r, w4Work{stateChange: 20_000_000}) }
+	work := func(r *overheadReport) { ohrApplySkippedWork(r, skippedWorkCounts{stateChange: 20_000_000}) }
 	favorable := regatedOnOff(t, nil)
 	if favorable.Input.Rep.Load != "fixed:1000" {
 		t.Fatal("fixture load")
@@ -86,7 +86,7 @@ func TestCarryOnOffReportPricesTheSkippedWork(t *testing.T) {
 	if with == nil || without == nil || !(with.AdjustedCIHigh > without.AdjustedCIHigh+1) {
 		t.Fatalf("bound not carried: %+v vs %+v", with, without)
 	}
-	want := ledgerW4For(worked.Input, ohrCostDefault(t)).BoundPct
+	want := ledgerSkippedWorkFor(worked.Input, ohrCostDefault(t)).BoundPct
 	if got := with.AdjustedCIHigh - without.AdjustedCIHigh; !near2(got, want, 1e-9) || want < 1 {
 		t.Errorf("bound in the carried result %v, want %v", got, want)
 	}
@@ -101,7 +101,7 @@ func TestCarryOnOffReportPricesTheSkippedWork(t *testing.T) {
 			}
 		}
 	}
-	if w := ledgerW4For(blind.Input, ohrCostDefault(t)); w.Status != w4NoInputs {
+	if w := ledgerSkippedWorkFor(blind.Input, ohrCostDefault(t)); w.Status != skippedWorkStatusNoInputs {
 		t.Fatalf("fixture bound %+v", w)
 	}
 	if cpu, _, _ := carryOnOffReport("i-1", blind, 3, ohrCostDefault(t)); cpu == nil || !cpu.BlockerOnly || cpu.SkippedWorkBound != skippedWorkExcluded {
@@ -119,26 +119,26 @@ func TestCarryOnOffReportPricesTheSkippedWork(t *testing.T) {
 	}
 }
 
-func TestLedgerW4ForUsesTheCalibrationOnlyWhenItMatches(t *testing.T) {
+func TestLedgerSkippedWorkForUsesTheCalibrationOnlyWhenItMatches(t *testing.T) {
 	fixed := regatedOnOff(t, nil).Input
-	if w := ledgerW4For(fixed, nil); w.Status != w4NoCalibration {
+	if w := ledgerSkippedWorkFor(fixed, nil); w.Status != skippedWorkStatusNoCalibration {
 		t.Errorf("no calibration: %+v", w)
 	}
-	w := ledgerW4For(fixed, ohrCostDefault(t))
-	if w.Status != w4Computed || w.Input == nil || w.Input.Role != roleBPFCost {
+	w := ledgerSkippedWorkFor(fixed, ohrCostDefault(t))
+	if w.Status != skippedWorkStatusComputed || w.Input == nil || w.Input.Role != roleBPFCost {
 		t.Errorf("matching calibration: %+v", w)
 	}
-	w = ledgerW4For(fixed, ohrCostWith(t, func(r *rateSweepReport) { r.Provenance.Host.KernelRelease = "6.8.0" }))
-	if w.Status != w4BadCalibration || !strings.Contains(w.Reason, "kernel release") || w.Input == nil {
+	w = ledgerSkippedWorkFor(fixed, ohrCostWith(t, func(r *rateSweepReport) { r.Provenance.Host.KernelRelease = "6.8.0" }))
+	if w.Status != skippedWorkStatusBadCalibration || !strings.Contains(w.Reason, "kernel release") || w.Input == nil {
 		t.Errorf("another kernel: %+v", w)
 	}
-	w = ledgerW4For(fixed, ohrCostWith(t, func(r *rateSweepReport) { r.Provenance.Host.BPFStatsEnabled = "0" }))
-	if w.Status != w4BadCalibration || !strings.Contains(w.Reason, "bpf_stats_enabled") {
+	w = ledgerSkippedWorkFor(fixed, ohrCostWith(t, func(r *rateSweepReport) { r.Provenance.Host.BPFStatsEnabled = "0" }))
+	if w.Status != skippedWorkStatusBadCalibration || !strings.Contains(w.Reason, "bpf_stats_enabled") {
 		t.Errorf("stats off: %+v", w)
 	}
 	noRate := fixed
 	noRate.Rep.Load = "closed:4"
-	if w := ledgerW4For(noRate, ohrCostDefault(t)); w.Status != w4BadCalibration {
+	if w := ledgerSkippedWorkFor(noRate, ohrCostDefault(t)); w.Status != skippedWorkStatusBadCalibration {
 		t.Errorf("a load with no rate: %+v", w)
 	}
 }
@@ -195,7 +195,7 @@ func TestVerdictEvidenceLabelsAnUncomputedBound(t *testing.T) {
 	if ce := carryVerdict("i-1", build(4, good), ctx); ce.CPU == nil || ce.CPU.SkippedWorkBound != "" {
 		t.Errorf("a priced result carried as %+v", ce.CPU)
 	}
-	if !resultDependentCode(codeW4CalibrationMissing) || !resultDependentCode(codeW4CalibrationInvalid) || !resultDependentCode(reasonSignFlip) || resultDependentCode(codeLossUnexplained) {
+	if !resultDependentCode(codeBPFCostCalibrationMissing) || !resultDependentCode(codeBPFCostCalibrationInvalid) || !resultDependentCode(reasonSignFlip) || resultDependentCode(codeLossUnexplained) {
 		t.Error("resultDependentCode")
 	}
 }
@@ -229,8 +229,8 @@ func TestSetupHeadlineLabelsAnExcludedBound(t *testing.T) {
 // computed from it; the verdict, which hash-binds it, agrees.
 func TestLedgerEvidenceUsesTheLedgersCalibration(t *testing.T) {
 	x, v, idx := ledgerVerdictFixtureWith(t, exceedsDeltas, ohrAADeltas, lossComplete)
-	if v.CPUDelta.W4 == nil || v.CPUDelta.W4.Status != w4Computed {
-		t.Fatalf("fixture verdict bound %+v", v.CPUDelta.W4)
+	if v.CPUDelta.SkippedWork == nil || v.CPUDelta.SkippedWork.Status != skippedWorkStatusComputed {
+		t.Fatalf("fixture verdict bound %+v", v.CPUDelta.SkippedWork)
 	}
 	supplyLostEvidence(x, idx, v)
 	if rs := x.f.refusals(); len(rs) != 0 {

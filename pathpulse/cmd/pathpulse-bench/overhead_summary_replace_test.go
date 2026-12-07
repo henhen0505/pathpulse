@@ -155,7 +155,8 @@ func TestIncompleteBlockOnArmIsGated(t *testing.T) {
 		code string
 	}{
 		// A skipped connect_entry run still blocks under the rule mapper; a
-		// state_change miss no longer does (it is reported with the W4 bound).
+		// state_change miss no longer does (it is reported with the skipped-work
+		// bound).
 		{"recursion misses", func(a *armResult) { a.Agent.Recursion.MissesConnectEntry = 2 }, "agent-caused", codeAgentHarmUnlisted},
 		{"metadata insert failures", func(a *armResult) {
 			a.Agent.CensusPost = cleanCensus(statsWith(1000, map[string]uint64{statInsertFailOther: 1}))
@@ -418,7 +419,7 @@ func onOffCrossoverDeltas(t *testing.T, budget float64, breach bool) []float64 {
 		in = ohrWrite(t, ohrReport(overheadOnOff, "fixed:1000", d, nil), nil)
 		an, _ = analyzeOverheadReport(in, seriesBusyDelta)
 		rate, _ = rateAdjustmentFor(in)
-		cpu, extra, err := cpuResultFor(an, nil, rate, noW4(rate), budget, in.Raw)
+		cpu, extra, err := cpuResultFor(an, nil, rate, noSkippedWork(rate), budget, in.Raw)
 		if err != nil || !favorableCPU(cpu.VerdictCode, *cpu.AdjustedCIHigh, budget) {
 			continue
 		}

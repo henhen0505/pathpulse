@@ -569,7 +569,7 @@ func TestCPUUnconfirmedRows(t *testing.T) {
 	if ss.Secondary != nil || ss.SecondaryOmittedReason == "" || ss.Throughput == nil || ss.Throughput.Pooled != nil || ss.Throughput.OmittedReason == "" {
 		t.Errorf("secondary %+v %q throughput %+v", ss.Secondary, ss.SecondaryOmittedReason, ss.Throughput)
 	}
-	if len(ss.Memory.Instances) != 3 || len(ss.Loss) != 3 {
+	if len(ss.Memory.Instances) != protocolInstancesPerSetup || len(ss.Loss) != protocolInstancesPerSetup {
 		t.Errorf("memory and loss rows %d %d", len(ss.Memory.Instances), len(ss.Loss))
 	}
 	if s.Setups[1].Secondary == nil || s.Setups[1].Headline.VerdictCode != verdictWithin {
@@ -582,7 +582,7 @@ func TestCPUUnconfirmedRows(t *testing.T) {
 	// It never counts toward exceeds; a publishable row's lower bound does.
 	f = newSumFixture(t, false)
 	unconfirm(f, 1, reasonSignFlip, "")
-	f.setCPU(2, 3.6, 3.2, 4.0, 4.1)
+	f.setCPU(0, 3.6, 3.2, 4.0, 4.1)
 	s, err = f.build()
 	if err != nil || s.Setups[0].Headline.VerdictCode != verdictExceeds {
 		t.Errorf("exceeds from a publishable row: %v %+v", err, s.Setups[0].Headline)
@@ -593,8 +593,11 @@ func TestCPUUnconfirmedRows(t *testing.T) {
 	f = newSumFixture(t, false)
 	unconfirm(f, 0, reasonSignFlip, "")
 	f.setCPU(0, 0.1, 0, 0.2, 0.3)
-	f.setCPU(1, 0.5, 0.1, 0.9, 1.0)
-	f.setCPU(2, 0.6, 0.1, 1.1, 1.2)
+	last := protocolInstancesPerSetup - 1
+	for k := 1; k < last; k++ {
+		f.setCPU(k, 0.5, 0.1, 0.9, 1.0)
+	}
+	f.setCPU(last, 0.6, 0.1, 1.1, 1.2)
 	s, _ = f.build()
 	if h := s.Setups[0].Headline; h.VerdictCode != verdictInconclusive || h.MaxAdjustedCIHigh != 1.2 {
 		t.Errorf("headline %+v", h)
@@ -661,30 +664,33 @@ func TestCPUUnconfirmedRows(t *testing.T) {
 
 func TestQuotedBoundInSummary(t *testing.T) {
 	f := newSumFixture(t, false)
-	f.setCPU(0, 0.5, 0.1, 0.9, 1.0)
-	f.setCPU(1, 0.6, 0.1, 1.1, 1.2)
-	f.setCPU(2, 0.4, 0.0, 0.8, 1.1)
-	// The crossover bound of instance 2 is larger than its t bound: it is the
-	// quoted one, the decision still uses the t bound.
-	xo := f.ins[2].V.CPUDelta.CrossoverCI
+	last := protocolInstancesPerSetup - 1
+	f.setCPU(0, 0.6, 0.1, 1.1, 1.2)
+	for k := 1; k < last; k++ {
+		f.setCPU(k, 0.5, 0.1, 0.9, 1.0)
+	}
+	f.setCPU(last, 0.4, 0.0, 0.8, 1.1)
+	// The crossover bound of setup A's last instance is larger than its t
+	// bound: it is the quoted one, the decision still uses the t bound.
+	xo := f.ins[last].V.CPUDelta.CrossoverCI
 	xo.RateAdjustment += 0.7
 	xo.AdjustedHigh += 0.7
-	f.ins[2].V.CPUDelta.QuotedAdjustedHigh = ptr(xo.AdjustedHigh)
+	f.ins[last].V.CPUDelta.QuotedAdjustedHigh = ptr(xo.AdjustedHigh)
 	s, err := f.build()
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := s.Setups[0].Headline
-	if h.MaxAdjustedCIHigh != 1.2 || h.MaxQuotedAdjustedHigh != xo.AdjustedHigh || s.Setups[0].Instances[2].QuotedAdjustedHigh != xo.AdjustedHigh || h.VerdictCode != verdictWithin {
+	if h.MaxAdjustedCIHigh != 1.2 || h.MaxQuotedAdjustedHigh != xo.AdjustedHigh || s.Setups[0].Instances[last].QuotedAdjustedHigh != xo.AdjustedHigh || h.VerdictCode != verdictWithin {
 		t.Errorf("headline %+v rows %+v", h, s.Setups[0].Instances)
 	}
 	if !strings.Contains(s.summary(), "quoted upper bound") {
 		t.Error("the quoted bound is not in the text")
 	}
 	// A quoted bound that is not the larger of the two is refused.
-	f.ins[2].V.CPUDelta.QuotedAdjustedHigh = ptr(1.1)
+	f.ins[last].V.CPUDelta.QuotedAdjustedHigh = ptr(1.1)
 	wantRefusal(t, "quoted", f.refusals(), "quoted_adjusted_high")
-	f.ins[2].V.CPUDelta.QuotedAdjustedHigh = nil
+	f.ins[last].V.CPUDelta.QuotedAdjustedHigh = nil
 	wantRefusal(t, "quoted missing", f.refusals(), "quoted_adjusted_high")
 }
 
@@ -747,7 +753,7 @@ func TestCrossoverRederivation(t *testing.T) {
 }
 
 func TestSummarySchemaVersion(t *testing.T) {
-	if summarySchemaVersion != 4 {
+	if summarySchemaVersion != 5 {
 		t.Errorf("summarySchemaVersion = %d", summarySchemaVersion)
 	}
 	f := newSumFixture(t, false)
@@ -755,7 +761,7 @@ func TestSummarySchemaVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.SchemaVersion != 4 {
+	if s.SchemaVersion != 5 {
 		t.Errorf("schema_version = %d", s.SchemaVersion)
 	}
 }

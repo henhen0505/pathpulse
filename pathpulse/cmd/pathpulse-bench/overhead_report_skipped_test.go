@@ -107,16 +107,16 @@ func TestBPFCostRefusals(t *testing.T) {
 
 // --- the bound --------------------------------------------------------------
 
-// ohrW4Stats puts a fixed set of undone work on every on arm of a fixed report.
-// The census-counted items are the ones the fixed-rate rule only reports, so
-// the blocks stay valid.
-type w4Work struct {
+// skippedWorkCounts is a fixed set of undone work; ohrApplySkippedWork puts it
+// on every on arm of a fixed report. The census-counted items are the ones the
+// fixed-rate rule only reports, so the blocks stay valid.
+type skippedWorkCounts struct {
 	stateChange, stateChangeB, retransmit int64
 	ringDrops                             uint64 // started_reserve_failed
 	queueOverflow                         uint64
 }
 
-func ohrApplyW4Work(r *overheadReport, w w4Work) {
+func ohrApplySkippedWork(r *overheadReport, w skippedWorkCounts) {
 	for i := range r.Blocks {
 		g := ohrOnArm(r, i)
 		g.Recursion = recursionResult{Available: true, MissesStateChange: w.stateChange, MissesStateChangeB: w.stateChangeB, MissesRetransmit: w.retransmit}
@@ -128,7 +128,7 @@ func ohrApplyW4Work(r *overheadReport, w w4Work) {
 // The arithmetic of one block: 100 x (sum misses x c_p + L x c_e) / T_window_ns,
 // with L = stale_outcome_lost + ring drops + go_queue_overflow + retransmit
 // misses.
-func TestW4BlockArithmetic(t *testing.T) {
+func TestSkippedWorkBlockArithmetic(t *testing.T) {
 	rep := ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas[:2], nil)
 	g := ohrOnArm(&rep, 0)
 	g.Recursion = recursionResult{Available: true, MissesConnectEntry: 3, MissesStateChange: 1000, MissesStateChangeB: 50, MissesRetransmit: 10}
@@ -141,7 +141,7 @@ func TestW4BlockArithmetic(t *testing.T) {
 	if why != "" {
 		t.Fatal(why)
 	}
-	blk, why := w4BlockBound(rep.Blocks[0], &costs)
+	blk, why := skippedWorkBlockBound(rep.Blocks[0], &costs)
 	if why != "" {
 		t.Fatal(why)
 	}
@@ -158,25 +158,25 @@ func TestW4BlockArithmetic(t *testing.T) {
 	// A program that missed with no priced runs cannot be bounded.
 	noRetrans := costs
 	noRetrans.ProgramNS = map[string]*float64{"connect_entry": costs.ProgramNS["connect_entry"], "state_change": costs.ProgramNS["state_change"], "state_change_b": costs.ProgramNS["state_change_b"]}
-	if _, why := w4BlockBound(rep.Blocks[0], &noRetrans); !strings.Contains(why, "retransmit") {
+	if _, why := skippedWorkBlockBound(rep.Blocks[0], &noRetrans); !strings.Contains(why, "retransmit") {
 		t.Errorf("an unpriced program: %q", why)
 	}
 	// A missing measure fails closed: the record has no go_queue_overflow.
 	delete(g.MetricsPost, "go_queue_overflow")
-	if _, why := w4BlockBound(rep.Blocks[0], &costs); !strings.Contains(why, itemQueueOverflow) {
+	if _, why := skippedWorkBlockBound(rep.Blocks[0], &costs); !strings.Contains(why, itemQueueOverflow) {
 		t.Errorf("a missing measure: %q", why)
 	}
 }
 
-func TestW4MeanAndOrderGroups(t *testing.T) {
+func TestSkippedWorkMeanAndOrderGroups(t *testing.T) {
 	rep := ohrReport(overheadOnOff, "fixed:1000", ohrOnDeltas[:4], nil)
 	for i := range rep.Blocks {
 		ohrOnArm(&rep, i).Recursion = recursionResult{Available: true, MissesStateChange: int64(100000 * (i + 1))}
 	}
 	in := ohrWrite(t, rep, nil)
 	costs, _ := bpfCostsFor(*ohrCostDefault(t), 1000)
-	w := w4BoundFor(in, &costs, "", nil)
-	if w.Status != w4Computed || len(w.Blocks) != 4 {
+	w := skippedWorkBoundFor(in, &costs, "", nil)
+	if w.Status != skippedWorkStatusComputed || len(w.Blocks) != 4 {
 		t.Fatalf("status %q, %d blocks: %s", w.Status, len(w.Blocks), w.Reason)
 	}
 	var sum float64
@@ -197,24 +197,24 @@ func TestW4MeanAndOrderGroups(t *testing.T) {
 
 // The bound is a separate term added to every decision bound, and the rate
 // shortfall adjustment is not touched by it.
-func TestW4IsAddedToEveryDecisionBound(t *testing.T) {
-	build := func(w w4Work) overheadVerdict {
-		v, err := ohrVerdict(t, func(r *overheadReport) { ohrApplyW4Work(r, w) }, nil, false)
+func TestSkippedWorkIsAddedToEveryDecisionBound(t *testing.T) {
+	build := func(w skippedWorkCounts) overheadVerdict {
+		v, err := ohrVerdict(t, func(r *overheadReport) { ohrApplySkippedWork(r, w) }, nil, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return v
 	}
-	base := build(w4Work{})
+	base := build(skippedWorkCounts{})
 	b := base.CPUDelta
-	if b.W4BoundPct == nil || *b.W4BoundPct != 0 || b.W4 == nil || b.W4.Status != w4Computed {
-		t.Fatalf("clean bound: %v %+v", b.W4BoundPct, b.W4)
+	if b.SkippedWorkBoundPct == nil || *b.SkippedWorkBoundPct != 0 || b.SkippedWork == nil || b.SkippedWork.Status != skippedWorkStatusComputed {
+		t.Fatalf("clean bound: %v %+v", b.SkippedWorkBoundPct, b.SkippedWork)
 	}
 
 	// 200,000 state_change misses x 300 ns + 1,000 retransmit misses x 400 ns, and
 	// L = 1000 ring drops + 500 queue overflows + 1000 retransmit misses at
 	// 5000 ns each, over a 60 s window.
-	w := w4Work{stateChange: 200000, retransmit: 1000, ringDrops: 1000, queueOverflow: 500}
+	w := skippedWorkCounts{stateChange: 200000, retransmit: 1000, ringDrops: 1000, queueOverflow: 500}
 	wantNS := 200000*ohrCostStateNS + 1000*ohrCostRetransN + 2500*ohrCostEventNS
 	want := 100 * wantNS / (60 * 1e9)
 	v := build(w)
@@ -222,16 +222,16 @@ func TestW4IsAddedToEveryDecisionBound(t *testing.T) {
 	if v.CPUDelta.OnOff.Valid != 10 || len(c.Unpublishable) != 0 {
 		t.Fatalf("valid %d, cpu reasons %v", v.CPUDelta.OnOff.Valid, c.Unpublishable)
 	}
-	if c.W4BoundPct == nil || !near2(*c.W4BoundPct, want, 1e-9) || want < 0.1 {
-		t.Fatalf("w4 bound %v, want %v", c.W4BoundPct, want)
+	if c.SkippedWorkBoundPct == nil || !near2(*c.SkippedWorkBoundPct, want, 1e-9) || want < 0.1 {
+		t.Fatalf("skipped-work bound %v, want %v", c.SkippedWorkBoundPct, want)
 	}
 	// The rate adjustment is the same number with and without the bound.
 	if *c.RateShortfallAdjustmentPct != *b.RateShortfallAdjustmentPct {
 		t.Errorf("the rate shortfall adjustment moved: %v vs %v", *c.RateShortfallAdjustmentPct, *b.RateShortfallAdjustmentPct)
 	}
-	// Verdict side: adjusted = ci_high + rate adjustment + w4.
-	if got, w4 := *c.AdjustedCIHigh, *c.CIHigh+*c.RateShortfallAdjustmentPct+*c.W4BoundPct; !near2(got, w4, 1e-12) {
-		t.Errorf("adjusted_ci_high %v, ci_high + rate + w4 = %v", got, w4)
+	// Verdict side: adjusted = ci_high + rate adjustment + skipped work.
+	if got, sum := *c.AdjustedCIHigh, *c.CIHigh+*c.RateShortfallAdjustmentPct+*c.SkippedWorkBoundPct; !near2(got, sum, 1e-12) {
+		t.Errorf("adjusted_ci_high %v, ci_high + rate + skipped work = %v", got, sum)
 	}
 	// Crossover: the same term, period-weighted (every block here has the same
 	// bound, so the weights do not matter).
@@ -239,12 +239,12 @@ func TestW4IsAddedToEveryDecisionBound(t *testing.T) {
 	if xo == nil || xo.Error != "" {
 		t.Fatalf("crossover %+v", xo)
 	}
-	if !near2(xo.W4Pct, want, 1e-9) || !near2(xo.AdjustedHigh, xo.High+xo.RateAdjustment+xo.W4Pct, 1e-12) {
-		t.Errorf("crossover w4 %v adjusted %v, high %v rate %v", xo.W4Pct, xo.AdjustedHigh, xo.High, xo.RateAdjustment)
+	if !near2(xo.SkippedWorkPct, want, 1e-9) || !near2(xo.AdjustedHigh, xo.High+xo.RateAdjustment+xo.SkippedWorkPct, 1e-12) {
+		t.Errorf("crossover skipped work %v adjusted %v, high %v rate %v", xo.SkippedWorkPct, xo.AdjustedHigh, xo.High, xo.RateAdjustment)
 	}
 	// Sign-flip.
 	sf := c.SignFlipCI
-	if sf == nil || sf.Error != "" || !near2(sf.W4Pct, want, 1e-9) || !near2(sf.AdjustedHigh, sf.High+*c.RateShortfallAdjustmentPct+sf.W4Pct, 1e-12) {
+	if sf == nil || sf.Error != "" || !near2(sf.SkippedWorkPct, want, 1e-9) || !near2(sf.AdjustedHigh, sf.High+*c.RateShortfallAdjustmentPct+sf.SkippedWorkPct, 1e-12) {
 		t.Errorf("sign-flip %+v", sf)
 	}
 	// The quoted bound is the larger of the t and crossover adjusted bounds.
@@ -255,14 +255,14 @@ func TestW4IsAddedToEveryDecisionBound(t *testing.T) {
 	if !near2(*c.AdjustedCIHigh-*b.AdjustedCIHigh, want, 1e-9) || !near2(b.CrossoverCI.AdjustedHigh+want, xo.AdjustedHigh, 1e-9) {
 		t.Errorf("shift: t %v (want %v), crossover %v", *c.AdjustedCIHigh-*b.AdjustedCIHigh, want, xo.AdjustedHigh-b.CrossoverCI.AdjustedHigh)
 	}
-	if !strings.Contains(v.summary(), "W4 bound") {
-		t.Error("the summary does not show the W4 term")
+	if !strings.Contains(v.summary(), "skipped-work bound") {
+		t.Error("the summary does not show the skipped-work term")
 	}
 }
 
 // A bound large enough to push the adjusted upper bound over the budget moves
 // the verdict, which the raw interval alone would call within budget.
-func TestW4CanMoveTheBudgetDecision(t *testing.T) {
+func TestSkippedWorkCanMoveTheBudgetDecision(t *testing.T) {
 	clean, err := ohrVerdict(t, nil, nil, false)
 	if err != nil {
 		t.Fatal(err)
@@ -272,19 +272,19 @@ func TestW4CanMoveTheBudgetDecision(t *testing.T) {
 	}
 	// 20 million state_change misses at 300 ns each over a 60 s window is 10% of
 	// one CPU: far beyond a real run, but it shows the term is in the decision.
-	v, err := ohrVerdict(t, func(r *overheadReport) { ohrApplyW4Work(r, w4Work{stateChange: 20_000_000}) }, nil, false)
+	v, err := ohrVerdict(t, func(r *overheadReport) { ohrApplySkippedWork(r, skippedWorkCounts{stateChange: 20_000_000}) }, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c := v.CPUDelta
-	if *c.W4BoundPct < 3 || c.VerdictCode == verdictWithin || *c.WithinBudget {
-		t.Errorf("w4 %v, code %s, within %v", *c.W4BoundPct, c.VerdictCode, *c.WithinBudget)
+	if *c.SkippedWorkBoundPct < 3 || c.VerdictCode == verdictWithin || *c.WithinBudget {
+		t.Errorf("skipped work %v, code %s, within %v", *c.SkippedWorkBoundPct, c.VerdictCode, *c.WithinBudget)
 	}
 }
 
-// Without a calibration the CPU result has no W4 term and is unpublishable; a
-// calibration that cannot price the work is unpublishable too.
-func TestW4CalibrationMissingOrInvalidIsUnpublishable(t *testing.T) {
+// Without a calibration the CPU result has no skipped-work term and is
+// unpublishable; a calibration that cannot price the work is unpublishable too.
+func TestBPFCostCalibrationMissingOrInvalidIsUnpublishable(t *testing.T) {
 	s := newOhrScenario(t, false)
 	s.cost = nil
 	s.recordAll()
@@ -297,15 +297,15 @@ func TestW4CalibrationMissingOrInvalidIsUnpublishable(t *testing.T) {
 	}
 	var found bool
 	for _, r := range v.CPUDelta.UnpublishableCoded {
-		if r.Code == codeW4CalibrationMissing && r.Class == classProtocol && r.Role == roleBPFCost {
+		if r.Code == codeBPFCostCalibrationMissing && r.Class == classProtocol && r.Role == roleBPFCost {
 			found = true
 		}
 	}
 	if !found {
 		t.Errorf("cpu reasons %+v", v.CPUDelta.UnpublishableCoded)
 	}
-	if v.CPUDelta.W4 == nil || v.CPUDelta.W4.Status != w4NoCalibration || v.CPUDelta.W4BoundPct == nil {
-		t.Errorf("w4 %+v", v.CPUDelta.W4)
+	if v.CPUDelta.SkippedWork == nil || v.CPUDelta.SkippedWork.Status != skippedWorkStatusNoCalibration || v.CPUDelta.SkippedWorkBoundPct == nil {
+		t.Errorf("skipped work %+v", v.CPUDelta.SkippedWork)
 	}
 
 	s = newOhrScenario(t, false)
@@ -315,7 +315,7 @@ func TestW4CalibrationMissingOrInvalidIsUnpublishable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Publishable || !slices.ContainsFunc(v.CPUDelta.UnpublishableCoded, func(r codedReason) bool { return r.Code == codeW4CalibrationInvalid }) {
+	if v.Publishable || !slices.ContainsFunc(v.CPUDelta.UnpublishableCoded, func(r codedReason) bool { return r.Code == codeBPFCostCalibrationInvalid }) {
 		t.Errorf("invalid calibration: publishable %v reasons %+v", v.Publishable, v.CPUDelta.UnpublishableCoded)
 	}
 
@@ -332,13 +332,13 @@ func TestW4CalibrationMissingOrInvalidIsUnpublishable(t *testing.T) {
 			recorded = true
 		}
 	}
-	if !recorded || v.CPUDelta.W4.Input == nil || v.CPUDelta.W4.Status != w4Computed || !v.Publishable {
-		t.Errorf("recorded %v, w4 %+v, publishable %v %v", recorded, v.CPUDelta.W4, v.Publishable, v.Unpublishable)
+	if !recorded || v.CPUDelta.SkippedWork.Input == nil || v.CPUDelta.SkippedWork.Status != skippedWorkStatusComputed || !v.Publishable {
+		t.Errorf("recorded %v, skipped work %+v, publishable %v %v", recorded, v.CPUDelta.SkippedWork, v.Publishable, v.Unpublishable)
 	}
 }
 
 // A calibration from another boot is refused like any other input.
-func TestW4CalibrationFromAnotherBootIsRefused(t *testing.T) {
+func TestBPFCostCalibrationFromAnotherBootIsRefused(t *testing.T) {
 	s := newOhrScenario(t, false)
 	s.cost = ohrCostWith(t, func(r *rateSweepReport) {
 		r.Provenance.Host.BootID, r.Provenance.Host.BootIDEnd = ohrOtherBoot, ohrOtherBoot
@@ -351,33 +351,33 @@ func TestW4CalibrationFromAnotherBootIsRefused(t *testing.T) {
 
 // --- the summary re-derives the bound ----------------------------------------
 
-func TestSummaryRederivesTheW4Term(t *testing.T) {
+func TestSummaryRederivesTheSkippedWorkTerm(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		mut  func(c *headlineResult)
 		want string
 	}{
-		{"w4 not in the adjusted bound", func(c *headlineResult) { c.W4BoundPct = ptr(0.3) }, "plus w4_bound_pct"},
-		{"adjusted lacks a real w4", func(c *headlineResult) {
-			c.W4BoundPct = ptr(0.3)
+		{"skipped work not in the adjusted bound", func(c *headlineResult) { c.SkippedWorkBoundPct = ptr(0.3) }, "plus skipped_work_bound_pct"},
+		{"adjusted lacks a real skipped-work term", func(c *headlineResult) {
+			c.SkippedWorkBoundPct = ptr(0.3)
 			c.AdjustedCIHigh = ptr(*c.CIHigh + *c.RateShortfallAdjustmentPct)
-		}, "plus w4_bound_pct"},
-		{"adjusted folds w4 into the rate adjustment", func(c *headlineResult) {
+		}, "plus skipped_work_bound_pct"},
+		{"adjusted folds skipped work into the rate adjustment", func(c *headlineResult) {
 			c.RateShortfallAdjustmentPct = ptr(*c.RateShortfallAdjustmentPct + 0.3)
 			c.AdjustedCIHigh = ptr(*c.CIHigh + *c.RateShortfallAdjustmentPct)
-			c.W4BoundPct = ptr(0.3)
-		}, "plus w4_bound_pct"},
-		{"negative w4", func(c *headlineResult) {
-			c.W4BoundPct = ptr(-0.2)
+			c.SkippedWorkBoundPct = ptr(0.3)
+		}, "plus skipped_work_bound_pct"},
+		{"negative skipped work", func(c *headlineResult) {
+			c.SkippedWorkBoundPct = ptr(-0.2)
 			c.AdjustedCIHigh = ptr(*c.CIHigh + *c.RateShortfallAdjustmentPct - 0.2)
-		}, "w4_bound_pct -0.2 is negative"},
-		{"w4 absent", func(c *headlineResult) { c.W4BoundPct = nil }, "w4_bound_pct"},
-		{"w4 not finite", func(c *headlineResult) { c.W4BoundPct = ptr(math.Inf(1)) }, "not finite"},
-		{"crossover adjusted lacks w4", func(c *headlineResult) { c.CrossoverCI.W4Pct = 0.3 }, "crossover adjusted_high"},
-		{"crossover w4 negative", func(c *headlineResult) {
-			c.CrossoverCI.W4Pct = -0.1
+		}, "skipped_work_bound_pct -0.2 is negative"},
+		{"skipped work absent", func(c *headlineResult) { c.SkippedWorkBoundPct = nil }, "skipped_work_bound_pct"},
+		{"skipped work not finite", func(c *headlineResult) { c.SkippedWorkBoundPct = ptr(math.Inf(1)) }, "not finite"},
+		{"crossover adjusted lacks skipped work", func(c *headlineResult) { c.CrossoverCI.SkippedWorkPct = 0.3 }, "crossover adjusted_high"},
+		{"crossover skipped work negative", func(c *headlineResult) {
+			c.CrossoverCI.SkippedWorkPct = -0.1
 			c.CrossoverCI.AdjustedHigh = c.CrossoverCI.High + c.CrossoverCI.RateAdjustment - 0.1
-		}, "crossover w4_bound_pct"},
+		}, "crossover skipped_work_bound_pct"},
 	} {
 		f := newSumFixture(t, false)
 		c.mut(&f.ins[1].V.CPUDelta)
@@ -390,13 +390,13 @@ func TestSummaryRederivesTheW4Term(t *testing.T) {
 	// A consistent nonzero bound summarizes, and the row carries it.
 	f := newSumFixture(t, false)
 	c := &f.ins[1].V.CPUDelta
-	c.W4BoundPct = ptr(0.25)
-	c.W4 = consistentSkippedWork(0.25)
+	c.SkippedWorkBoundPct = ptr(0.25)
+	c.SkippedWork = consistentSkippedWork(0.25)
 	if c.SignFlipCI != nil {
-		c.SignFlipCI.W4Pct = 0.25
+		c.SignFlipCI.SkippedWorkPct = 0.25
 	}
 	c.AdjustedCIHigh = ptr(*c.CIHigh + *c.RateShortfallAdjustmentPct + 0.25)
-	c.CrossoverCI.W4Pct = 0.25
+	c.CrossoverCI.SkippedWorkPct = 0.25
 	c.CrossoverCI.AdjustedHigh = c.CrossoverCI.High + c.CrossoverCI.RateAdjustment + 0.25
 	q := math.Max(*c.AdjustedCIHigh, c.CrossoverCI.AdjustedHigh)
 	c.QuotedAdjustedHigh = &q
@@ -409,24 +409,24 @@ func TestSummaryRederivesTheW4Term(t *testing.T) {
 	}
 	var found bool
 	for _, row := range s.Setups[0].Instances {
-		if row.W4BoundPct == 0.25 {
+		if row.SkippedWorkBoundPct == 0.25 {
 			found = true
 		}
 	}
 	if !found {
 		t.Errorf("no instance row carries the bound: %+v", s.Setups[0].Instances)
 	}
-	if !strings.Contains(s.summary(), "mean W4 bound") {
-		t.Error("the summary does not show the mean W4 bound")
+	if !strings.Contains(s.summary(), "mean skipped-work bound") {
+		t.Error("the summary does not show the mean skipped-work bound")
 	}
 }
 
 // A replaced instance's raw report carries no calibration; its re-derivation uses
 // a zero bound, which cannot promote a result: favorable ones are not carried.
-func TestNoW4ReDerivationIsZeroWithMatchingGroups(t *testing.T) {
+func TestNoSkippedWorkReDerivationIsZeroWithMatchingGroups(t *testing.T) {
 	rate := rateAdjustment{NTestFirst: 5, NTestSecond: 5}
-	w := noW4(rate)
-	if w.Status != w4Computed || w.BoundPct != 0 || w.NTestFirst != 5 || w.NTestSecond != 5 || w.reason() != "" {
+	w := noSkippedWork(rate)
+	if w.Status != skippedWorkStatusComputed || w.BoundPct != 0 || w.NTestFirst != 5 || w.NTestSecond != 5 || w.reason() != "" {
 		t.Errorf("%+v", w)
 	}
 }
@@ -536,8 +536,8 @@ func TestStateChangeAndRetransmitMissesAreReportedAtTheFixedRate(t *testing.T) {
 			t.Errorf("reported %s = %d, want %d (%v)", item, reported[item], want, reported)
 		}
 	}
-	if *v.CPUDelta.W4BoundPct <= 0 {
-		t.Errorf("w4 bound %v", *v.CPUDelta.W4BoundPct)
+	if *v.CPUDelta.SkippedWorkBoundPct <= 0 {
+		t.Errorf("skipped-work bound %v", *v.CPUDelta.SkippedWorkBoundPct)
 	}
 }
 

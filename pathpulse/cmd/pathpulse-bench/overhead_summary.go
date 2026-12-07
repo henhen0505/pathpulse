@@ -3,11 +3,12 @@ package main
 // overhead-summary: combines per-instance overhead verdicts into one headline
 // per kernel setup.
 //
-// The protocol is several kernel setups, each measured on
+// The protocol is one or more kernel setups, each measured on
 // protocolInstancesPerSetup fresh instances with one boot (one verdict) per
 // instance. The headline per setup is an intersection-union over its
-// instances: "within budget" only if every instance's rate-adjusted upper
-// bound is below the budget. The four setups are four headlines, all published.
+// instances: "within budget" only if every instance's adjusted upper bound is
+// below the budget. With more than one setup, each setup's headline is
+// reported separately.
 //
 // Every refusal is collected and reported together; nothing is summarized
 // unless all of them pass. The instance log is the off-box record of every
@@ -31,19 +32,27 @@ import (
 
 // protocolInstancesPerSetup is the number of fresh instances per kernel setup.
 // It is a protocol constant, deliberately not a flag.
-const protocolInstancesPerSetup = 3
+const protocolInstancesPerSetup = 2
 
 // summarySchemaVersion is the schema of the summary JSON. Version 3 adds the
 // skipped-work bound label of a carried result and of the setup's maximum
 // adjusted upper bound. Version 4 adds the counted-harm rows of every on arm
 // and loss repeat, used and replaced instances alike (agent_counted_harm).
-const summarySchemaVersion = 4
+// Version 5 reads verdict schema 8 and names the instance rows' bound
+// skipped_work_bound_pct and the setup's mean of it
+// secondary_mean_skipped_work_bound_pct.
+const summarySchemaVersion = 5
 
 // summaryNote is printed with every summary and recorded in it.
-const summaryNote = "four setups are four headlines, all published; apply Bonferroni if one is singled out."
+const summaryNote = "One headline per setup, an intersection-union over its instances: within budget only if every instance's adjusted upper bound is below the budget. With more than one setup, each headline is reported separately."
 
 // secondaryLabel marks the random-effects estimate wherever it appears.
 const secondaryLabel = "secondary; never the headline"
+
+// secondaryMinK is the fewest instances at which the random-effects estimate
+// says something about the spread between them. Below it the text summary
+// labels the estimate uninformative: two means leave 1 df.
+const secondaryMinK = 3
 
 // Roles in the summary's inputs[].
 const roleInstanceLog = "instance-log"
@@ -138,7 +147,7 @@ type setupSpec struct {
 	Paths []string
 }
 
-// setupFlags collects repeated --setup LABEL=a.json,b.json,c.json values.
+// setupFlags collects repeated --setup LABEL=a.json,b.json values.
 type setupFlags []setupSpec
 
 func (f *setupFlags) String() string { return fmt.Sprint(*f) }
@@ -374,9 +383,9 @@ func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []
 			}
 		}
 		c := v.CPUDelta
-		if c.CIHigh == nil || c.RateShortfallAdjustmentPct == nil || c.W4BoundPct == nil || c.AdjustedCIHigh == nil || c.AAPrecision == nil {
-			r.add("%s: cpu_delta_at_fixed_load.ci_high, rate_shortfall_adjustment_pct, w4_bound_pct, adjusted_ci_high or aa_precision is missing", in.Path)
-		} else if !isFinite(*c.CIHigh) || !isFinite(*c.RateShortfallAdjustmentPct) || !isFinite(*c.W4BoundPct) || !isFinite(*c.AdjustedCIHigh) || !isFinite(c.OnOff.Headline.Stats.Mean) ||
+		if c.CIHigh == nil || c.RateShortfallAdjustmentPct == nil || c.SkippedWorkBoundPct == nil || c.AdjustedCIHigh == nil || c.AAPrecision == nil {
+			r.add("%s: cpu_delta_at_fixed_load.ci_high, rate_shortfall_adjustment_pct, skipped_work_bound_pct, adjusted_ci_high or aa_precision is missing", in.Path)
+		} else if !isFinite(*c.CIHigh) || !isFinite(*c.RateShortfallAdjustmentPct) || !isFinite(*c.SkippedWorkBoundPct) || !isFinite(*c.AdjustedCIHigh) || !isFinite(c.OnOff.Headline.Stats.Mean) ||
 			!isFinite(c.OnOff.Headline.Stats.CILow) || !isFinite(c.OnOff.Headline.Stats.CIHigh) || !isFinite(c.AAPrecision.HalfWidth) {
 			r.add("%s: a CPU headline value is not finite", in.Path)
 		} else {
@@ -386,11 +395,11 @@ func summaryChecks(ins []summaryInput, labels []string, log instanceLogInput) []
 			if *c.RateShortfallAdjustmentPct < 0 {
 				r.add("%s: rate_shortfall_adjustment_pct %v is negative; the adjustment can only raise the bound", in.Path, *c.RateShortfallAdjustmentPct)
 			}
-			if *c.W4BoundPct < 0 {
-				r.add("%s: w4_bound_pct %v is negative; the bound can only raise the upper bound", in.Path, *c.W4BoundPct)
+			if *c.SkippedWorkBoundPct < 0 {
+				r.add("%s: skipped_work_bound_pct %v is negative; the bound can only raise the upper bound", in.Path, *c.SkippedWorkBoundPct)
 			}
-			if want := *c.CIHigh + *c.RateShortfallAdjustmentPct + *c.W4BoundPct; !(math.Abs(*c.AdjustedCIHigh-want) <= adjustedBoundTolerance) {
-				r.add("%s: adjusted_ci_high %v is not ci_high %v plus rate_shortfall_adjustment_pct %v plus w4_bound_pct %v (%v)", in.Path, *c.AdjustedCIHigh, *c.CIHigh, *c.RateShortfallAdjustmentPct, *c.W4BoundPct, want)
+			if want := *c.CIHigh + *c.RateShortfallAdjustmentPct + *c.SkippedWorkBoundPct; !(math.Abs(*c.AdjustedCIHigh-want) <= adjustedBoundTolerance) {
+				r.add("%s: adjusted_ci_high %v is not ci_high %v plus rate_shortfall_adjustment_pct %v plus skipped_work_bound_pct %v (%v)", in.Path, *c.AdjustedCIHigh, *c.CIHigh, *c.RateShortfallAdjustmentPct, *c.SkippedWorkBoundPct, want)
 			}
 			if !(math.Abs(*c.CIHigh-c.OnOff.Headline.Stats.CIHigh) <= adjustedBoundTolerance) {
 				r.add("%s: ci_high %v differs from the on-off headline's ci95_high %v", in.Path, *c.CIHigh, c.OnOff.Headline.Stats.CIHigh)
@@ -611,7 +620,7 @@ type instanceRow struct {
 	CILow                      float64 `json:"ci95_low"`
 	CIHigh                     float64 `json:"ci95_high"`
 	RateShortfallAdjustmentPct float64 `json:"rate_shortfall_adjustment_pct"`
-	W4BoundPct                 float64 `json:"w4_bound_pct"`
+	SkippedWorkBoundPct        float64 `json:"skipped_work_bound_pct"`
 	AdjustedCIHigh             float64 `json:"adjusted_ci_high"`
 	VerdictCode                string  `json:"verdict_code"`
 	AAHalfWidth                float64 `json:"aa_half_width"`
@@ -662,6 +671,15 @@ func secondaryEstimate(means []float64) (randomEffects, error) {
 		return randomEffects{}, err
 	}
 	return randomEffects{Label: secondaryLabel, K: s.N, Mean: s.Mean, SD: s.SD, SE: s.SE, DF: s.DF, TCrit: s.TCrit, CILow: s.CILow, CIHigh: s.CIHigh}, nil
+}
+
+// uninformative is the text summary's label for an estimate over fewer than
+// secondaryMinK instances, or "".
+func (e randomEffects) uninformative() string {
+	if e.K >= secondaryMinK {
+		return ""
+	}
+	return fmt.Sprintf("uninformative at k %d: %d df (t %.2f), so its SD and interval say little about the spread between instances", e.K, e.DF, e.TCrit)
 }
 
 // intersectionUnion judges one setup from its instances: within budget only if
@@ -789,11 +807,12 @@ type setupSummary struct {
 	// shortfall adjustment: the secondary estimate is not rate-adjusted, so this
 	// is how much the headline bounds moved up from the raw intervals.
 	SecondaryMeanRateAdjustmentPct float64 `json:"secondary_mean_rate_shortfall_adjustment_pct"`
-	// SecondaryMeanW4BoundPct is the same mean of the instances' W4 bounds.
-	SecondaryMeanW4BoundPct float64          `json:"secondary_mean_w4_bound_pct"`
-	Throughput              *setupThroughput `json:"throughput_at_saturation,omitempty"`
-	Memory                  setupMemory      `json:"memory"`
-	Loss                    []lossRow        `json:"loss_at_fixed_load"`
+	// SecondaryMeanSkippedWorkBoundPct is the same mean of the instances'
+	// skipped-work bounds.
+	SecondaryMeanSkippedWorkBoundPct float64          `json:"secondary_mean_skipped_work_bound_pct"`
+	Throughput                       *setupThroughput `json:"throughput_at_saturation,omitempty"`
+	Memory                           setupMemory      `json:"memory"`
+	Loss                             []lossRow        `json:"loss_at_fixed_load"`
 }
 
 // replacedRecord is one replaced instance and what its evidence contributes.
@@ -934,7 +953,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64, replaced []r
 	h := g[0].V.Host
 	ss := setupSummary{Label: label, KernelRelease: h.KernelRelease, PreemptMode: h.PreemptMode, Loss: []lossRow{}}
 	var lowers, means []float64
-	var adjSum, w4Sum float64
+	var adjSum, skippedWorkSum float64
 	var carriedCPUs []carriedCPU
 	for _, rr := range replaced {
 		if rr.Carried != nil && rr.Carried.CPU != nil {
@@ -947,7 +966,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64, replaced []r
 		st := c.OnOff.Headline.Stats
 		row := instanceRow{
 			InstanceID: in.V.Host.InstanceID, VerdictFile: in.Path, N: st.N, Mean: st.Mean, CILow: st.CILow, CIHigh: st.CIHigh,
-			RateShortfallAdjustmentPct: *c.RateShortfallAdjustmentPct, W4BoundPct: *c.W4BoundPct, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh,
+			RateShortfallAdjustmentPct: *c.RateShortfallAdjustmentPct, SkippedWorkBoundPct: *c.SkippedWorkBoundPct, AdjustedCIHigh: *c.AdjustedCIHigh, QuotedAdjustedHigh: *c.QuotedAdjustedHigh,
 			VerdictCode: c.VerdictCode, AAHalfWidth: c.AAPrecision.HalfWidth, Status: rowStatusPublishable,
 		}
 		if codes, ok := cpuUnconfirmedCodes(in.V, budget); ok {
@@ -957,7 +976,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64, replaced []r
 		ss.Instances = append(ss.Instances, row)
 		lowers = append(lowers, st.CILow)
 		adjSum += *c.RateShortfallAdjustmentPct
-		w4Sum += *c.W4BoundPct
+		skippedWorkSum += *c.SkippedWorkBoundPct
 		means = append(means, st.Mean)
 	}
 	ss.Headline = intersectionUnion(ss.Instances, lowers, carriedCPUs, budget)
@@ -968,7 +987,7 @@ func summarizeSetup(label string, g []summaryInput, budget float64, replaced []r
 		}
 		ss.Secondary = &sec
 		ss.SecondaryMeanRateAdjustmentPct = adjSum / float64(len(g))
-		ss.SecondaryMeanW4BoundPct = w4Sum / float64(len(g))
+		ss.SecondaryMeanSkippedWorkBoundPct = skippedWorkSum / float64(len(g))
 	} else {
 		ss.SecondaryOmittedReason = fmt.Sprintf("instance(s) %s are cpu_unconfirmed, so their CPU results are not estimates of the agent's cost", strings.Join(unconfirmed, ", "))
 	}
@@ -1059,7 +1078,10 @@ func (s overheadSummary) summary() string {
 		if e := ss.Secondary; e != nil {
 			p("  CPU random-effects estimate (%s): mean %+.4f, SD %.4f, SE %.4f, 95%% CI %+.4f to %+.4f (t %.4f, df %d, k %d)\n",
 				e.Label, e.Mean, e.SD, e.SE, e.CILow, e.CIHigh, e.TCrit, e.DF, e.K)
-			p("    not rate-adjusted: the instances' mean rate shortfall adjustment is %.4f (the headline bounds include it) and the mean W4 bound is %.4f (included too)\n", ss.SecondaryMeanRateAdjustmentPct, ss.SecondaryMeanW4BoundPct)
+			if u := e.uninformative(); u != "" {
+				p("    %s\n", u)
+			}
+			p("    not rate-adjusted: the instances' mean rate shortfall adjustment is %.4f (the headline bounds include it) and the mean skipped-work bound is %.4f (included too)\n", ss.SecondaryMeanRateAdjustmentPct, ss.SecondaryMeanSkippedWorkBoundPct)
 		} else {
 			p("  CPU random-effects estimate omitted: %s\n", ss.SecondaryOmittedReason)
 		}
@@ -1070,6 +1092,9 @@ func (s overheadSummary) summary() string {
 			if tp.Pooled != nil {
 				e := tp.Pooled
 				p("  throughput random-effects estimate (%s): mean %+.3f%%, SD %.3f, SE %.3f, 95%% CI %+.3f%% to %+.3f%% (df %d)\n", e.Label, e.Mean, e.SD, e.SE, e.CILow, e.CIHigh, e.DF)
+				if u := e.uninformative(); u != "" {
+					p("    %s\n", u)
+				}
 			} else {
 				p("  throughput pooled estimate omitted: %s\n", tp.OmittedReason)
 			}
@@ -1123,10 +1148,10 @@ func (s overheadSummary) summary() string {
 func runOverheadSummaryCmd(args []string) error {
 	flags := flag.NewFlagSet("overhead-summary", flag.ContinueOnError)
 	var setups setupFlags
-	flags.Var(&setups, "setup", "LABEL=verdict1.json,verdict2.json,verdict3.json; repeat for each kernel setup")
+	flags.Var(&setups, "setup", "LABEL=verdict1.json,verdict2.json; repeat for each kernel setup")
 	logPath := flags.String("instance-log", "", "JSONL log of every instance launched for claim runs (required)")
 	out := flags.String("out", "", "output summary JSON path (required)")
-	usage := fmt.Sprintf("usage: pathpulse-bench overhead-summary --setup A=v1.json,v2.json,v3.json [--setup B=...] --instance-log instances.jsonl --out summary.json (exactly %d verdicts per setup)", protocolInstancesPerSetup)
+	usage := fmt.Sprintf("usage: pathpulse-bench overhead-summary --setup A=v1.json,v2.json [--setup B=...] --instance-log instances.jsonl --out summary.json (exactly %d verdicts per setup)", protocolInstancesPerSetup)
 	if err := flags.Parse(args); err != nil {
 		return fmt.Errorf("%s: %w", usage, err)
 	}

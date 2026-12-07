@@ -141,22 +141,22 @@ func TestCostPerEventUsesTheCPUBracket(t *testing.T) {
 func TestBoundOverHalfWidth(t *testing.T) {
 	for _, c := range []struct {
 		name     string
-		w        w4Result
+		w        skippedWorkResult
 		hasStats bool
 		half     float64
 		want     float64 // NaN: null
 		note     string
 	}{
-		{"finite", w4Result{Status: w4Computed, BoundPct: 0.3}, true, 0.15, 2, ""},
-		{"zero bound", w4Result{Status: w4Computed}, true, 0.15, 0, ""},
-		{"zero half-width", w4Result{Status: w4Computed, BoundPct: 0.3}, true, 0, math.NaN(), "half-width is 0"},
-		{"zero over zero", w4Result{Status: w4Computed}, true, 0, math.NaN(), "half-width is 0"},
-		{"negative half-width", w4Result{Status: w4Computed, BoundPct: 0.3}, true, -1, math.NaN(), "half-width is -1"},
-		{"infinite half-width", w4Result{Status: w4Computed, BoundPct: 0.3}, true, math.Inf(1), math.NaN(), "half-width is +Inf"},
-		{"NaN half-width", w4Result{Status: w4Computed, BoundPct: 0.3}, true, math.NaN(), math.NaN(), "half-width is NaN"},
-		{"tiny half-width overflows", w4Result{Status: w4Computed, BoundPct: 1e300}, true, 1e-300, math.NaN(), "is not finite"},
-		{"no interval", w4Result{Status: w4Computed, BoundPct: 0.3}, false, 0.15, math.NaN(), "no confidence interval"},
-		{"bound not computed", w4Result{Status: w4BadCalibration}, true, 0.15, math.NaN(), "was not computed (calibration_invalid)"},
+		{"finite", skippedWorkResult{Status: skippedWorkStatusComputed, BoundPct: 0.3}, true, 0.15, 2, ""},
+		{"zero bound", skippedWorkResult{Status: skippedWorkStatusComputed}, true, 0.15, 0, ""},
+		{"zero half-width", skippedWorkResult{Status: skippedWorkStatusComputed, BoundPct: 0.3}, true, 0, math.NaN(), "half-width is 0"},
+		{"zero over zero", skippedWorkResult{Status: skippedWorkStatusComputed}, true, 0, math.NaN(), "half-width is 0"},
+		{"negative half-width", skippedWorkResult{Status: skippedWorkStatusComputed, BoundPct: 0.3}, true, -1, math.NaN(), "half-width is -1"},
+		{"infinite half-width", skippedWorkResult{Status: skippedWorkStatusComputed, BoundPct: 0.3}, true, math.Inf(1), math.NaN(), "half-width is +Inf"},
+		{"NaN half-width", skippedWorkResult{Status: skippedWorkStatusComputed, BoundPct: 0.3}, true, math.NaN(), math.NaN(), "half-width is NaN"},
+		{"tiny half-width overflows", skippedWorkResult{Status: skippedWorkStatusComputed, BoundPct: 1e300}, true, 1e-300, math.NaN(), "is not finite"},
+		{"no interval", skippedWorkResult{Status: skippedWorkStatusComputed, BoundPct: 0.3}, false, 0.15, math.NaN(), "no confidence interval"},
+		{"bound not computed", skippedWorkResult{Status: skippedWorkStatusBadCalibration}, true, 0.15, math.NaN(), "was not computed (calibration_invalid)"},
 	} {
 		w := c.w
 		w.setBoundOverHalfWidth(c.hasStats, c.half)
@@ -182,11 +182,11 @@ func TestBoundOverHalfWidth(t *testing.T) {
 
 // The ratio is in the verdict, and the verdict prints it.
 func TestVerdictCarriesTheBoundOverTheHalfWidth(t *testing.T) {
-	v, err := ohrVerdict(t, func(r *overheadReport) { ohrApplyW4Work(r, w4Work{stateChange: 200000}) }, nil, false)
+	v, err := ohrVerdict(t, func(r *overheadReport) { ohrApplySkippedWork(r, skippedWorkCounts{stateChange: 200000}) }, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := v.CPUDelta.W4
+	w := v.CPUDelta.SkippedWork
 	half := v.CPUDelta.OnOff.Headline.Stats.HalfWidth
 	if w.BoundOverHalfWidth == nil || !(half > 0) || !near2(*w.BoundOverHalfWidth, w.BoundPct/half, 1e-12) {
 		t.Fatalf("ratio %v for bound %v over half-width %v (%q)", w.BoundOverHalfWidth, w.BoundPct, half, w.BoundOverHalfWidthNote)
@@ -203,9 +203,9 @@ func TestVerdictCarriesTheBoundOverTheHalfWidth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if nv.CPUDelta.W4.BoundOverHalfWidth != nil || !strings.Contains(nv.CPUDelta.W4.BoundOverHalfWidthNote, "calibration_missing") ||
+	if nv.CPUDelta.SkippedWork.BoundOverHalfWidth != nil || !strings.Contains(nv.CPUDelta.SkippedWork.BoundOverHalfWidthNote, "calibration_missing") ||
 		!strings.Contains(nv.summary(), "not available") {
-		t.Errorf("no calibration: %+v", nv.CPUDelta.W4)
+		t.Errorf("no calibration: %+v", nv.CPUDelta.SkippedWork)
 	}
 	if _, err := json.Marshal(nv); err != nil {
 		t.Errorf("the verdict does not encode: %v", err)
@@ -388,7 +388,7 @@ func TestCostCalibrationBuildAndDaemonAreChecked(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if v.Publishable || v.CPUDelta.W4.Status != w4BadCalibration || !strings.Contains(v.CPUDelta.W4.Reason, "1 live subscriber") {
-		t.Errorf("publishable %v, w4 %+v", v.Publishable, v.CPUDelta.W4)
+	if v.Publishable || v.CPUDelta.SkippedWork.Status != skippedWorkStatusBadCalibration || !strings.Contains(v.CPUDelta.SkippedWork.Reason, "1 live subscriber") {
+		t.Errorf("publishable %v, skipped work %+v", v.Publishable, v.CPUDelta.SkippedWork)
 	}
 }

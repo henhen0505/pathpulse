@@ -270,7 +270,7 @@ func TestIntegrationReadAfterFullBatchHonorsDeadline(t *testing.T) {
 	s := openSource(t)
 	addr := listenAccept(t)
 	drainAll(t, s)
-	dialAs(t, "ppw4", addr, 5)
+	dialAs(t, "ppfullbatch", addr, 5)
 	dst := make([]Event, 0, 4)
 	batch, err := s.ReadBatch(dst)
 	if err != nil || len(batch) != 4 {

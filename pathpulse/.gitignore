@@ -2,3 +2,7 @@
 /coverage/
 *.coverprofile
 
+*.test
+*.prof
+*.pprof
+*.partial

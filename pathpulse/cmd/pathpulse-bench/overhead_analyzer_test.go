@@ -104,7 +104,7 @@ func TestSummaryAnalyzerRefusals(t *testing.T) {
 		{"unknown revision", func(f *sumFixture) { f.ins[2].V.AnalyzerBinary.VCS.Revision = "unknown" }, "vcs revision is unknown"},
 		{"absent", func(f *sumFixture) { f.ins[0].V.AnalyzerBinary = binaryInfo{} }, "vcs revision is unknown"},
 		{"build info unavailable", func(f *sumFixture) { f.ins[1].V.AnalyzerBinary.Unavailable = "no build info" }, "build info unavailable"},
-		{"differs across verdicts", func(f *sumFixture) { f.ins[4].V.AnalyzerBinary.GoVersion = "go1.0" }, "analyzer_binary differs from"},
+		{"differs across verdicts", func(f *sumFixture) { f.ins[instIdx(1, 1)].V.AnalyzerBinary.GoVersion = "go1.0" }, "analyzer_binary differs from"},
 		{"differs from the summary's own", func(f *sumFixture) {
 			for i := range f.ins {
 				f.ins[i].V.AnalyzerBinary.VCS.Revision = "zzz999"
@@ -185,10 +185,15 @@ func TestSummaryPublishableConsistency(t *testing.T) {
 // The secondary estimate is not rate-adjusted, so the summary prints the mean
 // adjustment next to it.
 func TestSummaryShowsMeanRateAdjustment(t *testing.T) {
+	// Setup A's adjustments are 0.1, then 0.2 for any middle instances, then
+	// 0.3: their mean is 0.2.
 	f := newSumFixture(t, false)
+	last := protocolInstancesPerSetup - 1
 	f.setCPU(0, 0.5, 0.1, 0.9, 1.0)
-	f.setCPU(1, 0.6, 0.1, 1.1, 1.3)
-	f.setCPU(2, 0.4, 0.0, 0.8, 1.1)
+	for k := 1; k < last; k++ {
+		f.setCPU(k, 0.6, 0.1, 1.1, 1.3)
+	}
+	f.setCPU(last, 0.4, 0.0, 0.8, 1.1)
 	s, err := f.build()
 	if err != nil {
 		t.Fatal(err)

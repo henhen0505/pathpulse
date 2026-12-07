@@ -6,14 +6,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// sumFixture is two setups of protocolInstancesPerSetup verdicts each. Every
-// verdict is a real overheadVerdict (built by buildOverheadVerdict, then
-// given its own identity), marshaled to a file and loaded back, so the format
-// cannot drift from what overhead-report writes.
+// sumFixture is one or more setups of protocolInstancesPerSetup verdicts each,
+// in ins setup by setup (see instIdx). Every verdict is a real overheadVerdict
+// (built by buildOverheadVerdict, then given its own identity), marshaled to a
+// file and loaded back, so the format cannot drift from what overhead-report
+// writes.
 type sumFixture struct {
 	t       *testing.T
 	ins     []summaryInput
@@ -38,14 +40,25 @@ func sumBase(t *testing.T, closed bool) overheadVerdict {
 	return v
 }
 
+// instIdx is the index in sumFixture.ins of the k-th verdict of the setup at
+// position setup.
+func instIdx(setup, k int) int { return setup*protocolInstancesPerSetup + k }
+
+// newSumFixture is setups A and B.
 func newSumFixture(t *testing.T, closed bool) *sumFixture {
+	t.Helper()
+	return newSumFixtureFor(t, closed, "A", "B")
+}
+
+// newSumFixtureFor is one setup per label, each on its own kernel release.
+func newSumFixtureFor(t *testing.T, closed bool, labels ...string) *sumFixture {
 	t.Helper()
 	base := sumBase(t, closed)
 	data, err := json.Marshal(base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &sumFixture{t: t, labels: []string{"A", "B"}, files: map[string][]byte{}}
+	f := &sumFixture{t: t, labels: labels, files: map[string][]byte{}}
 	dir := t.TempDir()
 	n := 0
 	for si, label := range f.labels {
@@ -130,12 +143,12 @@ func wantRefusal(t *testing.T, name string, rs []string, want string) {
 }
 
 func TestProtocolInstancesPerSetup(t *testing.T) {
-	if protocolInstancesPerSetup != 3 {
-		t.Errorf("protocolInstancesPerSetup = %d, the protocol is 3", protocolInstancesPerSetup)
+	if protocolInstancesPerSetup != 2 {
+		t.Errorf("protocolInstancesPerSetup = %d, the protocol is 2", protocolInstancesPerSetup)
 	}
 	f := newSumFixture(t, false)
-	f.ins = f.ins[:4] // setup B has one verdict
-	wantRefusal(t, "short", f.refusals(), "setup B has 1 verdicts, the protocol needs exactly 3")
+	f.ins = f.ins[:instIdx(1, 1)] // setup B has one verdict
+	wantRefusal(t, "short", f.refusals(), "setup B has 1 verdicts, the protocol needs exactly 2")
 	if _, err := f.build(); err == nil {
 		t.Error("a setup with one verdict was summarized")
 	}
@@ -151,7 +164,7 @@ func TestSummaryHappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.Setups) != 2 || len(s.Setups[0].Instances) != 3 || len(s.Inputs) != 7 || s.Inputs[6].Role != roleInstanceLog {
+	if n := len(f.ins); len(s.Setups) != 2 || len(s.Setups[0].Instances) != protocolInstancesPerSetup || len(s.Inputs) != n+1 || s.Inputs[n].Role != roleInstanceLog {
 		t.Fatalf("shape: %d setups, %d inputs", len(s.Setups), len(s.Inputs))
 	}
 	for _, in := range s.Inputs {
@@ -176,7 +189,7 @@ func TestSummaryHappyPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	var back overheadSummary
-	if err := json.Unmarshal(data, &back); err != nil || back.Note != summaryNote || back.InstancesPerSetup != 3 {
+	if err := json.Unmarshal(data, &back); err != nil || back.Note != summaryNote || back.InstancesPerSetup != protocolInstancesPerSetup {
 		t.Errorf("round trip: %v %+v", err, back.Note)
 	}
 }
@@ -190,23 +203,25 @@ func TestSummaryVerdictRefusals(t *testing.T) {
 		{"unpublishable", func(f *sumFixture) { f.ins[2].V.Publishable = false }, "v3.json: publishable is false"},
 		{"adjusted bound absent", func(f *sumFixture) { f.ins[0].V.CPUDelta.AdjustedCIHigh = nil }, "adjusted_ci_high"},
 		{"section disagrees", func(f *sumFixture) { f.ins[0].V.Loss.Publishable = false }, "a section says otherwise"},
-		{"four verdicts", func(f *sumFixture) {
+		{"one verdict too many", func(f *sumFixture) {
 			x := f.ins[0]
 			x.Setup = "B"
 			f.ins = append(f.ins, x)
-		}, "setup B has 4 verdicts"},
-		{"dup boot", func(f *sumFixture) { f.ins[4].V.Host.BootID = f.ins[0].V.Host.BootID }, "host.boot_id"},
-		{"dup machine", func(f *sumFixture) { f.ins[4].V.Host.MachineID = f.ins[0].V.Host.MachineID }, "host.machine_id"},
+		}, fmt.Sprintf("setup B has %d verdicts", protocolInstancesPerSetup+1)},
+		{"dup boot", func(f *sumFixture) { f.ins[instIdx(1, 1)].V.Host.BootID = f.ins[0].V.Host.BootID }, "host.boot_id"},
+		{"dup machine", func(f *sumFixture) { f.ins[instIdx(1, 1)].V.Host.MachineID = f.ins[0].V.Host.MachineID }, "host.machine_id"},
 		{"dup ledger", func(f *sumFixture) { f.ins[1].V.Host.LedgerID = f.ins[0].V.Host.LedgerID }, "host.ledger_id"},
-		{"dup instance", func(f *sumFixture) { f.ins[5].V.Host.InstanceID = f.ins[2].V.Host.InstanceID }, "host.instance_id"},
+		{"dup instance", func(f *sumFixture) {
+			f.ins[instIdx(1, protocolInstancesPerSetup-1)].V.Host.InstanceID = f.ins[instIdx(0, protocolInstancesPerSetup-1)].V.Host.InstanceID
+		}, "host.instance_id"},
 		{"unavailable instance", func(f *sumFixture) { f.ins[0].V.Host.InstanceID = "unavailable: no asset tag" }, "host.instance_id"},
 		{"bad instance shape", func(f *sumFixture) { f.ins[0].V.Host.InstanceID = "i-xyz" }, "host.instance_id"},
 		{"no ledger id", func(f *sumFixture) { f.ins[0].V.Host.LedgerID = "" }, "host.ledger_id"},
 		{"unavailable boot", func(f *sumFixture) { f.ins[0].V.Host.BootID = "unavailable: x" }, "host.boot_id"},
 		{"bad machine id", func(f *sumFixture) { f.ins[0].V.Host.MachineID = "uninitialized" }, "host.machine_id"},
 		{"same kernel in two setups", func(f *sumFixture) {
-			for i := 3; i < 6; i++ {
-				f.ins[i].V.Host.KernelRelease = f.ins[0].V.Host.KernelRelease
+			for k := 0; k < protocolInstancesPerSetup; k++ {
+				f.ins[instIdx(1, k)].V.Host.KernelRelease = f.ins[0].V.Host.KernelRelease
 			}
 		}, "setups A and B have the same kernel release and preempt mode"},
 	} {
@@ -265,25 +280,25 @@ func TestSummaryIdenticalAcrossAll(t *testing.T) {
 		{"closed absent", func(h *verdictHost) { h.Closed = nil }, "host.closed"},
 	} {
 		f := newSumFixture(t, true)
-		c.mut(&f.ins[4].V.Host)
+		c.mut(&f.ins[instIdx(1, 1)].V.Host)
 		wantRefusal(t, c.name, f.refusals(), c.want)
 	}
 	// Seeds are per boot, the closed W may differ, and neither is a refusal.
 	f := newSumFixture(t, true)
-	f.ins[4].V.Host.Fixed.Seed++
-	f.ins[4].V.Host.Closed.Seed++
-	f.ins[4].V.Host.Closed.ClosedW = 128
-	f.ins[4].V.Host.Closed.Load = "closed:128"
+	f.ins[instIdx(1, 1)].V.Host.Fixed.Seed++
+	f.ins[instIdx(1, 1)].V.Host.Closed.Seed++
+	f.ins[instIdx(1, 1)].V.Host.Closed.ClosedW = 128
+	f.ins[instIdx(1, 1)].V.Host.Closed.Load = "closed:128"
 	if rs := f.refusals(); len(rs) != 0 {
 		t.Errorf("per-boot seeds and a different closed W refused: %q", rs)
 	}
 	// Closed reports present on one verdict only is also a throughput mismatch.
 	f = newSumFixture(t, true)
-	f.ins[4].V.Throughput = nil
+	f.ins[instIdx(1, 1)].V.Throughput = nil
 	wantRefusal(t, "throughput absent", f.refusals(), "disagree about whether closed reports were given")
 	// The memory budget is a protocol value too.
 	f = newSumFixture(t, false)
-	f.ins[4].V.Memory.BudgetBytes++
+	f.ins[instIdx(1, 1)].V.Memory.BudgetBytes++
 	wantRefusal(t, "memory budget", f.refusals(), "memory.budget_bytes")
 }
 
@@ -377,13 +392,14 @@ func TestInstanceLogRefusals(t *testing.T) {
 		{"unknown setup", func(f *sumFixture) { f.entries[0].Setup = "Z" }, `setup "Z" is not one of the --setup labels`},
 		{"ledger mismatch", func(f *sumFixture) { f.entries[1].LedgerID = strings.Repeat("a", 32) }, "differs from"},
 		{"ledger not yet recorded", func(f *sumFixture) { f.entries[1].LedgerID = "" }, "has no ledger_id in the log"},
-		{"two used", func(f *sumFixture) {
-			f.entries[2].Outcome = outcomeReplaced
-			f.entries[2].Reasons = []string{"listener"}
-		}, "has 2 used instances"},
-		{"four used", func(f *sumFixture) {
+		{"one used too few", func(f *sumFixture) {
+			last := instIdx(0, protocolInstancesPerSetup-1)
+			f.entries[last].Outcome = outcomeReplaced
+			f.entries[last].Reasons = []string{"listener"}
+		}, fmt.Sprintf("setup A has %d used instances", protocolInstancesPerSetup-1)},
+		{"one used too many", func(f *sumFixture) {
 			f.entries = append(f.entries, instanceLogEntry{InstanceID: "i-0bbbbbbbbbbbbbbbb", Setup: "A", LaunchedAt: "2026-11-20T09:00:00Z", Outcome: outcomeUsed, line: 50})
-		}, "has 4 used instances"},
+		}, fmt.Sprintf("setup A has %d used instances", protocolInstancesPerSetup+1)},
 		{"used without verdict", func(f *sumFixture) {
 			f.entries = append(f.entries, instanceLogEntry{InstanceID: "i-0bbbbbbbbbbbbbbbb", Setup: "A", LaunchedAt: "2026-11-20T09:00:00Z", Outcome: outcomeUsed, line: 50})
 		}, "logged as used in setup A but has no verdict"},
@@ -451,7 +467,7 @@ func TestLoadInstanceLog(t *testing.T) {
 		InstanceID: "i-0bbbbbbbbbbbbbbbb", Setup: "A", LaunchedAt: "2026-11-19T09:00:00Z", Outcome: outcomeReplaced, Reasons: []string{codeInstanceLaunchFailed},
 	})
 	l := f.writeLog()
-	if len(l.Entries) != 7 || l.Entries[6].line != 7 || len(l.Raw) == 0 {
+	if n := len(f.ins); len(l.Entries) != n+1 || l.Entries[n].line != n+1 || len(l.Raw) == 0 {
 		t.Fatalf("entries %d, raw %d", len(l.Entries), len(l.Raw))
 	}
 	if rs := summaryChecks(f.ins, f.labels, l); len(rs) != 0 {
@@ -498,7 +514,9 @@ func setVerdictCPU(v *overheadVerdict, mean, lo, hi, adjHi float64) {
 }
 
 func TestIntersectionUnion(t *testing.T) {
-	// Budget is 3. Setup A is instances 0-2.
+	// Budget is 3. Setup A is instances 0 to last: each case sets the first and
+	// the last, and any between are well within.
+	last := protocolInstancesPerSetup - 1
 	for _, c := range []struct {
 		name     string
 		set      func(f *sumFixture)
@@ -508,26 +526,25 @@ func TestIntersectionUnion(t *testing.T) {
 	}{
 		{"all within", func(f *sumFixture) {
 			f.setCPU(0, 0.5, 0.1, 0.9, 1.0)
-			f.setCPU(1, 0.6, 0.1, 1.1, 1.2)
-			f.setCPU(2, 0.4, 0.0, 0.8, 2.9)
-		}, verdictWithin, 2.9, 2},
+			f.setCPU(last, 0.4, 0.0, 0.8, 2.9)
+		}, verdictWithin, 2.9, last},
 		{"one adjusted bound at the budget", func(f *sumFixture) {
 			f.setCPU(0, 0.5, 0.1, 0.9, 1.0)
-			f.setCPU(1, 0.6, 0.1, 2.9, 3.0) // raw bound below, adjusted not below
-			f.setCPU(2, 0.4, 0.0, 0.8, 1.0)
-		}, verdictInconclusive, 3.0, 1},
+			f.setCPU(last, 0.6, 0.1, 2.9, 3.0) // raw bound below, adjusted not below
+		}, verdictInconclusive, 3.0, last},
 		{"one lower bound above the budget", func(f *sumFixture) {
 			f.setCPU(0, 0.5, 0.1, 0.9, 1.0)
-			f.setCPU(1, 0.6, 0.1, 1.1, 1.2)
-			f.setCPU(2, 3.6, 3.2, 4.0, 4.1)
-		}, verdictExceeds, 4.1, 2},
+			f.setCPU(last, 3.6, 3.2, 4.0, 4.1)
+		}, verdictExceeds, 4.1, last},
 		{"lower bound above even with others inconclusive", func(f *sumFixture) {
 			f.setCPU(0, 2.5, 1.0, 5.0, 5.0)
-			f.setCPU(1, 0.6, 0.1, 1.1, 1.2)
-			f.setCPU(2, 3.6, 3.2, 4.0, 4.1)
+			f.setCPU(last, 3.6, 3.2, 4.0, 4.1)
 		}, verdictExceeds, 5.0, 0},
 	} {
 		f := newSumFixture(t, false)
+		for k := 1; k < last; k++ {
+			f.setCPU(k, 0.6, 0.1, 1.1, 1.2)
+		}
 		c.set(f)
 		s, err := f.build()
 		if err != nil {
@@ -566,31 +583,87 @@ func TestSecondaryEstimateHandExample(t *testing.T) {
 	if _, err := secondaryEstimate([]float64{1}); err == nil {
 		t.Error("one mean gave an estimate")
 	}
-	// Through the summary: the estimate is over the instance means.
+	if u := e.uninformative(); u != "" {
+		t.Errorf("k 3 labeled %q", u)
+	}
+
+	// Means 1, 3: mean 2, SD sqrt(2), SE 1, df 1, t 12.7062. The estimate is
+	// computed as at any k, and labeled uninformative.
+	e, err = secondaryEstimate([]float64{1, 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, p := range map[string][2]float64{
+		"mean": {e.Mean, 2}, "sd": {e.SD, math.Sqrt(2)}, "se": {e.SE, 1}, "t": {e.TCrit, 12.7062},
+		"low": {e.CILow, 2 - 12.7062}, "high": {e.CIHigh, 2 + 12.7062},
+	} {
+		if math.Abs(p[0]-p[1]) > 1e-12 {
+			t.Errorf("k 2: %s = %v, want %v", name, p[0], p[1])
+		}
+	}
+	if e.K != 2 || e.DF != 1 || !strings.Contains(e.uninformative(), "uninformative at k 2: 1 df") {
+		t.Errorf("k 2: %+v, label %q", e, e.uninformative())
+	}
+
+	// Through the summary: the estimate is over the instance means 1 to k.
 	f := newSumFixture(t, false)
-	f.setCPU(0, 1, 0, 2, 2.5)
-	f.setCPU(1, 2, 1, 3, 3.5)
-	f.setCPU(2, 3, 2, 4, 4.5)
+	for i := 0; i < protocolInstancesPerSetup; i++ {
+		m := float64(i + 1)
+		f.setCPU(i, m, m-1, m+1, m+1.5)
+	}
 	s, err := f.build()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g := s.Setups[0].Secondary; math.Abs(g.Mean-2) > 1e-12 || math.Abs(g.SE-se) > 1e-12 {
-		t.Errorf("summary secondary %+v", g)
+	k := float64(protocolInstancesPerSetup)
+	wantSE := math.Sqrt(k*(k+1)/12) / math.Sqrt(k)
+	if g := s.Setups[0].Secondary; g.K != protocolInstancesPerSetup || math.Abs(g.Mean-(k+1)/2) > 1e-12 || math.Abs(g.SE-wantSE) > 1e-12 {
+		t.Errorf("summary secondary %+v, want mean %v SE %v", g, (k+1)/2, wantSE)
+	}
+}
+
+// Below secondaryMinK the text summary shows the CPU and throughput estimates
+// and labels both uninformative.
+func TestSummaryLabelsAFewInstanceEstimateUninformative(t *testing.T) {
+	f := newSumFixture(t, true)
+	s, err := f.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := s.summary()
+	sec, tp := s.Setups[0].Secondary, s.Setups[0].Throughput.Pooled
+	if sec == nil || tp == nil {
+		t.Fatalf("estimates missing: %+v %+v", sec, s.Setups[0].Throughput)
+	}
+	for _, want := range []string{"CPU random-effects estimate (" + secondaryLabel, "throughput random-effects estimate (" + secondaryLabel} {
+		if !strings.Contains(text, want) {
+			t.Errorf("summary text lacks %q", want)
+		}
+	}
+	if protocolInstancesPerSetup >= secondaryMinK {
+		if strings.Contains(text, "uninformative") {
+			t.Errorf("k %d labeled uninformative:\n%s", protocolInstancesPerSetup, text)
+		}
+		return
+	}
+	// Once per estimate, per setup: CPU and throughput, setups A and B.
+	if n := strings.Count(text, sec.uninformative()); sec.uninformative() == "" || n != 4 {
+		t.Errorf("%d uninformative labels, want 4:\n%s", n, text)
 	}
 }
 
 func TestSummaryThroughputPooling(t *testing.T) {
 	f := newSumFixture(t, true)
-	for i, m := range []float64{-1, -2, -3} {
-		f.ins[i].V.Throughput.OnOff.Headline.Stats.Mean = m
+	for i := 0; i < protocolInstancesPerSetup; i++ {
+		f.ins[i].V.Throughput.OnOff.Headline.Stats.Mean = -float64(i + 1)
 	}
 	s, err := f.build()
 	if err != nil {
 		t.Fatal(err)
 	}
 	tp := s.Setups[0].Throughput
-	if tp == nil || tp.Pooled == nil || tp.OmittedReason != "" || math.Abs(tp.Pooled.Mean+2) > 1e-12 || len(tp.Instances) != 3 || tp.Instances[0].ClosedW != 64 {
+	wantMean := -float64(protocolInstancesPerSetup+1) / 2
+	if tp == nil || tp.Pooled == nil || tp.OmittedReason != "" || math.Abs(tp.Pooled.Mean-wantMean) > 1e-12 || len(tp.Instances) != protocolInstancesPerSetup || tp.Instances[0].ClosedW != 64 {
 		t.Fatalf("identical W: %+v", tp)
 	}
 	if !strings.Contains(tp.Pooled.Label, "never the headline") {
@@ -618,7 +691,7 @@ func TestSummaryThroughputPooling(t *testing.T) {
 
 	// W 0 means missing.
 	f = newSumFixture(t, true)
-	for i := 0; i < 3; i++ {
+	for i := 0; i < protocolInstancesPerSetup; i++ {
 		f.ins[i].V.Host.Closed.ClosedW = 0
 	}
 	s, err = f.build()
@@ -636,9 +709,14 @@ func TestSummaryThroughputPooling(t *testing.T) {
 
 func TestSummaryMemoryAndLoss(t *testing.T) {
 	f := newSumFixture(t, false)
-	for i, m := range []uint64{10 << 20, 40 << 20, 20 << 20, 30 << 20, 50 << 20, 5 << 20} {
-		f.ins[i].V.Memory.MaxVmHWMBytes = m
+	// Setup A's largest is 40 MiB and setup B's 50 MiB, each at its second
+	// instance.
+	for i := range f.ins {
+		f.ins[i].V.Memory.MaxVmHWMBytes = 10 << 20
 	}
+	f.ins[instIdx(0, 1)].V.Memory.MaxVmHWMBytes = 40 << 20
+	f.ins[instIdx(1, 0)].V.Memory.MaxVmHWMBytes = 30 << 20
+	f.ins[instIdx(1, 1)].V.Memory.MaxVmHWMBytes = 50 << 20
 	f.ins[1].V.Loss.OnTarget = false
 	f.ins[1].V.Loss.Blockers = []string{"some_blocker"}
 	s, err := f.build()
@@ -654,7 +732,7 @@ func TestSummaryMemoryAndLoss(t *testing.T) {
 	if l := s.Setups[0].Loss; l[0].Status != "no_unexplained_loss_supported" || l[1].Status != "not_supported" || l[1].Blockers[0] != "some_blocker" {
 		t.Errorf("loss rows %+v", l)
 	}
-	f.ins[3].V.Memory.MaxVmHWMBytes = memoryTargetBytes
+	f.ins[instIdx(1, 0)].V.Memory.MaxVmHWMBytes = memoryTargetBytes
 	s, err = f.build()
 	if err != nil || s.Memory.VerdictCode != verdictExceeds || s.Setups[1].Memory.Within {
 		t.Errorf("at the budget: %v %+v", err, s.Memory)
@@ -729,13 +807,17 @@ func TestSummaryCommandUsageAndRefusals(t *testing.T) {
 	f := newSumFixture(t, false)
 	l := f.writeLog()
 	out := filepath.Join(t.TempDir(), "s.json")
+	var short []string
+	for k := 0; k < protocolInstancesPerSetup-1; k++ {
+		short = append(short, f.ins[k].Path)
+	}
 	for name, args := range map[string][]string{
-		"no setup":        {"--instance-log", l.Path, "--out", out},
-		"no instance log": {"--setup", "A=" + f.ins[0].Path, "--out", out},
-		"no out":          {"--setup", "A=" + f.ins[0].Path, "--instance-log", l.Path},
-		"two verdicts":    {"--setup", "A=" + f.ins[0].Path + "," + f.ins[1].Path, "--instance-log", l.Path, "--out", out},
-		"same file twice": {"--setup", "A=" + f.ins[0].Path + "," + f.ins[0].Path, "--instance-log", l.Path, "--out", out},
-		"missing log":     {"--setup", "A=" + f.ins[0].Path, "--instance-log", filepath.Join(t.TempDir(), "x.jsonl"), "--out", out},
+		"no setup":          {"--instance-log", l.Path, "--out", out},
+		"no instance log":   {"--setup", "A=" + f.ins[0].Path, "--out", out},
+		"no out":            {"--setup", "A=" + f.ins[0].Path, "--instance-log", l.Path},
+		"one verdict short": {"--setup", "A=" + strings.Join(short, ","), "--instance-log", l.Path, "--out", out},
+		"same file twice":   {"--setup", "A=" + f.ins[0].Path + "," + f.ins[0].Path, "--instance-log", l.Path, "--out", out},
+		"missing log":       {"--setup", "A=" + f.ins[0].Path, "--instance-log", filepath.Join(t.TempDir(), "x.jsonl"), "--out", out},
 	} {
 		if err := runOverheadSummaryCmd(args); err == nil {
 			t.Errorf("%s: no error", name)
@@ -743,5 +825,119 @@ func TestSummaryCommandUsageAndRefusals(t *testing.T) {
 	}
 	if _, err := os.Stat(out); err == nil {
 		t.Error("a refused run wrote its output")
+	}
+}
+
+// rewrite writes verdict i back to its file after an edit, for the command to
+// read.
+func (f *sumFixture) rewrite(i int) {
+	f.t.Helper()
+	data, err := json.Marshal(f.ins[i].V)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(f.ins[i].Path, data, 0o644); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A claim with one kernel setup: a single --setup with exactly
+// protocolInstancesPerSetup verdicts, through overhead-summary end to end.
+func TestSummarySingleSetupEndToEnd(t *testing.T) {
+	f := newSumFixtureFor(t, true, "A")
+	var paths []string
+	for _, in := range f.ins {
+		paths = append(paths, in.Path)
+	}
+	// run runs the command with one --setup A and returns the written summary,
+	// or the refusal; a refused run must write nothing.
+	run := func(setupPaths []string) (overheadSummary, error) {
+		t.Helper()
+		l := f.writeLog()
+		out := filepath.Join(t.TempDir(), "summary.json")
+		if err := runOverheadSummaryCmd([]string{"--setup", "A=" + strings.Join(setupPaths, ","), "--instance-log", l.Path, "--out", out}); err != nil {
+			if fileExists(out) {
+				t.Errorf("a refused run wrote %s", out)
+			}
+			return overheadSummary{}, err
+		}
+		data, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var s overheadSummary
+		if err := json.Unmarshal(data, &s); err != nil {
+			t.Fatal(err)
+		}
+		return s, nil
+	}
+
+	s, err := run(paths)
+	if err != nil {
+		t.Fatalf("a clean single setup: %v", err)
+	}
+	k := protocolInstancesPerSetup
+	if len(s.Setups) != 1 || s.Setups[0].Label != "A" || len(s.Setups[0].Instances) != k || s.InstancesPerSetup != k || s.Note != summaryNote || s.SchemaVersion != summarySchemaVersion {
+		t.Fatalf("shape: %+v", s)
+	}
+	if len(s.Inputs) != k+1 || s.Inputs[k].Role != roleInstanceLog || s.Inputs[0].Role != "verdict:A" {
+		t.Errorf("inputs %+v", s.Inputs)
+	}
+	ss := s.Setups[0]
+	if h := ss.Headline; h.VerdictCode != verdictWithin || h.MaxSkippedWorkBound != skippedWorkIncluded || !strings.Contains(h.Verdict, "every instance's rate-adjusted upper bound is below it") {
+		t.Errorf("headline %+v", h)
+	}
+	if ss.Secondary == nil || ss.Secondary.K != k || ss.Throughput == nil || ss.Throughput.Pooled == nil || len(ss.Memory.Instances) != k || len(ss.Loss) != k {
+		t.Errorf("setup %+v", ss)
+	}
+	if s.Memory.VerdictCode != verdictWithin || len(s.Replaced) != 0 {
+		t.Errorf("memory %+v, replaced %+v", s.Memory, s.Replaced)
+	}
+	text := s.summary()
+	if !strings.Contains(text, "== Setup A:") || strings.Contains(text, "== Setup B") || !strings.Contains(text, "HEADLINE") {
+		t.Errorf("text:\n%s", text)
+	}
+
+	// One instance's adjusted bound at the budget makes the headline
+	// inconclusive, naming that instance.
+	last := k - 1
+	f.setCPU(last, 0.6, 0.1, 2.9, 3.0)
+	f.rewrite(last)
+	s, err = run(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h := s.Setups[0].Headline; h.VerdictCode != verdictInconclusive || h.MaxAdjustedCIHigh != 3.0 || h.MaxFromInstance != f.ins[last].V.Host.InstanceID {
+		t.Errorf("at the budget: %+v", h)
+	}
+
+	// One verdict short.
+	if _, err := run(paths[:k-1]); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("setup A has %d verdicts, the protocol needs exactly %d", k-1, k)) {
+		t.Errorf("one verdict short: %v", err)
+	}
+
+	// One verdict too many: a fresh instance, logged as used.
+	extra := copyVerdict(t, f.ins[0].V)
+	h := &extra.Host
+	h.BootID, h.MachineID = "00000000-0000-4000-8000-0000000000ee", fmt.Sprintf("%032x", 3000)
+	h.LedgerID, h.InstanceID = fmt.Sprintf("%032x", 3001), "i-0eeeeeeeeeeeeeeee"
+	data, err := json.Marshal(extra)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraPath := filepath.Join(filepath.Dir(f.logPath), "extra.json")
+	if err := os.WriteFile(extraPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries := f.entries
+	f.entries = append(slices.Clone(entries), instanceLogEntry{InstanceID: h.InstanceID, Setup: "A", LaunchedAt: "2026-11-20T09:00:00Z", LedgerID: h.LedgerID, Outcome: outcomeUsed})
+	if _, err := run(append(slices.Clone(paths), extraPath)); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("setup A has %d verdicts, the protocol needs exactly %d", k+1, k)) {
+		t.Errorf("one verdict too many: %v", err)
+	}
+
+	// The log may only name the setups given.
+	f.entries = append(slices.Clone(entries), instanceLogEntry{InstanceID: "i-0bbbbbbbbbbbbbbbb", Setup: "B", LaunchedAt: "2026-11-20T09:00:00Z", Outcome: outcomeReplaced, Reasons: []string{codeInstanceLaunchFailed}})
+	if _, err := run(paths); err == nil || !strings.Contains(err.Error(), `setup "B" is not one of the --setup labels`) {
+		t.Errorf("a log entry for another setup: %v", err)
 	}
 }

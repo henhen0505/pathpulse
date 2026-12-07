@@ -24,18 +24,20 @@ import (
 )
 
 // verdictSchemaVersion is the schema of the verdict JSON. Version 2 adds
-// inputs[] and the host block. Version 3 adds the W4 bound (w4_bound_pct and
-// w4 on the CPU headline, w4_bound_pct on the crossover and sign-flip checks),
-// the agent's counted harm, and the preempt kernel config on the host block.
-// Version 4 follows the report schemas that record the census settle; the
-// summary refuses version 3. Version 5 follows the rate-sweep schema that adds
-// the failed dial windows to the ground truth. Version 6 follows the rate-sweep
-// schema that makes the cost calibration a ledger role, and adds the bound's
-// ratio to the CPU interval's half-width (bound_over_ci_half_width, null with a
-// reason when it is not finite). Version 7 follows the report schemas whose loss
-// fraction counts skipped retransmit runs, and adds the generator's connects and
-// the other connects (F - C) to each counted-harm row.
-const verdictSchemaVersion = 7
+// inputs[] and the host block. Version 3 adds the skipped-work bound to the CPU
+// headline and to the crossover and sign-flip checks, the agent's counted harm,
+// and the preempt kernel config on the host block. Version 4 follows the report
+// schemas that record the census settle; the summary refuses version 3.
+// Version 5 follows the rate-sweep schema that adds the failed dial windows to
+// the ground truth. Version 6 follows the rate-sweep schema that makes the cost
+// calibration a ledger role, and adds the bound's ratio to the CPU interval's
+// half-width (bound_over_ci_half_width, null with a reason when it is not
+// finite). Version 7 follows the report schemas whose loss fraction counts
+// skipped retransmit runs, and adds the generator's connects and the other
+// connects (F - C) to each counted-harm row. Version 8 names the bound's keys
+// skipped_work_bound_pct and skipped_work, and its calibration reason codes
+// bpf_cost_calibration_missing and bpf_cost_calibration_invalid.
+const verdictSchemaVersion = 8
 
 // minPublishBlocks is the fewest valid on-off blocks a publishable result
 // may rest on.
@@ -142,13 +144,13 @@ type headlineResult struct {
 	// and their sum, the bound the budget decision uses.
 	CIHigh                     *float64 `json:"ci_high,omitempty"`
 	RateShortfallAdjustmentPct *float64 `json:"rate_shortfall_adjustment_pct,omitempty"`
-	// W4BoundPct is the priced work the agent left undone (overhead_report_w4.go),
-	// a separate term: AdjustedCIHigh = CIHigh + RateShortfallAdjustmentPct +
-	// W4BoundPct.
-	W4BoundPct      *float64         `json:"w4_bound_pct,omitempty"`
-	W4              *w4Result        `json:"w4,omitempty"`
-	AdjustedCIHigh  *float64         `json:"adjusted_ci_high,omitempty"`
-	PacerDiagnostic *pacerDiagnostic `json:"pacer_histogram_diagnostic,omitempty"`
+	// SkippedWorkBoundPct is the priced work the agent left undone
+	// (overhead_report_skipped.go), a separate term: AdjustedCIHigh = CIHigh +
+	// RateShortfallAdjustmentPct + SkippedWorkBoundPct.
+	SkippedWorkBoundPct *float64           `json:"skipped_work_bound_pct,omitempty"`
+	SkippedWork         *skippedWorkResult `json:"skipped_work,omitempty"`
+	AdjustedCIHigh      *float64           `json:"adjusted_ci_high,omitempty"`
+	PacerDiagnostic     *pacerDiagnostic   `json:"pacer_histogram_diagnostic,omitempty"`
 	// SignFlipCI is the distribution-free cross-check on the t bound (CPU only).
 	SignFlipCI *signFlipCI `json:"signflip_ci,omitempty"`
 	// CrossoverCI is the period-adjusted 2x2 crossover cross-check (CPU only).
@@ -188,7 +190,7 @@ func favorableCPU(code string, adjHigh, budget float64) bool {
 // anomaly, the system-below-agent, sign-flip and crossover cross-checks). aa is
 // nil when there is no A/A to judge the precision against. The verdict and the
 // summary's report-derived carry both use it, so they cannot differ.
-func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, w4 w4Result, budget float64, raw []byte) (headlineResult, reasonList, error) {
+func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, skipped skippedWorkResult, budget float64, raw []byte) (headlineResult, reasonList, error) {
 	cpu := headlineResult{
 		Name: fmt.Sprintf("CPU delta at %s (fixed load)", on.Load), Unit: "% of one CPU, agent-on minus agent-off, system-wide",
 		Load: on.Load, BudgetPct: &budget, OnOff: on,
@@ -197,20 +199,21 @@ func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, w4
 		cpu.AA = *aa
 	}
 	cpu.RateShortfallAdjustmentPct = &rate.ShortfallPct
-	w4.setBoundOverHalfWidth(on.hasStats(), on.Headline.Stats.HalfWidth)
-	w4Pct := w4.BoundPct
-	cpu.W4BoundPct, cpu.W4 = &w4Pct, &w4
+	skipped.setBoundOverHalfWidth(on.hasStats(), on.Headline.Stats.HalfWidth)
+	skippedPct := skipped.BoundPct
+	cpu.SkippedWorkBoundPct, cpu.SkippedWork = &skippedPct, &skipped
 	cpu.PacerDiagnostic = &rate.Pacer
 	var extra reasonList
-	switch w4.Status {
-	case w4NoInputs:
-		extra.add(roleFixedOnOff, w4.reason())
+	switch skipped.Status {
+	case skippedWorkStatusNoInputs:
+		extra.add(roleFixedOnOff, skipped.reason())
 	default:
-		extra.add(roleBPFCost, w4.reason())
+		extra.add(roleBPFCost, skipped.reason())
 	}
 	// Every decision bound is the t or crossover or sign-flip upper bound plus
-	// the rate shortfall adjustment plus the W4 bound, as three separate terms.
-	adj := rate.ShortfallPct + w4.BoundPct
+	// the rate shortfall adjustment plus the skipped-work bound, as three
+	// separate terms.
+	adj := rate.ShortfallPct + skipped.BoundPct
 	if !on.hasStats() {
 		cpu.VerdictCode = verdictInsufficient
 		cpu.VerdictText = "no verdict: " + on.StatsUnavailable
@@ -221,7 +224,7 @@ func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, w4
 	if err != nil {
 		return headlineResult{}, reasonList{}, err
 	}
-	if err := xo.addW4(w4); err != nil {
+	if err := xo.addSkippedWork(skipped); err != nil {
 		return headlineResult{}, reasonList{}, err
 	}
 	quoted := quotedAdjustedHigh(tAdjHigh, &xo)
@@ -240,7 +243,7 @@ func cpuResultFor(on reportAnalysis, aa *reportAnalysis, rate rateAdjustment, w4
 		extra.add(roleFixedOnOff, fmt.Sprintf("%s: %s", reasonAnomalyNegativeCPU, cpu.VerdictText))
 	}
 	sum := sha256.Sum256(raw)
-	sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, w4.BoundPct, budget, binary.BigEndian.Uint64(sum[:8]))
+	sf, sfReason := evaluateSignFlip(cpu.VerdictCode, on.Headline.Stats, rate.ShortfallPct, skipped.BoundPct, budget, binary.BigEndian.Uint64(sum[:8]))
 	cpu.SignFlipCI = sf
 	xoReason := xo.applyGate(cpu.VerdictCode, on.Headline.Stats, adjHigh, budget)
 	cpu.CrossoverCI = &xo
@@ -374,8 +377,8 @@ func checkPair(onoff, aa overheadInput, kind string) error {
 // are both nil or both set. cal is the calibrate report; closed reports without
 // one are unpublishable, and one without closed reports is refused. loss is the
 // observer-on rate-sweep and led the run ledger; without either the result is
-// unpublishable. cost is the bpf_stats_enabled rate-sweep that prices the W4
-// bound; without it the CPU result is unpublishable.
+// unpublishable. cost is the bpf_stats_enabled rate-sweep that prices the
+// skipped-work bound; without it the CPU result is unpublishable.
 func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closedAA *overheadInput, cal *calibrationInput, loss *lossRunInput, cost *bpfCostInput, led *ledgerInput, budget float64, allowDirty bool) (overheadVerdict, error) {
 	if math.IsNaN(budget) || math.IsInf(budget, 0) || budget <= 0 {
 		return overheadVerdict{}, fmt.Errorf("--budget-pct %v must be positive", budget)
@@ -577,8 +580,8 @@ func buildOverheadVerdict(fixedOnOff, fixedAA overheadInput, closedOnOff, closed
 		rec := recordInput(roleBPFCost, cost.asOverheadInput())
 		costRecord = &rec
 	}
-	w4 := w4BoundFor(fixedOnOff, costs, costReason, costRecord)
-	cpu, extra, err := cpuResultFor(on, &aa, rate, w4, budget, fixedOnOff.Raw)
+	skipped := skippedWorkBoundFor(fixedOnOff, costs, costReason, costRecord)
+	cpu, extra, err := cpuResultFor(on, &aa, rate, skipped, budget, fixedOnOff.Raw)
 	if err != nil {
 		return overheadVerdict{}, err
 	}
@@ -645,19 +648,19 @@ func (v overheadVerdict) summary() string {
 	p("%s\n  %s\n", v.CPUDelta.Name, v.CPUDelta.VerdictText)
 	p("  n=%d valid blocks, p=%s (sign-flip)\n", v.CPUDelta.OnOff.Headline.Stats.N, pValueText(v.CPUDelta.OnOff.Headline.Stats.PValue))
 	if c := v.CPUDelta; c.CIHigh != nil && c.RateShortfallAdjustmentPct != nil && c.AdjustedCIHigh != nil {
-		w4 := 0.0
-		if c.W4BoundPct != nil {
-			w4 = *c.W4BoundPct
+		skipped := 0.0
+		if c.SkippedWorkBoundPct != nil {
+			skipped = *c.SkippedWorkBoundPct
 		}
-		p("  upper bound: raw %+.4f + rate shortfall adjustment %.4f + W4 bound %.4f = adjusted %+.4f (the budget decision uses the adjusted bound)\n", *c.CIHigh, *c.RateShortfallAdjustmentPct, w4, *c.AdjustedCIHigh)
-		if c.W4 != nil && c.W4.Status != w4Computed {
-			p("  W4 bound not computed (%s)\n", c.W4.Status)
+		p("  upper bound: raw %+.4f + rate shortfall adjustment %.4f + skipped-work bound %.4f = adjusted %+.4f (the budget decision uses the adjusted bound)\n", *c.CIHigh, *c.RateShortfallAdjustmentPct, skipped, *c.AdjustedCIHigh)
+		if c.SkippedWork != nil && c.SkippedWork.Status != skippedWorkStatusComputed {
+			p("  skipped-work bound not computed (%s)\n", c.SkippedWork.Status)
 		}
-		if w := c.W4; w != nil {
+		if w := c.SkippedWork; w != nil {
 			if w.BoundOverHalfWidth != nil {
-				p("  W4 bound is %.3f times the CI half-width\n", *w.BoundOverHalfWidth)
+				p("  skipped-work bound is %.3f times the CI half-width\n", *w.BoundOverHalfWidth)
 			} else {
-				p("  W4 bound over the CI half-width: not available (%s)\n", w.BoundOverHalfWidthNote)
+				p("  skipped-work bound over the CI half-width: not available (%s)\n", w.BoundOverHalfWidthNote)
 			}
 		}
 		if c.QuotedAdjustedHigh != nil {
@@ -887,7 +890,7 @@ func runOverheadReportCmd(args []string) error {
 	closedAA := flags.String("closed-aa", "", "closed-load A/A overhead report")
 	calibration := flags.String("calibration", "", "calibrate report that fixed the closed W (required with closed-load reports)")
 	lossRun := flags.String("loss-run", "", "observer-on rate-sweep report at the fixed rate, taken with --loss-tolerance (required for a publishable result)")
-	bpfCost := flags.String("bpf-cost-calibration", "", "the rate-sweep report taken with --cost-calibration (kernel.bpf_stats_enabled=1, at the fixed rate): prices the W4 bound (required for a publishable result)")
+	bpfCost := flags.String("bpf-cost-calibration", "", "the rate-sweep report taken with --cost-calibration (kernel.bpf_stats_enabled=1, at the fixed rate): prices the skipped-work bound (required for a publishable result)")
 	ledgerPath := flags.String("ledger", "", "the machine's run ledger (a copy of "+defaultLedgerPath+" is fine); without it the result is never publishable")
 	budget := flags.Float64("budget-pct", 3, "CPU budget, percent of one CPU")
 	allowDirty := flags.Bool("allow-dirty", false, "accept unstamped or modified builds for local testing; the output is then never publishable")

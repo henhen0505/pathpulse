@@ -436,7 +436,8 @@ func agentGateReasons(kind string, rec agentRecord) agentGateResult {
 			block(codeAgentImpossible, name, "%d != 0: a stat the claim rule does not list", v)
 		}
 	}
-	// Ring drops as one figure for the characterization and the W4 bound.
+	// Ring drops as one figure for the characterization and the skipped-work
+	// bound.
 	ring := stats[statStartedReserveFail] + stats[statRetransmitReserveFail] + stats[statOutcomeDropped]
 	res.Measures[itemRingDrops] = ring
 	if _, ok := stats[statOutcomeDropped]; ok {

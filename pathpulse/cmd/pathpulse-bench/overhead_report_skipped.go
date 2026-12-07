@@ -1,13 +1,13 @@
 package main
 
-// The W4 bound. At the fixed rate the claim rule lets some agent work go
-// undone and says only that it is reported: state_change recursion misses (a
+// The skipped-work bound. At the fixed rate the claim rule lets some agent work
+// go undone and says only that it is reported: state_change recursion misses (a
 // close the agent never saw), skipped retransmit runs, ring and queue drops,
 // lost outcomes. Work that was not done flatters the agent's CPU cost, so each
 // such event is priced and the total is added to the upper bound the budget
 // decision uses:
 //
-//	w4_bound_pct = 100 x (sum over programs p of misses_p x c_p  +  L x c_e) / T_window_ns
+//	skipped_work_bound_pct = 100 x (sum over programs p of misses_p x c_p  +  L x c_e) / T_window_ns
 //
 //	misses_p  the kernel's recursion misses of program p over the on arm's outer
 //	          bracket (daemon start to drained), which is longer than the CPU
@@ -25,16 +25,16 @@ package main
 // headline. The bound is the mean over the valid blocks, as the rate shortfall
 // adjustment is, and the crossover weights its two order groups equally, as it
 // does the rate adjustment. It is a separate recorded term: adjusted = ci_high +
-// rate_shortfall_adjustment_pct + w4_bound_pct, and it is never folded into the
-// rate adjustment.
+// rate_shortfall_adjustment_pct + skipped_work_bound_pct, and it is never
+// folded into the rate adjustment.
 //
 // The costs come from --bpf-cost-calibration: a complete rate-sweep report
 // taken with kernel.bpf_stats_enabled=1, on the same host and boot, at the
 // fixed on-off rate, with the shipped daemon. bpf_stats_enabled adds cost to
 // every program run, which can only raise c_p. A result without that report
-// has no W4 bound and is unpublishable. The calibration is the ledger claim role
-// bpf-cost-calibration (rate-sweep --cost-calibration), pinned in shape and run
-// after the on-off and A/A runs.
+// has no skipped-work bound and is unpublishable. The calibration is the ledger
+// claim role bpf-cost-calibration (rate-sweep --cost-calibration), pinned in
+// shape and run after the on-off and A/A runs.
 
 import (
 	"fmt"
@@ -48,15 +48,16 @@ const roleBPFCost = "bpf-cost-calibration"
 
 // Unpublishable reason codes owned by this file.
 const (
-	// codeW4CalibrationMissing is a fixed-load result with no --bpf-cost-calibration.
-	codeW4CalibrationMissing = "w4_calibration_missing"
-	// codeW4CalibrationInvalid is a cost calibration that cannot price the work
-	// the result left undone.
-	codeW4CalibrationInvalid = "w4_calibration_invalid"
+	// codeBPFCostCalibrationMissing is a fixed-load result with no
+	// --bpf-cost-calibration.
+	codeBPFCostCalibrationMissing = "bpf_cost_calibration_missing"
+	// codeBPFCostCalibrationInvalid is a cost calibration that cannot price the
+	// work the result left undone.
+	codeBPFCostCalibrationInvalid = "bpf_cost_calibration_invalid"
 )
 
-// w4Programs are the agent's BPF programs, in the names /metrics uses.
-var w4Programs = []string{"connect_entry", "connect_exit", "state_change", "state_change_b", "retransmit"}
+// skippedWorkPrograms are the agent's BPF programs, in the names /metrics uses.
+var skippedWorkPrograms = []string{"connect_entry", "connect_exit", "state_change", "state_change_b", "retransmit"}
 
 // bpfCostInput is a loaded complete rate-sweep report used as the cost
 // calibration.
@@ -307,7 +308,7 @@ func bpfCostsFor(c bpfCostInput, rate int) (bpfCosts, string) {
 				return out, fmt.Sprintf("%s, inner %s /metrics: %v", who, s.when, err)
 			}
 		}
-		for _, p := range w4Programs {
+		for _, p := range skippedWorkPrograms {
 			t, err := counterDelta(r.MetricsInnerPre, r.MetricsInnerPost, "bpf_run_time_ns_"+p)
 			if err != nil {
 				return out, fmt.Sprintf("%s: %v", who, err)
@@ -337,7 +338,7 @@ func bpfCostsFor(c bpfCostInput, rate int) (bpfCosts, string) {
 		out.EventsInCPUBracket += float64(ev) * span / inner
 		out.AgentCPUNS += pct / 100 * span * 1e9
 	}
-	for _, p := range w4Programs {
+	for _, p := range skippedWorkPrograms {
 		if n := out.ProgramRuns[p]; n > 0 {
 			v := float64(timeNS[p]) / float64(n)
 			out.ProgramNS[p] = &v
@@ -360,8 +361,8 @@ func bpfCostsFor(c bpfCostInput, rate int) (bpfCosts, string) {
 	return out, ""
 }
 
-// w4Block is one valid block's bound with its terms.
-type w4Block struct {
+// skippedWorkBlock is one valid block's bound with its terms.
+type skippedWorkBlock struct {
 	Block         int      `json:"block"`
 	Order         []string `json:"order"`
 	WindowSeconds float64  `json:"window_seconds"`
@@ -376,28 +377,29 @@ type w4Block struct {
 	NotComputed string           `json:"not_computed,omitempty"`
 }
 
-// W4 statuses.
+// Skipped-work bound statuses.
 const (
-	w4Computed = "computed"
-	// w4NoCalibration: no --bpf-cost-calibration was given.
-	w4NoCalibration = "calibration_missing"
-	// w4BadCalibration: the calibration cannot price this result.
-	w4BadCalibration = "calibration_invalid"
-	// w4NoInputs: a valid block lacks a measure the bound reads.
-	w4NoInputs = "inputs_missing"
+	skippedWorkStatusComputed = "computed"
+	// skippedWorkStatusNoCalibration: no --bpf-cost-calibration was given.
+	skippedWorkStatusNoCalibration = "calibration_missing"
+	// skippedWorkStatusBadCalibration: the calibration cannot price this
+	// result.
+	skippedWorkStatusBadCalibration = "calibration_invalid"
+	// skippedWorkStatusNoInputs: a valid block lacks a measure the bound reads.
+	skippedWorkStatusNoInputs = "inputs_missing"
 )
 
-// w4Result is the W4 bound of a fixed on-off input. BoundPct is 0 unless the
-// status is computed; every other status is unpublishable.
-type w4Result struct {
+// skippedWorkResult is the skipped-work bound of a fixed on-off input. BoundPct
+// is 0 unless the status is computed; every other status is unpublishable.
+type skippedWorkResult struct {
 	Status string `json:"status"`
 	Reason string `json:"reason,omitempty"`
 	// BoundPct is the mean over the valid blocks.
-	BoundPct float64      `json:"bound_pct"`
-	Formula  string       `json:"formula"`
-	Costs    *bpfCosts    `json:"costs,omitempty"`
-	Input    *inputRecord `json:"calibration_input,omitempty"`
-	Blocks   []w4Block    `json:"blocks"`
+	BoundPct float64            `json:"bound_pct"`
+	Formula  string             `json:"formula"`
+	Costs    *bpfCosts          `json:"costs,omitempty"`
+	Input    *inputRecord       `json:"calibration_input,omitempty"`
+	Blocks   []skippedWorkBlock `json:"blocks"`
 	// BoundOverHalfWidth is BoundPct divided by the half-width of the CPU
 	// headline's 95% CI: how large the priced work is against the interval's own
 	// uncertainty. It is null when the ratio is not a finite number (a zero or
@@ -413,32 +415,32 @@ type w4Result struct {
 	NTestSecond   int     `json:"n_test_second"`
 }
 
-const w4Formula = "100 x (sum_p misses_p x c_p + L x c_e) / T_window_ns; misses over the outer bracket, L = stale_outcome_lost + ring drops + go_queue_overflow + go_edge_cardinality_overflow + retransmit recursion misses"
+const skippedWorkFormula = "100 x (sum_p misses_p x c_p + L x c_e) / T_window_ns; misses over the outer bracket, L = stale_outcome_lost + ring drops + go_queue_overflow + go_edge_cardinality_overflow + retransmit recursion misses"
 
 // reason is the unpublishable reason this result raises, or "".
-func (w w4Result) reason() string {
+func (w skippedWorkResult) reason() string {
 	switch w.Status {
-	case w4Computed:
+	case skippedWorkStatusComputed:
 		return ""
-	case w4NoCalibration:
-		return fmt.Sprintf("%s: no --bpf-cost-calibration was given: the work the agent left undone cannot be priced, so the CPU bound has no W4 term", codeW4CalibrationMissing)
-	case w4NoInputs:
+	case skippedWorkStatusNoCalibration:
+		return fmt.Sprintf("%s: no --bpf-cost-calibration was given: the work the agent left undone cannot be priced, so the CPU bound has no skipped-work term", codeBPFCostCalibrationMissing)
+	case skippedWorkStatusNoInputs:
 		return fmt.Sprintf("%s: %s", codeAgentInputsMissing, w.Reason)
 	}
-	return fmt.Sprintf("%s: %s", codeW4CalibrationInvalid, w.Reason)
+	return fmt.Sprintf("%s: %s", codeBPFCostCalibrationInvalid, w.Reason)
 }
 
-// w4BoundFor computes the bound of a re-gated fixed on-off input from its valid
-// blocks. costs is nil when no calibration was given; costReason, when set,
-// says the calibration cannot price (it wins over costs).
-func w4BoundFor(in overheadInput, costs *bpfCosts, costReason string, calIn *inputRecord) w4Result {
-	res := w4Result{Formula: w4Formula, Blocks: []w4Block{}, Input: calIn}
+// skippedWorkBoundFor computes the bound of a re-gated fixed on-off input from
+// its valid blocks. costs is nil when no calibration was given; costReason,
+// when set, says the calibration cannot price (it wins over costs).
+func skippedWorkBoundFor(in overheadInput, costs *bpfCosts, costReason string, calIn *inputRecord) skippedWorkResult {
+	res := skippedWorkResult{Formula: skippedWorkFormula, Blocks: []skippedWorkBlock{}, Input: calIn}
 	switch {
 	case costs == nil && costReason == "":
-		res.Status = w4NoCalibration
+		res.Status = skippedWorkStatusNoCalibration
 		return res
 	case costReason != "":
-		res.Status, res.Reason = w4BadCalibration, costReason
+		res.Status, res.Reason = skippedWorkStatusBadCalibration, costReason
 		return res
 	}
 	res.Costs = costs
@@ -448,9 +450,9 @@ func w4BoundFor(in overheadInput, costs *bpfCosts, costReason string, calIn *inp
 		if b.Status != blockValid {
 			continue
 		}
-		blk, why := w4BlockBound(b, costs)
+		blk, why := skippedWorkBlockBound(b, costs)
 		if why != "" {
-			res.Status, res.Reason = w4NoInputs, fmt.Sprintf("%s block %d: %s", in.Path, b.Index, why)
+			res.Status, res.Reason = skippedWorkStatusNoInputs, fmt.Sprintf("%s block %d: %s", in.Path, b.Index, why)
 			res.Blocks = nil
 			return res
 		}
@@ -469,16 +471,16 @@ func w4BoundFor(in overheadInput, costs *bpfCosts, costReason string, calIn *inp
 			res.NTestSecond++
 		}
 	}
-	res.Status = w4Computed
+	res.Status = skippedWorkStatusComputed
 	if n > 0 {
 		res.BoundPct = sum / float64(n)
 	}
 	return res
 }
 
-// w4BlockBound prices one valid block's on arm. why is non-empty when the arm
-// lacks a measure.
-func w4BlockBound(b overheadBlock, costs *bpfCosts) (w4Block, string) {
+// skippedWorkBlockBound prices one valid block's on arm. why is non-empty when
+// the arm lacks a measure.
+func skippedWorkBlockBound(b overheadBlock, costs *bpfCosts) (skippedWorkBlock, string) {
 	var on *armResult
 	for i := range b.Arms {
 		if b.Arms[i].AgentPresent && b.Arms[i].Agent != nil {
@@ -486,18 +488,18 @@ func w4BlockBound(b overheadBlock, costs *bpfCosts) (w4Block, string) {
 		}
 	}
 	if on == nil {
-		return w4Block{}, "no on arm agent record"
+		return skippedWorkBlock{}, "no on arm agent record"
 	}
 	if !(on.WindowSeconds > 0) {
-		return w4Block{}, "no measured window"
+		return skippedWorkBlock{}, "no measured window"
 	}
 	g := agentGateReasons(kindFixedBlock, agentRecordForArm(on.Agent, on.GroundTruthCPU))
-	blk := w4Block{
+	blk := skippedWorkBlock{
 		Block: b.Index, Order: b.Order, WindowSeconds: on.WindowSeconds,
 		MissesByProgram: map[string]int64{}, LostByKind: map[string]int64{},
 	}
 	if !on.Agent.Recursion.Available {
-		return w4Block{}, "no recursion counters"
+		return skippedWorkBlock{}, "no recursion counters"
 	}
 	r := on.Agent.Recursion
 	for p, m := range map[string]int64{
@@ -507,10 +509,10 @@ func w4BlockBound(b overheadBlock, costs *bpfCosts) (w4Block, string) {
 		blk.MissesByProgram[p] = m
 	}
 	var need []string
-	for _, p := range w4Programs {
+	for _, p := range skippedWorkPrograms {
 		m := blk.MissesByProgram[p]
 		if m < 0 {
-			return w4Block{}, fmt.Sprintf("recursion misses of %s are %d", p, m)
+			return skippedWorkBlock{}, fmt.Sprintf("recursion misses of %s are %d", p, m)
 		}
 		if m == 0 {
 			continue
@@ -523,7 +525,7 @@ func w4BlockBound(b overheadBlock, costs *bpfCosts) (w4Block, string) {
 		blk.MissCostNS += float64(m) * *c
 	}
 	if len(need) > 0 {
-		return w4Block{}, fmt.Sprintf("the arm missed %s, and the calibration recorded no runs of it to price them", strings.Join(need, ", "))
+		return skippedWorkBlock{}, fmt.Sprintf("the arm missed %s, and the calibration recorded no runs of it to price them", strings.Join(need, ", "))
 	}
 	for _, item := range []struct{ kind, key string }{
 		{"stale_outcome_lost", statStaleOutcomeLost}, {"ring_drops", itemRingDrops}, {"go_queue_overflow", itemQueueOverflow},
@@ -531,10 +533,10 @@ func w4BlockBound(b overheadBlock, costs *bpfCosts) (w4Block, string) {
 	} {
 		v, ok := g.Measures[item.key]
 		if !ok {
-			return w4Block{}, fmt.Sprintf("the arm's record lacks %s", item.key)
+			return skippedWorkBlock{}, fmt.Sprintf("the arm's record lacks %s", item.key)
 		}
 		if v < 0 {
-			return w4Block{}, fmt.Sprintf("%s is %d", item.key, v)
+			return skippedWorkBlock{}, fmt.Sprintf("%s is %d", item.key, v)
 		}
 		blk.LostByKind[item.kind] = v
 		blk.LostEvents += v
@@ -544,26 +546,26 @@ func w4BlockBound(b overheadBlock, costs *bpfCosts) (w4Block, string) {
 	blk.LostCostNS = float64(blk.LostEvents) * costs.EventNS
 	blk.BoundPct = 100 * (blk.MissCostNS + blk.LostCostNS) / (on.WindowSeconds * 1e9)
 	if math.IsNaN(blk.BoundPct) || math.IsInf(blk.BoundPct, 0) || blk.BoundPct < 0 {
-		return w4Block{}, fmt.Sprintf("the bound is %v", blk.BoundPct)
+		return skippedWorkBlock{}, fmt.Sprintf("the bound is %v", blk.BoundPct)
 	}
 	return blk, ""
 }
 
-// noW4 is a zero bound for a replaced instance's result whose bound cannot be
-// computed (carryOnOffReport). It can only lower a bound, so that caller labels
-// a non-favorable result as without the bound and never lets a favorable one
-// count for "within".
-func noW4(rate rateAdjustment) w4Result {
-	return w4Result{Status: w4Computed, Formula: w4Formula, Blocks: []w4Block{}, NTestFirst: rate.NTestFirst, NTestSecond: rate.NTestSecond}
+// noSkippedWork is a zero bound for a replaced instance's result whose bound
+// cannot be computed (carryOnOffReport). It can only lower a bound, so that
+// caller labels a non-favorable result as without the bound and never lets a
+// favorable one count for "within".
+func noSkippedWork(rate rateAdjustment) skippedWorkResult {
+	return skippedWorkResult{Status: skippedWorkStatusComputed, Formula: skippedWorkFormula, Blocks: []skippedWorkBlock{}, NTestFirst: rate.NTestFirst, NTestSecond: rate.NTestSecond}
 }
 
 // setBoundOverHalfWidth records the bound as a multiple of the CPU headline's
 // CI half-width, or null and the reason when that is not a finite number.
 // hasStats says whether the headline has an interval at all.
-func (w *w4Result) setBoundOverHalfWidth(hasStats bool, halfWidth float64) {
+func (w *skippedWorkResult) setBoundOverHalfWidth(hasStats bool, halfWidth float64) {
 	w.BoundOverHalfWidth = nil
 	switch {
-	case w.Status != w4Computed:
+	case w.Status != skippedWorkStatusComputed:
 		w.BoundOverHalfWidthNote = fmt.Sprintf("the bound was not computed (%s)", w.Status)
 	case !hasStats:
 		w.BoundOverHalfWidthNote = "the CPU headline has no confidence interval"

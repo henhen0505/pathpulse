@@ -106,7 +106,7 @@ func TestSummaryChecksHarmRowsAndSkippedWork(t *testing.T) {
 
 	f = newSumFixture(t, false)
 	c := &f.ins[1].V.CPUDelta
-	c.W4BoundPct = ptr(0.25)
+	c.SkippedWorkBoundPct = ptr(0.25)
 	c.AdjustedCIHigh = ptr(*c.CIHigh + *c.RateShortfallAdjustmentPct + 0.25)
 	q := *c.AdjustedCIHigh
 	c.QuotedAdjustedHigh = &q

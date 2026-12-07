@@ -159,7 +159,7 @@ func TestEdgeOverflowIsInTheLostEvents(t *testing.T) {
 	if why != "" {
 		t.Fatal(why)
 	}
-	blk, why := w4BlockBound(rep.Blocks[0], &costs)
+	blk, why := skippedWorkBlockBound(rep.Blocks[0], &costs)
 	if why != "" {
 		t.Fatal(why)
 	}
@@ -167,7 +167,7 @@ func TestEdgeOverflowIsInTheLostEvents(t *testing.T) {
 		t.Errorf("lost %d by kind %v", blk.LostEvents, blk.LostByKind)
 	}
 	delete(g.MetricsPost, "go_edge_cardinality_overflow")
-	if _, why := w4BlockBound(rep.Blocks[0], &costs); !strings.Contains(why, itemEdgeOverflow) {
+	if _, why := skippedWorkBlockBound(rep.Blocks[0], &costs); !strings.Contains(why, itemEdgeOverflow) {
 		t.Errorf("a missing measure: %q", why)
 	}
 }
@@ -224,20 +224,20 @@ func TestGeneratorConnectsAreShownWithTheHookConnects(t *testing.T) {
 
 // consistentSkippedWork is a computed bound of pct in two blocks, one per order
 // group, priced at 5000 ns an event over 30 s windows.
-func consistentSkippedWork(pct float64) *w4Result {
+func consistentSkippedWork(pct float64) *skippedWorkResult {
 	const window, eventNS = 30.0, 5000.0
 	lost := int64(math.Round(pct / 100 * window * 1e9 / eventNS))
-	block := func(i int) w4Block {
+	block := func(i int) skippedWorkBlock {
 		cost := float64(lost) * eventNS
-		return w4Block{
+		return skippedWorkBlock{
 			Block: i, WindowSeconds: window, MissesByProgram: map[string]int64{},
 			LostEvents: lost, LostByKind: map[string]int64{"ring_drops": lost}, LostCostNS: cost,
 			BoundPct: 100 * cost / (window * 1e9),
 		}
 	}
 	b0, b1 := block(0), block(1)
-	return &w4Result{
-		Status: w4Computed, Formula: w4Formula, Blocks: []w4Block{b0, b1}, BoundPct: (b0.BoundPct + b1.BoundPct) / 2,
+	return &skippedWorkResult{
+		Status: skippedWorkStatusComputed, Formula: skippedWorkFormula, Blocks: []skippedWorkBlock{b0, b1}, BoundPct: (b0.BoundPct + b1.BoundPct) / 2,
 		Costs:        &bpfCosts{EventNS: eventNS, ProgramNS: map[string]*float64{}},
 		SumTestFirst: b0.BoundPct, SumTestSecond: b1.BoundPct, NTestFirst: 1, NTestSecond: 1,
 	}
@@ -245,8 +245,8 @@ func consistentSkippedWork(pct float64) *w4Result {
 
 func consistentHeadline(pct float64) headlineResult {
 	return headlineResult{
-		W4BoundPct: ptr(pct), W4: consistentSkippedWork(pct),
-		CrossoverCI: &crossoverCI{W4Pct: pct}, SignFlipCI: &signFlipCI{W4Pct: pct},
+		SkippedWorkBoundPct: ptr(pct), SkippedWork: consistentSkippedWork(pct),
+		CrossoverCI: &crossoverCI{SkippedWorkPct: pct}, SignFlipCI: &signFlipCI{SkippedWorkPct: pct},
 	}
 }
 
@@ -255,12 +255,12 @@ func TestSkippedWorkChecks(t *testing.T) {
 		t.Fatalf("a consistent bound was refused: %v", got)
 	}
 	// Bound 0 with no blocks is the carried form of an uncomputable bound.
-	if got := skippedWorkChecks("v.json", headlineResult{W4BoundPct: ptr(0.0), W4: ptr(noW4(rateAdjustment{}))}); len(got) != 0 {
+	if got := skippedWorkChecks("v.json", headlineResult{SkippedWorkBoundPct: ptr(0.0), SkippedWork: ptr(noSkippedWork(rateAdjustment{}))}); len(got) != 0 {
 		t.Errorf("a zero bound with no blocks was refused: %v", got)
 	}
 	// With programs priced: misses at their recorded costs.
 	priced := consistentHeadline(0)
-	w := priced.W4
+	w := priced.SkippedWork
 	entry := 500.0
 	w.Costs.ProgramNS["connect_entry"] = &entry
 	for i := range w.Blocks {
@@ -271,7 +271,7 @@ func TestSkippedWorkChecks(t *testing.T) {
 	}
 	w.BoundPct = w.Blocks[0].BoundPct
 	w.SumTestFirst, w.SumTestSecond = w.BoundPct, w.BoundPct
-	priced.W4BoundPct, priced.CrossoverCI.W4Pct, priced.SignFlipCI.W4Pct = ptr(w.BoundPct), w.BoundPct, w.BoundPct
+	priced.SkippedWorkBoundPct, priced.CrossoverCI.SkippedWorkPct, priced.SignFlipCI.SkippedWorkPct = ptr(w.BoundPct), w.BoundPct, w.BoundPct
 	if got := skippedWorkChecks("v.json", priced); len(got) != 0 {
 		t.Errorf("priced misses were refused: %v", got)
 	}
@@ -281,22 +281,22 @@ func TestSkippedWorkChecks(t *testing.T) {
 		mut  func(*headlineResult)
 		want string
 	}{
-		{"headline differs from the result", func(c *headlineResult) { c.W4BoundPct = ptr(0.3) }, "is not the result's bound_pct"},
-		{"result is not the block mean", func(c *headlineResult) { c.W4.BoundPct = 0.3; c.W4BoundPct = ptr(0.3) }, "is not the mean"},
-		{"a block's bound is not its terms", func(c *headlineResult) { c.W4.Blocks[0].BoundPct = 0.2 }, "from its terms"},
-		{"lost events are not their parts", func(c *headlineResult) { c.W4.Blocks[1].LostEvents++ }, "is not the sum"},
-		{"lost cost is not events times c_e", func(c *headlineResult) { c.W4.Blocks[0].LostCostNS *= 2 }, "lost_events_cost_ns"},
-		{"miss cost is not misses times c_p", func(c *headlineResult) { c.W4.Blocks[0].MissCostNS = 9 }, "misses_cost_ns"},
-		{"a miss with no recorded cost", func(c *headlineResult) { c.W4.Blocks[0].MissesByProgram["retransmit"] = 4 }, "no recorded cost"},
-		{"no costs", func(c *headlineResult) { c.W4.Costs = nil }, "no costs"},
-		{"no window", func(c *headlineResult) { c.W4.Blocks[0].WindowSeconds = 0 }, "window_seconds"},
-		{"crossover is not the group mean", func(c *headlineResult) { c.CrossoverCI.W4Pct = 0.2 }, "group-weighted mean"},
-		{"sign-flip differs", func(c *headlineResult) { c.SignFlipCI.W4Pct = 0.2 }, "sign-flip"},
-		{"groups hold more blocks than the result", func(c *headlineResult) { c.W4.NTestSecond = 5 }, "order groups"},
+		{"headline differs from the result", func(c *headlineResult) { c.SkippedWorkBoundPct = ptr(0.3) }, "is not the result's bound_pct"},
+		{"result is not the block mean", func(c *headlineResult) { c.SkippedWork.BoundPct = 0.3; c.SkippedWorkBoundPct = ptr(0.3) }, "is not the mean"},
+		{"a block's bound is not its terms", func(c *headlineResult) { c.SkippedWork.Blocks[0].BoundPct = 0.2 }, "from its terms"},
+		{"lost events are not their parts", func(c *headlineResult) { c.SkippedWork.Blocks[1].LostEvents++ }, "is not the sum"},
+		{"lost cost is not events times c_e", func(c *headlineResult) { c.SkippedWork.Blocks[0].LostCostNS *= 2 }, "lost_events_cost_ns"},
+		{"miss cost is not misses times c_p", func(c *headlineResult) { c.SkippedWork.Blocks[0].MissCostNS = 9 }, "misses_cost_ns"},
+		{"a miss with no recorded cost", func(c *headlineResult) { c.SkippedWork.Blocks[0].MissesByProgram["retransmit"] = 4 }, "no recorded cost"},
+		{"no costs", func(c *headlineResult) { c.SkippedWork.Costs = nil }, "no costs"},
+		{"no window", func(c *headlineResult) { c.SkippedWork.Blocks[0].WindowSeconds = 0 }, "window_seconds"},
+		{"crossover is not the group mean", func(c *headlineResult) { c.CrossoverCI.SkippedWorkPct = 0.2 }, "group-weighted mean"},
+		{"sign-flip differs", func(c *headlineResult) { c.SignFlipCI.SkippedWorkPct = 0.2 }, "sign-flip"},
+		{"groups hold more blocks than the result", func(c *headlineResult) { c.SkippedWork.NTestSecond = 5 }, "order groups"},
 		{"no blocks, a bound", func(c *headlineResult) {
-			c.W4.Blocks, c.W4.NTestFirst, c.W4.NTestSecond = nil, 0, 0
+			c.SkippedWork.Blocks, c.SkippedWork.NTestFirst, c.SkippedWork.NTestSecond = nil, 0, 0
 		}, "with no blocks"},
-		{"not computed, a bound", func(c *headlineResult) { c.W4.Status = w4BadCalibration }, "was not computed"},
+		{"not computed, a bound", func(c *headlineResult) { c.SkippedWork.Status = skippedWorkStatusBadCalibration }, "was not computed"},
 	} {
 		h := consistentHeadline(0.25)
 		c.mut(&h)
