@@ -1,4 +1,4 @@
-# PathPulse (working title)
+# PathPulse
 
 > A Linux TCP flight recorder that shows which workload is struggling to reach
 > which remote endpoint, without application instrumentation.
@@ -57,7 +57,7 @@ checkout.service 10.20.0.8:443              150      132     18       53        
 - [SQL benchmark](docs/benchmark-sql.md)
 - [Architecture decisions](docs/adr/)
 
-## Naming note
+## License
 
-PathPulse is a working name. Unrelated products already use it, so the public
-repository should receive a distinct name before launch.
+MIT, see [LICENSE](../LICENSE). The BPF programs under `internal/bpf` are
+dual-licensed MIT/GPL, as their license sections declare.

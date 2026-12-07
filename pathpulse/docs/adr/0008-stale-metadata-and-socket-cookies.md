@@ -5,8 +5,9 @@
 - Amends: ADR 0003 (insertion and stale-entry paragraphs), ADR 0004 (metadata
   value, stats table, `old_state` for inferred outcomes)
 
-The kernel facts cited below are in a separate kernel facts memo,
-referred to as "the kernel facts memo" and cited by section name.
+Kernel facts below are cited by source file, function and kernel version. The
+versions read are the upstream tags v6.6.87, v6.8 and v7.0. The WSL2 6.6.87.2
+tree was byte-compared with v6.6.87 for the files cited here and matched.
 
 ## Context
 
@@ -37,15 +38,22 @@ closed-load blocks; at least 24% of those skips, 680 and 548, were visible as a
 failed insert later). That is an inference from the counters, not an
 observation of the nesting itself.
 
-The mechanism, from the kernel facts memo (R1, "Recursion protection for
-tp_btf"): a `tp_btf` program runs through `__bpf_trace_run`, which skips the run
-and bumps the program's miss counter when that program is already active on the
-CPU. On 6.6 and 6.8 the tracepoint runs with preemption disabled, so only a
-softirq running at `irq_exit` over a process-context run can nest, giving depth
-2. On 7.0 with `CONFIG_PREEMPT_RCU=y` the program is preemptible, so another
-task or softirq on the same CPU can be skipped while one run is parked: more
-misses, and no bound of 2 on the number of skipped runs. The memo marks the
-Ubuntu 7.0 Kconfig values as unconfirmed.
+The mechanism: a `tp_btf` program runs through `__bpf_trace_run`
+(kernel/trace/bpf_trace.c, v6.6.87, v6.8, v7.0), which skips the run and bumps
+the program's miss counter (`bpf_prog_inc_misses_counter`, kernel/bpf/syscall.c)
+when that program is already active on the CPU. On 6.6 and 6.8 the tracepoint
+runs with preemption disabled (`__DO_TRACE` in include/linux/tracepoint.h,
+v6.6.87 and v6.8), so only a softirq running at `irq_exit` over a
+process-context run can nest, giving depth 2. That depth is a structural
+argument from the call sites read, not an exhaustive caller audit. On 7.0
+tracepoints use SRCU-fast instead of preempt-disable (include/linux/tracepoint.h,
+v7.0; commits a46023d5616e and f7d327654b88), and `__bpf_trace_run` calls
+`rcu_read_lock_dont_migrate()`. With `CONFIG_PREEMPT_RCU=y` the program is then
+preemptible, so another task or softirq on the same CPU can be skipped while one
+run is parked: more misses, and no bound of 2 on the number of skipped runs.
+Which Ubuntu 7.0 kernels set `PREEMPT_RCU=y` is inferred from the Kconfig
+default (kernel/rcu/Kconfig, v7.0) and was not confirmed against their actual
+configs.
 
 What a stale entry did before this ADR:
 
@@ -93,13 +101,18 @@ map has a nonzero cookie, and a tracked live socket's `skc_cookie` is nonzero.
 Every other hook reads the cookie with a CO-RE read of
 `__sk_common.skc_cookie`, which generates nothing. A socket that never went
 through fentry reads 0, and a socket struct reused by the slab has its cookie
-zeroed on allocation (kernel facts memo, R2 "Socket cookie lifetime"; the cookie
-comes from a global 64-bit generator that never repeats). `owns()` therefore
+zeroed on allocation (`sk_alloc`, `sk_prot_alloc` and `sk_prot_clear_nulls` in
+net/core/sock.c and include/net/sock.h, v6.6.87, v6.8, v7.0). Cookies come from
+a global 64-bit generator that never repeats (`__sock_gen_cookie` in
+net/core/sock_diag.c and `gen_cookie_next` in include/linux/cookie.h, same
+tags). `owns()` therefore
 treats 0 as a mismatch, not as an unknown to tolerate. This is correct only
 because fentry always generates the cookie. A design that did not generate it at
 connect would have to treat 0 differently. The helper is available to fentry,
-fexit and `tp_btf` and accepts the tracepoint's `const struct sock *` (R3
-"Helper availability"); `pathpulse doctor` checks it end to end.
+fexit and `tp_btf` and accepts the tracepoint's `const struct sock *`
+(`bpf_get_socket_ptr_cookie_proto` in net/core/filter.c, returned by
+`tracing_prog_func_proto` in kernel/trace/bpf_trace.c, v6.6.87, v6.8, v7.0);
+`pathpulse doctor` checks it end to end.
 
 ### Alternatives rejected
 
@@ -115,7 +128,8 @@ fexit and `tp_btf` and accepts the tracepoint's `const struct sock *` (R3
   the option-memory charge and its failure behaviour, and clone behaviour.
 - **`BPF_ANY` on `EEXIST`.** A replace in a preallocated hash is not in place:
   the new element comes from a per-CPU spare and the old one becomes that spare
-  immediately, with no RCU grace period (R5 "Preallocated hash map replace").
+  immediately, with no RCU grace period (`htab_map_update_elem` and
+`alloc_htab_elem`, kernel/bpf/hashtab.c, v6.6.87, v6.8, v7.0).
   It also hides what was replaced and whether the old entry had claimed its
   outcome. The chosen sequence (lookup, `discard()`, `BPF_NOEXIST`) counts each
   step.
@@ -124,10 +138,13 @@ fexit and `tp_btf` and accepts the tracepoint's `const struct sock *` (R3
   could then be reached by the in-function `SYN_SENT -> CLOSE` transition alone,
   so state-change skips (which are not zero-gated) could misclassify the next
   connection. With fentry as the boundary, the leftover case needs a skipped
-  `connect_entry`, which is zero-gated. The kernel facts memo recommends the
-  fexit insert because a skipped fexit leaves nothing to leak; that leak is
-  instead covered here by `fexit_skip_evidence`, the zero gate on
-  `connect_exit` misses, and the dead-entry bound the census supports.
+  `connect_entry`, which is zero-gated. The fexit insert has one advantage: a
+  skipped fexit leaves no early-error entry to leak, because a connect that
+  fails before `SYN_SENT` emits no state event and a later `close()` of a socket
+  already in `TCP_CLOSE` emits none either (`tcp_v4_connect` in
+  net/ipv4/tcp_ipv4.c and `__tcp_close` in net/ipv4/tcp.c, v6.6.87, v6.8,
+  v7.0). That leak is instead covered here by `fexit_skip_evidence`, the zero
+  gate on `connect_exit` misses, and the dead-entry bound the census supports.
 - **A per-call nonce** (a sequence number in task storage and in the entry,
   compared at fexit). It does not close the gap it targets. A skipped fexit
   leaves the task's nonce slot armed, so "fexit skipped on call N, fentry
@@ -140,7 +157,10 @@ fexit and `tp_btf` and accepts the tracepoint's `const struct sock *` (R3
   destroy.** The map syscall API has no compare-and-delete, so a sweeper can
   delete a live entry that replaced the dead one between its check and its
   delete. A non-hook writer also breaks the per-socket serialization the
-  design relies on (R6.8 "What serialization does and does not protect"). A
+  design relies on: hooks for one socket run under `lock_sock` or under
+  `bh_lock_sock` with an ownership check (`lock_sock_nested` in
+  net/core/sock.c, `tcp_v4_rcv` in net/ipv4/tcp_ipv4.c, v6.6.87, v6.8, v7.0),
+  and a userspace map delete takes neither lock. A
   destroy hook is another hot-path hook that recursion protection can skip.
 - **An LRU map or an expiry timer** remain rejected for the reasons in ADR 0003.
 
@@ -170,7 +190,10 @@ All of this is in `internal/bpf/connect.bpf.c`.
 - **Use-after-reuse rule.** Never dereference an element pointer after a delete
   or update of its key, and copy out what is needed first. A deleted element goes
   straight back to the free list of the current CPU, and the next insert on that
-  CPU pops it first (kernel facts memo, R5 and R6.8). On 7.0 with
+  CPU pops it first (`free_htab_elem` in kernel/bpf/hashtab.c;
+  `__pcpu_freelist_push` and `___pcpu_freelist_pop` in
+  kernel/bpf/percpu_freelist.c; v6.6.87 and v7.0). A replace likewise makes the
+  old element that CPU's spare at once (`alloc_htab_elem`). On 7.0 with
   `PREEMPT_RCU=y` a hook can be preempted in the middle of its work, and another
   PathPulse program scheduled on the same CPU, for example the fentry insert for
   a different socket, can pop the freed element and write into it. Recursion
@@ -226,7 +249,8 @@ All of this is in `internal/bpf/connect.bpf.c`.
    and the run lands in `insert_fail_other`. The run ends in exactly one of `metadata_insert_ok` or an
    insert-failure bucket: `insert_fail_e2big` (capacity), `insert_fail_lock`
    (`-EBUSY`, `-EDEADLK` or `-ETIMEDOUT`: the bucket lock was not taken; 7.0 uses
-   a resilient spinlock that can return an error, kernel facts memo R5) or
+   a resilient spinlock that can return an error, `htab_lock_bucket` in
+   kernel/bpf/hashtab.c, v7.0) or
    `insert_fail_other`. `metadata_insert_fail` (index 3) is the total.
    `stale_replaced` is an event on the old entry, not an outcome of this fentry
    run.
@@ -234,12 +258,16 @@ All of this is in `internal/bpf/connect.bpf.c`.
    `ring_reserve_failed`. The started event is emitted whether or not the insert
    worked.
 
-The kernel enters `tcp_v4_connect` only for a socket in `TCP_CLOSE`, under
-`lock_sock` (R4 "`tcp_v4_connect` preconditions"). Any entry already under the
-key is therefore from an earlier life of that pointer, which is why fentry may
-replace it without further checks. The same `struct sock` can enter
-`tcp_v4_connect` again after `connect(AF_UNSPEC)` or a failed connect, with the
-same cookie; that is the same-socket case below.
+Every caller of `tcp_v4_connect` that was read enters it for a socket in
+`TCP_CLOSE`, under `lock_sock` (`__inet_stream_connect` in net/ipv4/af_inet.c,
+v6.6.87, v6.8, v7.0, plus `tcp_v6_connect` for v4-mapped addresses and
+`mptcp_connect`). The caller list covers only the files read. Any entry already
+under the key is therefore from an earlier life of that pointer, which is why
+fentry may replace it without further checks. The same `struct sock` can enter
+`tcp_v4_connect` again after `connect(AF_UNSPEC)` (`tcp_disconnect` in
+net/ipv4/tcp.c) or a failed connect (the `sock_error` path of
+`__inet_stream_connect`), with the same cookie, because disconnect does not
+write the cookie; that is the same-socket case below.
 
 ### fexit (`pathpulse_connect_exit`)
 
@@ -253,7 +281,8 @@ same cookie; that is the same-socket case below.
    - the entry's thread id differs from the current thread;
    - `FEXIT_READY` is already set;
    - `ESTABLISHED_READY` is set (impossible before fexit: the socket is locked,
-     so incoming packets wait in the backlog until `release_sock`; R4);
+     so incoming packets wait in the backlog until `release_sock`;
+     `tcp_v4_rcv` in net/ipv4/tcp_ipv4.c, v6.6.87, v6.8, v7.0);
    - `CLOSE_READY` is set and `ret >= 0` (a close before fexit is legitimate
      only on `tcp_v4_connect`'s own failure path);
    - the destination in `uaddr` differs from the entry's.
@@ -308,13 +337,16 @@ counters are reported per program.
 7. `try_emit_outcome` with the transition's old and new state.
 8. On `CLOSE`, discard if `FEXIT_READY` or `ESTABLISHED_READY` is set. Otherwise
    the close is `tcp_v4_connect`'s own failure path and fexit follows and
-   discards. Close is delete-if-present: a second close finds no entry (6.8 can
-   emit `CLOSE -> CLOSE` from `tcp_abort`; kernel facts memo, R6.4).
+   discards. Close is delete-if-present: a second close finds no entry (upstream
+   v6.8 can emit `CLOSE -> CLOSE` from `tcp_abort` in net/ipv4/tcp.c; v6.6.87
+   and v7.0 guard against closing twice, and so does Ubuntu noble's 6.8.0-90.91;
+   older noble builds were not checked).
 
 ### retransmit (`handle_retransmit`)
 
 The tracepoint has two shapes: `(sk, skb)` before v6.17 and `(sk, skb, err)` from
-v6.17, so the kernel release does not say which one a host has; only its BTF does.
+v6.17 (include/trace/events/tcp.h, `tcp_retransmit_skb`, read at v6.16 and v6.17),
+so the kernel release does not say which one a host has; only its BTF does.
 There are two programs, `pathpulse_retransmit` and `pathpulse_retransmit_v7`.
 `kernelRetransmitVariant` in `source_linux.go` reads the running kernel's BTF
 for `btf_trace_tcp_retransmit_skb` and counts its function-prototype
@@ -418,7 +450,10 @@ an HTTP endpoint, so the request itself makes no tracked TCP connect.
 1. Reads all counters, scans the `connections` map with `BPF_MAP_LOOKUP_BATCH`,
    then reads all counters again. The batch call copies each bucket under that
    bucket's lock, so a key and its value always belong together; a plain
-   per-key lookup does not (kernel facts memo, R6.8). A bucket larger than the
+   per-key lookup does not (`__htab_map_lookup_and_delete_batch` in
+   kernel/bpf/hashtab.c, v6.6.87 and v7.0; a single `BPF_MAP_LOOKUP_ELEM` copies
+   under `rcu_read_lock` only, kernel/bpf/syscall.c, v6.6.87, not re-checked at
+   7.0). A bucket larger than the
    buffer restarts the scan with a bigger one; any other error discards the
    scan. Duplicate keys are dropped inside the agent.
 2. Accepts the snapshot only if every counter is identical before and after the
@@ -436,7 +471,9 @@ an HTTP endpoint, so the request itself makes no tracked TCP connect.
    1 s as (cookie, flags, age) oldest first (capped at 1,000, with the uncapped
    count and a truncation flag), and any stuck entries. It never returns map
    keys, which are kernel addresses. The cookie is the identifier: it equals the
-   `idiag_cookie` an `inet_diag` dump reports (kernel facts memo, R7), so an
+   `idiag_cookie` an `inet_diag` dump reports (`sock_diag_save_cookie` in
+   net/core/sock_diag.c, called from `inet_diag_msg_common_fill` in
+   net/ipv4/inet_diag.c, v6.6.87, v6.8, v7.0), so an
    external tool can tell live from dead entries. The cap of 1,000
    (`CensusMaxOldEntries`) is not calibrated. A host with more than 1,000
    long-lived tracked connections truncates the list, and a dead-entry join
@@ -535,11 +572,16 @@ Other limits:
   calling it stuck. That fails closed, and `entry_recycled_during_read` is
   zero-gated. The path
   that drops an outcome for lack of ring space sets `OUTCOME_DONE` without a
-  re-check. All of this rests on one socket's hooks never overlapping (kernel
-  facts memo, R6 "Per-socket serialization": verified for the call sites read,
-  partial overall; a rare race around a listener turned client, E2, is
-  unresolved and bounded to one misattributed record) and on `entry_recycled_during_read` and
-  `delete_contended` staying 0.
+  re-check. All of this rests on one socket's hooks never overlapping
+  (`lock_sock_nested` in net/core/sock.c and `tcp_v4_rcv` in
+  net/ipv4/tcp_ipv4.c, v6.6.87, v6.8, v7.0: verified for the call sites read,
+  partial overall) and on `entry_recycled_during_read` and `delete_contended`
+  staying 0. One gap is unresolved: `tcp_v4_rcv` handles a `LISTEN` socket
+  without `bh_lock_sock`, so a listener turned client by `connect(AF_UNSPEC)`
+  and `connect()` could in principle get `SYN_SENT` processing in softirq
+  without the lock (`tcp_rcv_state_process` in net/ipv4/tcp_input.c, v6.6.87).
+  No guard was found and the race was not tested. It would cost at most one
+  misattributed record, since the preallocated elements live as long as the map.
 - **TIME_WAIT** never fires a tracepoint; `CLOSE` is the end of an entry's life.
 - **IPv6.** V1 tracks IPv4 only. A v4-mapped connect is counted in
   `connect_v4mapped_skipped` and tracked nowhere; a native IPv6 connect never
