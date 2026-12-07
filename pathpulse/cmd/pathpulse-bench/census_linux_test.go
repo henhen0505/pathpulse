@@ -69,9 +69,12 @@ func socketCookie(t *testing.T, c *net.TCPConn) uint64 {
 }
 
 // TestDumpFullTCPCookiesAgainstKernel checks the real netlink dump (it needs
-// no privilege): a live connection's SO_COOKIE is in the dump, the listener's
-// is too, and after the connection closes its cookie is gone from the dump of
-// FULL sockets even though the socket now sits in TIME_WAIT.
+// no privilege): the SO_COOKIE of both ends of a live connection, the dialer
+// and the accepted socket, is in the dump, and after the connection closes the
+// dialer's cookie is gone from the dump of FULL sockets even though the socket
+// now sits in TIME_WAIT. The listener is not checked: on 7.0 kernels its dump
+// row carries a cookie other than its SO_COOKIE, and the census never joins
+// listeners.
 func TestDumpFullTCPCookiesAgainstKernel(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -105,8 +108,10 @@ func TestDumpFullTCPCookiesAgainstKernel(t *testing.T) {
 	if _, ok := live[cookie]; !ok {
 		t.Errorf("live socket cookie %d not in a dump of %d sockets: idiag_cookie != SO_COOKIE", cookie, len(live))
 	}
-	if _, ok := live[socketCookieOfListener(t, ln)]; !ok {
-		t.Error("listener cookie not in the dump")
+	if c := socketCookie(t, server.(*net.TCPConn)); c == 0 {
+		t.Error("zero accepted-socket cookie")
+	} else if _, ok := live[c]; !ok {
+		t.Errorf("accepted socket cookie %d not in a dump of %d sockets", c, len(live))
 	}
 
 	// Close both ends: the active closer ends in TIME_WAIT, which a full-socket
@@ -129,17 +134,4 @@ func TestDumpFullTCPCookiesAgainstKernel(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-}
-
-func socketCookieOfListener(t *testing.T, ln net.Listener) uint64 {
-	t.Helper()
-	raw, err := ln.(*net.TCPListener).SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cookie uint64
-	if err := raw.Control(func(fd uintptr) { cookie, _ = unix.GetsockoptUint64(int(fd), unix.SOL_SOCKET, unix.SO_COOKIE) }); err != nil {
-		t.Fatal(err)
-	}
-	return cookie
 }
