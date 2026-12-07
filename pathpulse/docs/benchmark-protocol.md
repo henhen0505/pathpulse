@@ -238,7 +238,7 @@ If a criterion fails, no claim run starts. The fix and a repeat pilot are record
 
 ### 5.4 Negative control (optional)
 
-On a pilot instance with the pre-fix agent (`e3525a7`, built as in the "Pre-fix negative control" part of `docs/runbook.md`), run the loss command above at `--rates 1000` with `--loss-tolerance <T>`. It must fail on misattribution, `one_to_one` or `started_outcome_disagree`. A run with subscriber drops counts as not run. If the control is not run, the write-up makes no misattribution claim. PP-3 is not claimed either way.
+On a pilot instance with the pre-fix agent (`76350ba`, built as in the "Pre-fix negative control" part of `docs/runbook.md`), run the loss command above at `--rates 1000` with `--loss-tolerance <T>`. It must fail on misattribution, `one_to_one` or `started_outcome_disagree`. A run with subscriber drops counts as not run. If the control is not run, the write-up makes no misattribution claim. PP-3 is not claimed either way.
 
 ### 5.5 Pilot record
 

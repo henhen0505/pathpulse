@@ -6,12 +6,12 @@ package main
 // claim.
 //
 // It is also the live negative control for the checker. The pre-fix agent
-// (commit e3525a7) lost 680 and 548 outcomes at closed load with 0 counted
+// (commit 76350ba) lost 680 and 548 outcomes at closed load with 0 counted
 // losses, so against it the completeness check must FAIL; a checker that
 // passes there is blind. To run it:
 //
 //	mkdir -p /tmp/pp-prefix
-//	git worktree add ../../pp-prefix e3525a7
+//	git worktree add ../../pp-prefix 76350ba
 //	(cd ../../pp-prefix/pathpulse && CGO_ENABLED=0 go build -trimpath -o /tmp/pp-prefix/pathpulse ./cmd/pathpulse)
 //	sudo /tmp/pp-prefix/pathpulse run --socket /tmp/pp-prefix/pp.sock --http 127.0.0.1:7791 &
 //	sudo ./bin/pathpulse-bench ground-truth --agent-pid "$(pgrep -nx pathpulse)" \

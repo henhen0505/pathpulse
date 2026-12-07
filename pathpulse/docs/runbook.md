@@ -535,13 +535,13 @@ agent and records `not_applicable`. This is recorded only; nothing gates on it
 yet. An arm longer than 24 windows (two minutes at 5 s) loses its first windows
 to the cap and is inputs missing.
 
-**Pre-fix negative control.** The pre-fix agent (`e3525a7`) lost 680 and 548
+**Pre-fix negative control.** The pre-fix agent (`76350ba`) lost 680 and 548
 outcomes at closed load with 0 counted losses, so the completeness check must
 fail against it. Build it and run the diagnostic:
 
 ```sh
 mkdir -p /tmp/pp-prefix
-git worktree add ../../pp-prefix e3525a7
+git worktree add ../../pp-prefix 76350ba
 (cd ../../pp-prefix/pathpulse && CGO_ENABLED=0 go build -trimpath -o /tmp/pp-prefix/pathpulse ./cmd/pathpulse)
 sudo /tmp/pp-prefix/pathpulse run --socket /tmp/pp-prefix/pp.sock --http 127.0.0.1:7791 &
 sudo ./bin/pathpulse-bench ground-truth --agent-pid "$(pgrep -nx pathpulse)" \
