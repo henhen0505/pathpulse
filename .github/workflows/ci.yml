@@ -2,6 +2,7 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -15,14 +16,82 @@ jobs:
   go:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.27.1"
-          cache: true
+          go-version: "1.27.4"
           cache-dependency-path: pathpulse/go.sum
-      - run: go test ./...
-      - run: go test -race -short ./...
+      - name: toolchain matches go.mod
+        run: test "$(go env GOVERSION)" = "$(go mod edit -json | jq -r .Toolchain)"
+      - name: gofmt
+        run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - run: go vet ./...
-      - run: CGO_ENABLED=0 go build -trimpath -o bin/pathpulse ./cmd/pathpulse
+      - run: go vet -tags=integration ./internal/bpf ./internal/agent ./test/integration ./cmd/pathpulse-bench
+      - run: shellcheck deploy/*.sh scripts/*.sh test/*.sh
+      - run: go test ./...
+      # -short skips the slow and timing-sensitive tests, which flake under
+      # -race on a loaded runner; the plain run above still runs them.
+      - run: go test -race -short ./...
+      - run: make build
 
+  govulncheck:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: pathpulse/go.sum
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  # The BPF, network-namespace and daemon suites need root and a kernel with
+  # BTF. GitHub's ubuntu-24.04 runners have both. Test binaries are built
+  # unprivileged; only the binaries run under sudo (docs/DEVELOPMENT.md).
+  privileged:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: pathpulse/go.sum
+      - name: kernel
+        run: |
+          uname -r
+          test -r /sys/kernel/btf/vmlinux
+          sudo modprobe sch_netem
+          sudo grep '^\s*field:' /sys/kernel/tracing/events/tcp/tcp_retransmit_skb/format
+      - name: build test binaries
+        run: |
+          make build build-dial-helper
+          go test -c -tags=integration -o bin/bpf-integ ./internal/bpf
+          go test -c -tags=integration -o bin/agent-integ ./internal/agent
+          go test -c -tags=integration -o bin/pathpulse-integration ./test/integration
+          go test -c -tags=integration -o bin/bench-integ ./cmd/pathpulse-bench
+      # Two tests run locally only. The retransmit variant test checks the
+      # kernel against a table keyed by exact uname -r, and the runner's
+      # kernel release changes with the image (the kernel step above prints
+      # the tracepoint format instead). The churn test gives 2400 closing
+      # connections a fixed 200ms to leave the map, which a runner sometimes
+      # misses.
+      - name: internal/bpf
+        working-directory: pathpulse/internal/bpf
+        run: >-
+          sudo ../../bin/bpf-integ -test.count=1 -test.v
+          -test.skip '^(TestIntegrationAllProgramsLoadedAndRetransmitVariant|TestIntegrationChurnGroundTruth)$'
+      - name: internal/agent
+        working-directory: pathpulse/internal/agent
+        run: sudo ../../bin/agent-integ -test.count=1 -test.v
+      - name: test/integration
+        working-directory: pathpulse/bin
+        run: sudo ./pathpulse-integration -test.count=1 -test.v
+      # The two ground-truth tests read the daemon's live stream on a single
+      # decoding goroutine, which falls behind the subscriber buffer on a
+      # 4-vCPU runner (subscriber_drops_nonzero). They run locally until the
+      # bench reader is fixed.
+      - name: pathpulse-bench end-to-end
+        working-directory: pathpulse/cmd/pathpulse-bench
+        run: >-
+          sudo env PATHPULSE_BIN="$PWD/../../bin/pathpulse" ../../bin/bench-integ -test.count=1 -test.v
+          -test.skip '^(TestGroundTruthE2ERealDaemon|TestGroundTruthE2ETimedOutDial)$'
