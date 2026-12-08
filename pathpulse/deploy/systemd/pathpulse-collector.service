@@ -5,36 +5,53 @@ Documentation=https://github.com/henhen0505/pathpulse
 
 [Service]
 Type=exec
+# /etc/pathpulse-collector/env (root:pathpulse-collector, mode 0640, never
+# committed) holds PATHPULSE_COLLECTOR_DSN and, optionally, extra serve flags:
+#   PATHPULSE_COLLECTOR_ARGS=--listen 0.0.0.0:8443 --demo-agent-id UUID
+EnvironmentFile=/etc/pathpulse-collector/env
 ExecStart=/usr/local/bin/pathpulse-collector serve \
     --tls-cert /etc/pathpulse-collector/tls/cert.pem \
-    --tls-key  /etc/pathpulse-collector/tls/key.pem
+    --tls-key  /etc/pathpulse-collector/tls/key.pem \
+    $PATHPULSE_COLLECTOR_ARGS
 Restart=on-failure
 RestartSec=5
 
 User=pathpulse-collector
 Group=pathpulse-collector
 
-# DSN lives in an EnvironmentFile (root:pathpulse-collector 0640, never committed).
-EnvironmentFile=/etc/pathpulse-collector/env
-
-# No special capabilities needed -- this is a plain network service.
+# A plain network service: no capabilities at all.
 CapabilityBoundingSet=
 NoNewPrivileges=yes
+UMask=0077
 
 ProtectSystem=strict
-ReadWritePaths=/run/pathpulse-collector
-RuntimeDirectory=pathpulse-collector
-RuntimeDirectoryMode=0755
-
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+# AF_UNIX covers a Postgres connection over its local socket.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-RestrictRealtime=yes
-RestrictNamespaces=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+# Bounds memory under a flood of 4 MB request bodies; Postgres shares the
+# host, so measure before raising it.
+MemoryMax=256M
 
 # main.go shutdownTimeout = 15s; give it a few seconds of margin.
 TimeoutStopSec=20
