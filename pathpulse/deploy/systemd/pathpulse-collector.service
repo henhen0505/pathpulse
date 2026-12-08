@@ -49,7 +49,7 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
 SystemCallErrorNumber=EPERM
 
-# Bounds memory under a flood of 4 MB request bodies; Postgres shares the
+# Bounds memory under a flood of 4 MB request bodies; Postgres may share the
 # host, so measure before raising it.
 MemoryMax=256M
 
