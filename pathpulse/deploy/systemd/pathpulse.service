@@ -19,13 +19,13 @@ RestartSec=5
 User=pathpulse
 Group=pathpulse
 
-# fentry/fexit and tp_btf programs need exactly these two (Linux 5.8+).
+# fentry/fexit and tp_btf programs need exactly these two on Linux 5.11+.
 AmbientCapabilities=CAP_BPF CAP_PERFMON
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON
 NoNewPrivileges=yes
 
-# The live/top socket goes in /run/pathpulse. With UMask=0077 only root and
-# the pathpulse user can connect to it.
+# The live/top socket goes in /run/pathpulse; only root and the pathpulse
+# user can connect to it.
 RuntimeDirectory=pathpulse
 RuntimeDirectoryMode=0750
 UMask=0077
