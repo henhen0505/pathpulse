@@ -95,3 +95,18 @@ jobs:
         run: >-
           sudo env PATHPULSE_BIN="$PWD/../../bin/pathpulse" ../../bin/bench-integ -test.count=1 -test.v
           -test.skip '^(TestGroundTruthE2ERealDaemon|TestGroundTruthE2ETimedOutDial)$'
+      # The install kit's fault lab against the daemon built above, with a
+      # 10s fault, checked for the diagnosis the kit tells users to expect.
+      - name: fault lab
+        shell: bash
+        run: |
+          log=$RUNNER_TEMP/pathpulse-daemon.log
+          sudo bin/pathpulse run >"$log" 2>&1 &
+          trap 'status=$?; sudo pkill -x pathpulse || true; [ "$status" -eq 0 ] || cat "$log"' EXIT
+          for _ in $(seq 50); do
+            sudo bin/pathpulse top >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          sudo bin/pathpulse top >/dev/null
+          sudo env PATH="$PWD/bin:$PATH" scripts/fault-lab.sh --seconds 10 | tee "$RUNNER_TEMP/fault-lab.txt"
+          test/fault-lab-check.sh "$RUNNER_TEMP/fault-lab.txt"

@@ -154,7 +154,9 @@ show_top() {
     if command -v pathpulse >/dev/null 2>&1 && [ -S "$SOCKET" ]; then
         wait_for_window_end
     fi
-    if command -v pathpulse >/dev/null 2>&1 && pathpulse top --limit 5; then
+    # Room for the host's own traffic: its rows with failures or retransmits
+    # rank above checkout's healthy ones.
+    if command -v pathpulse >/dev/null 2>&1 && pathpulse top --limit 10; then
         :
     else
         echo "(pathpulse top is not available: is the agent running? systemctl status pathpulse)"

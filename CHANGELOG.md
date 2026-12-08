@@ -4,6 +4,16 @@ All notable changes to PathPulse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Release and testing
+- CI runs the fault lab against the agent it builds and fails unless `top`
+  shows the expected diagnosis: retransmits on payments during the fault
+  only, inventory clean throughout (`test/fault-lab-check.sh`).
+- The fault lab's snapshots show up to 10 rows instead of 5, leaving room for
+  the host's own failing or retransmitting connections, which rank above
+  `checkout`'s healthy rows.
+
 ## [0.9.0-rc1]
 
 First tagged release: a candidate for V1. It contains the local agent, the
