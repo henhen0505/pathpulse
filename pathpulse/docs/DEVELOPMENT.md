@@ -6,7 +6,7 @@ PathPulse running under WSL observes Linux processes inside WSL, not Windows.
 
 ## Pinned toolchain
 
-- Go 1.27.1 (the module remains compatible with the Go 1.25 minimum required
+- Go 1.27.4 (the module remains compatible with the Go 1.25 minimum required
   by `cilium/ebpf`)
 - `github.com/cilium/ebpf` and `bpf2go` v0.22.0
 - Clang/LLVM 18
