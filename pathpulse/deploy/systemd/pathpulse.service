@@ -5,31 +5,56 @@ Documentation=https://github.com/henhen0505/pathpulse
 
 [Service]
 Type=exec
-ExecStart=/usr/local/bin/pathpulse run
+# Collector output is optional. To enable it, put these two lines in
+# /etc/pathpulse/env (root:root, mode 0600):
+#   PATHPULSE_RUN_ARGS=--collector-url https://HOST/api/v1/ingest --agent-id UUID
+#   PATHPULSE_COLLECTOR_TOKEN=<token from create-agent>
+# Never put the token in ExecStart or an Environment= line: the command line
+# and this unit file are readable by every local user.
+EnvironmentFile=-/etc/pathpulse/env
+ExecStart=/usr/local/bin/pathpulse run $PATHPULSE_RUN_ARGS
 Restart=on-failure
 RestartSec=5
 
 User=pathpulse
 Group=pathpulse
 
+# fentry/fexit and tp_btf programs need exactly these two (Linux 5.8+).
 AmbientCapabilities=CAP_BPF CAP_PERFMON
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON
 NoNewPrivileges=yes
 
-ProtectSystem=strict
-ReadWritePaths=/run/pathpulse
+# The live/top socket goes in /run/pathpulse. With UMask=0077 only root and
+# the pathpulse user can connect to it.
 RuntimeDirectory=pathpulse
-RuntimeDirectoryMode=0755
+RuntimeDirectoryMode=0750
+UMask=0077
 
+ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# No ProtectProc=invisible or ProcSubset=pid: enrichment reads other
+# processes' /proc entries and /metrics reads /proc/sys/kernel.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-RestrictRealtime=yes
-RestrictNamespaces=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service bpf
+SystemCallErrorNumber=EPERM
+
+# BPF map memory is charged to this cgroup, so the limit covers it too.
+MemoryMax=512M
 
 [Install]
 WantedBy=multi-user.target
