@@ -1,0 +1,176 @@
+name: release
+
+# A v* tag builds and publishes a release. Pull requests that touch the
+# release path run the same build for the newest version in CHANGELOG.md and
+# keep the result as a workflow artifact, without publishing anything.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - CHANGELOG.md
+      - pathpulse/deploy/**
+      - pathpulse/scripts/**
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: pathpulse
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: pathpulse/go.sum
+      - name: toolchain matches go.mod
+        run: test "$(go env GOVERSION)" = "$(go mod edit -json | jq -r .Toolchain)"
+
+      - name: version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version=$GITHUB_REF_NAME
+          else
+            version=v$(sed -n 's/^## \[\([0-9][^]]*\)\].*/\1/p' ../CHANGELOG.md | head -n 1)
+          fi
+          if ! echo "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "not a release version: '$version'" >&2
+            exit 1
+          fi
+          v=${version#v}
+          {
+            echo "version=$version"
+            echo "agent=pathpulse_${v}_linux_amd64"
+            echo "collector=pathpulse-collector_${v}_linux_amd64"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "VERSION=$version"
+            echo "AGENT=pathpulse_${v}_linux_amd64"
+            echo "COLLECTOR=pathpulse-collector_${v}_linux_amd64"
+          } >> "$GITHUB_ENV"
+
+      - name: release notes
+        run: |
+          mkdir -p dist
+          awk -v want="## [${VERSION#v}]" '
+            /^## \[/ { if (found) exit; found = index($0, want) == 1; next }
+            found
+          ' ../CHANGELOG.md > dist/notes.md
+          if ! grep -q '[^[:space:]]' dist/notes.md; then
+            echo "CHANGELOG.md has no section for ${VERSION#v}" >&2
+            exit 1
+          fi
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$VERSION"
+          cat >> dist/notes.md <<EOF
+
+          ### Install the agent (Ubuntu 24.04, x86-64)
+
+          \`\`\`sh
+          curl -fsSLO $base/$AGENT.tar.gz
+          curl -fsSLO $base/SHA256SUMS
+          sha256sum --check --ignore-missing SHA256SUMS
+          tar -xzf $AGENT.tar.gz
+          cd $AGENT
+          sudo ./deploy/install.sh
+          sudo systemctl start pathpulse
+          sudo pathpulse doctor
+          sudo ./scripts/fault-lab.sh
+          \`\`\`
+          EOF
+
+      - name: build
+        run: |
+          for cmd in pathpulse pathpulse-collector; do
+            CGO_ENABLED=0 go build -trimpath -buildvcs=true \
+              -ldflags "-X main.Version=$VERSION" -o "dist/bin/$cmd" "./cmd/$cmd"
+          done
+          dist/bin/pathpulse version | grep -F "pathpulse $VERSION "
+          for b in dist/bin/*; do
+            file "$b" | grep -q 'statically linked' || { file "$b"; exit 1; }
+            info=$(go version -m "$b")
+            echo "$info" | grep -q "vcs.revision=$GITHUB_SHA" || { echo "$info"; exit 1; }
+            echo "$info" | grep -q "vcs.modified=false" || { echo "$info"; exit 1; }
+          done
+
+      - name: package
+        run: |
+          a=dist/pkg/$AGENT
+          c=dist/pkg/$COLLECTOR
+          install -D -m 0755 dist/bin/pathpulse "$a/bin/pathpulse"
+          install -D -m 0755 deploy/install.sh "$a/deploy/install.sh"
+          install -D -m 0644 deploy/systemd/pathpulse.service "$a/deploy/systemd/pathpulse.service"
+          install -D -m 0755 scripts/fault-lab.sh "$a/scripts/fault-lab.sh"
+          install -D -m 0755 dist/bin/pathpulse-collector "$c/bin/pathpulse-collector"
+          install -D -m 0755 deploy/install-collector.sh "$c/deploy/install-collector.sh"
+          install -D -m 0644 deploy/systemd/pathpulse-collector.service "$c/deploy/systemd/pathpulse-collector.service"
+          install -D -m 0644 deploy/postgres/roles.sql "$c/deploy/postgres/roles.sql"
+          for d in "$a" "$c"; do
+            install -m 0644 ../LICENSE ../CHANGELOG.md "$d/"
+          done
+          mkdir -p dist/release
+          epoch=$(git log -1 --format=%ct)
+          for name in "$AGENT" "$COLLECTOR"; do
+            tar -C dist/pkg --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+              -cf - "$name" | gzip -n > "dist/release/$name.tar.gz"
+          done
+
+      - name: SBOM (agent)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: pathpulse/dist/pkg/${{ steps.version.outputs.agent }}
+          format: spdx-json
+          output-file: pathpulse/dist/release/${{ steps.version.outputs.agent }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: SBOM (collector)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: pathpulse/dist/pkg/${{ steps.version.outputs.collector }}
+          format: spdx-json
+          output-file: pathpulse/dist/release/${{ steps.version.outputs.collector }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: checksums
+        working-directory: pathpulse/dist/release
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: |
+            pathpulse/dist/release/
+            pathpulse/dist/notes.md
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+      - name: create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          prerelease=
+          case $VERSION in *-*) prerelease=--prerelease ;; esac
+          gh release create "$VERSION" dist/release/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "PathPulse $VERSION" --notes-file dist/notes.md $prerelease
