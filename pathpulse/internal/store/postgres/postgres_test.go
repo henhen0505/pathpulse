@@ -469,6 +469,48 @@ func TestAgentByTokenHash(t *testing.T) {
 	}
 }
 
+func TestRotateToken(t *testing.T) {
+	t.Parallel()
+	s := newStore(t, true)
+	ctx := context.Background()
+	id, oldHash := newAgent(t, s)
+	otherID, otherHash := newAgent(t, s)
+
+	newHash := sha256.Sum256([]byte("rotated-" + randHex(t, 16)))
+	if err := s.RotateToken(ctx, id, newHash[:]); err != nil {
+		t.Fatalf("RotateToken: %v", err)
+	}
+	if _, ok, err := s.AgentByTokenHash(ctx, oldHash); err != nil || ok {
+		t.Fatalf("old hash after rotate: ok=%v err=%v, want no match", ok, err)
+	}
+	if got, ok, err := s.AgentByTokenHash(ctx, newHash[:]); err != nil || !ok || got != id {
+		t.Fatalf("new hash: id=%q ok=%v err=%v, want %q", got, ok, err, id)
+	}
+	if got, ok, err := s.AgentByTokenHash(ctx, otherHash); err != nil || !ok || got != otherID {
+		t.Fatalf("other agent's token changed: id=%q ok=%v err=%v", got, ok, err)
+	}
+
+	if err := s.RotateToken(ctx, newRun(t), newHash[:]); !errors.Is(err, store.ErrUnknownAgent) {
+		t.Fatalf("unknown id: err = %v, want ErrUnknownAgent", err)
+	}
+	if err := s.RotateToken(ctx, "not-a-uuid", newHash[:]); err == nil || errors.Is(err, store.ErrUnknownAgent) {
+		t.Fatalf("malformed id: err = %v", err)
+	}
+	if err := s.RotateToken(ctx, id, nil); err == nil {
+		t.Fatal("empty hash accepted")
+	}
+	// UNIQUE(token_hash) still holds: taking another agent's hash fails and
+	// changes nothing.
+	err := s.RotateToken(ctx, id, otherHash)
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+		t.Fatalf("hash of another agent: err = %v, want unique_violation", err)
+	}
+	if got, ok, _ := s.AgentByTokenHash(ctx, newHash[:]); !ok || got != id {
+		t.Fatalf("failed rotate changed the token: id=%q ok=%v", got, ok)
+	}
+}
+
 func TestQueryEdgeSummaries(t *testing.T) {
 	t.Parallel()
 	s := newStore(t, true)

@@ -3,6 +3,8 @@
 //
 //	pathpulse-collector serve --tls-cert C --tls-key K [--listen ADDR]
 //	pathpulse-collector create-agent --label NAME
+//	pathpulse-collector rotate-token --agent-id ID
+//	pathpulse-collector list-agents
 //
 // The database DSN comes only from the PATHPULSE_COLLECTOR_DSN environment
 // variable (it holds a password, so it is never a flag).
@@ -21,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"pathpulse/internal/batch"
@@ -62,6 +65,10 @@ func run(args []string) int {
 		return cmdServe(args[1:])
 	case "create-agent":
 		return cmdCreateAgent(args[1:])
+	case "rotate-token":
+		return cmdRotateToken(args[1:])
+	case "list-agents":
+		return cmdListAgents(args[1:])
 	case "-h", "--help", "help":
 		usage()
 		return 0
@@ -73,9 +80,11 @@ func run(args []string) int {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: pathpulse-collector <serve|create-agent> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: pathpulse-collector <serve|create-agent|rotate-token|list-agents> [flags]")
 	fmt.Fprintln(os.Stderr, "  serve         --tls-cert F --tls-key F [--listen ADDR] [--retention D] [--retention-interval D] [--demo-agent-id ID]")
 	fmt.Fprintln(os.Stderr, "  create-agent  --label NAME")
+	fmt.Fprintln(os.Stderr, "  rotate-token  --agent-id ID   (the old token stops working at once)")
+	fmt.Fprintln(os.Stderr, "  list-agents")
 	fmt.Fprintln(os.Stderr, "database DSN: environment variable "+dsnEnv)
 }
 
@@ -261,5 +270,85 @@ func cmdCreateAgent(args []string) int {
 	fmt.Fprintln(os.Stderr, "WARNING: the token below is shown once and cannot be recovered; only its hash is stored.")
 	fmt.Printf("agent_id: %s\n", id)
 	fmt.Printf("token:    %s\n", token)
+	return 0
+}
+
+// cmdRotateToken gives an agent a new token; the old one stops working at
+// once. Revoking a token is rotating it and never using the new one.
+func cmdRotateToken(args []string) int {
+	fs := flag.NewFlagSet("rotate-token", flag.ContinueOnError)
+	agentID := fs.String("agent-id", "", "id of the agent whose token is replaced (required)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "rotate-token: unexpected arguments")
+		return 2
+	}
+	if !batch.IsUUID(*agentID) {
+		fmt.Fprintln(os.Stderr, "rotate-token: --agent-id must be an agent UUID (see list-agents)")
+		return 2
+	}
+
+	token, err := collector.NewToken()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rotate-token:", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
+	st, err := openStore(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rotate-token:", err)
+		return 1
+	}
+	defer st.Close()
+	err = st.RotateToken(ctx, *agentID, collector.HashToken(token))
+	if errors.Is(err, store.ErrUnknownAgent) {
+		fmt.Fprintln(os.Stderr, "rotate-token: no agent with that id")
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "rotate-token:", err)
+		return 1
+	}
+
+	fmt.Fprintln(os.Stderr, "WARNING: the old token no longer works. The token below is shown once and cannot be recovered.")
+	fmt.Printf("agent_id: %s\n", *agentID)
+	fmt.Printf("token:    %s\n", token)
+	return 0
+}
+
+func cmdListAgents(args []string) int {
+	fs := flag.NewFlagSet("list-agents", flag.ContinueOnError)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "list-agents: unexpected arguments")
+		return 2
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), startupTimeout)
+	defer cancel()
+	st, err := openStore(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "list-agents:", err)
+		return 1
+	}
+	defer st.Close()
+	agents, err := st.ListAgents(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "list-agents:", err)
+		return 1
+	}
+	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "AGENT_ID\tLAST_SEEN\tLABEL")
+	for _, a := range agents {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", a.ID, a.LastSeen.UTC().Format(time.RFC3339), a.Label)
+	}
+	if err := tw.Flush(); err != nil {
+		fmt.Fprintln(os.Stderr, "list-agents:", err)
+		return 1
+	}
 	return 0
 }
