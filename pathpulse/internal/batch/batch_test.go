@@ -2,8 +2,12 @@ package batch
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -284,6 +288,10 @@ func TestValidate(t *testing.T) {
 		{"sequence 0", func(b *Batch) { b.Sequence = 0 }},
 		{"sequence negative", func(b *Batch) { b.Sequence = -3 }},
 		{"end before start", func(b *Batch) { b.WindowEndUTCNS = b.WindowStartUTCNS - 1 }},
+		{"end an hour from now", func(b *Batch) {
+			b.WindowEndUTCNS = time.Now().Add(time.Hour).UnixNano()
+			b.WindowStartUTCNS = b.WindowEndUTCNS - 5e9
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -304,6 +312,161 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+func TestValidateLimits(t *testing.T) {
+	end := sampleBatch().WindowEndUTCNS
+	now := time.Unix(0, end) // received the moment the window closed
+
+	edges := func(n int) []BatchEdge {
+		e := make([]BatchEdge, n)
+		for i := range e {
+			e[i] = sampleBatch().Edges[0]
+		}
+		return e
+	}
+	counters := func(n, nameLen int) AgentCounters {
+		c := make(AgentCounters, n)
+		for i := 0; i < n; i++ {
+			name := fmt.Sprintf("c%d_", i)
+			c[name+strings.Repeat("x", nameLen-len(name))] = 1
+		}
+		return c
+	}
+	cases := []struct {
+		name string
+		mut  func(*Batch)
+		ok   bool
+	}{
+		{"command at limit", func(b *Batch) { b.Edges[0].Command = strings.Repeat("c", maxCommandBytes) }, true},
+		{"command over limit", func(b *Batch) { b.Edges[0].Command = strings.Repeat("c", maxCommandBytes+1) }, false},
+		{"command limit counts bytes", func(b *Batch) { b.Edges[0].Command = strings.Repeat("�", maxCommandBytes/3+1) }, false},
+		{"edges at limit", func(b *Batch) { b.Edges = edges(maxEdges) }, true},
+		{"edges over limit", func(b *Batch) { b.Edges = edges(maxEdges + 1) }, false},
+		{"counters at limit", func(b *Batch) { b.AgentCounters = counters(maxCounters, 10) }, true},
+		{"counters over limit", func(b *Batch) { b.AgentCounters = counters(maxCounters+1, 10) }, false},
+		{"counter name at limit", func(b *Batch) { b.AgentCounters = counters(1, maxCounterKeyBytes) }, true},
+		{"counter name over limit", func(b *Batch) { b.AgentCounters = counters(1, maxCounterKeyBytes+1) }, false},
+		{"window at limit", func(b *Batch) { b.WindowStartUTCNS = end - int64(maxWindow) }, true},
+		{"window over limit", func(b *Batch) { b.WindowStartUTCNS = end - int64(maxWindow) - 1 }, false},
+		{"window spans the int64 range", func(b *Batch) {
+			b.WindowStartUTCNS, b.WindowEndUTCNS = math.MinInt64, math.MaxInt64
+		}, false},
+		{"end at the skew limit", func(b *Batch) {
+			b.WindowEndUTCNS = end + int64(maxAhead)
+			b.WindowStartUTCNS = b.WindowEndUTCNS - 5e9
+		}, true},
+		{"end past the skew limit", func(b *Batch) {
+			b.WindowEndUTCNS = end + int64(maxAhead) + 1
+			b.WindowStartUTCNS = b.WindowEndUTCNS - 5e9
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := sampleBatch()
+			tc.mut(&b)
+			err := b.validateAt(now)
+			if tc.ok && err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("expected rejection")
+			}
+		})
+	}
+}
+
+// Apart from the edge limit, Batch.UnmarshalJSON decodes exactly as
+// encoding/json does on the same fields, and an input with one type error
+// fails with the same error type and field path. (With several, the one
+// reported can differ; the handler answers 422 either way.)
+func TestUnmarshalMatchesEncodingJSON(t *testing.T) {
+	type plain Batch
+	good, err := json.Marshal(sampleBatch())
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := map[string]string{
+		"sample":              string(good),
+		"edges null":          `{"sequence":1,"edges":null}`,
+		"edges empty":         `{"sequence":1,"edges":[]}`,
+		"no edges key":        `{"sequence":1}`,
+		"edges with spaces":   `{"edges" : [ {"command":"a"} , {} ] }`,
+		"edges a number":      `{"edges":5}`,
+		"edges an object":     `{"edges":{"command":"a"}}`,
+		"edge a number":       `{"edges":[1]}`,
+		"second edge bad":     `{"edges":[{},{"tgid":"x"}]}`,
+		"port overflows":      strings.Replace(string(good), `"destination_port":443`, `"destination_port":70000`, 1),
+		"sequence a string":   `{"sequence":"x","edges":[]}`,
+		"unknown fields":      `{"sequence":1,"extra":true,"edges":[{"command":"a","extra":1}]}`,
+		"key case":            `{"Sequence":2,"EDGES":[{"Command":"a"}]}`,
+		"duplicate edges key": `{"edges":[{"command":"a"}],"edges":[{"command":"b"},{"command":"c"}]}`,
+		"not an object":       `[]`,
+	}
+	for name, in := range inputs {
+		t.Run(name, func(t *testing.T) {
+			var want plain
+			wantErr := json.Unmarshal([]byte(in), &want)
+			var got Batch
+			gotErr := json.Unmarshal([]byte(in), &got)
+			if (gotErr == nil) != (wantErr == nil) {
+				t.Fatalf("err = %v, want %v", gotErr, wantErr)
+			}
+			if wantErr != nil {
+				var we, ge *json.UnmarshalTypeError
+				if errors.As(wantErr, &we) != errors.As(gotErr, &ge) {
+					t.Fatalf("err = %#v, want %#v", gotErr, wantErr)
+				}
+				if we != nil && ge.Field != we.Field {
+					t.Fatalf("type error field = %q, want %q", ge.Field, we.Field)
+				}
+				return
+			}
+			if !reflect.DeepEqual(got, Batch(want)) {
+				t.Fatalf("got %+v\nwant %+v", got, Batch(want))
+			}
+		})
+	}
+}
+
+// A body of empty edges must not grow into one struct per "{}" before
+// Validate can count them.
+func TestUnmarshalStopsAtEdgeLimit(t *testing.T) {
+	for _, n := range []int{maxEdges, maxEdges + 1, 1_000_000} {
+		b := sampleBatch()
+		b.Edges = nil
+		head, err := json.Marshal(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := strings.Replace(string(head), `"edges":null`,
+			`"edges":[`+strings.TrimSuffix(strings.Repeat("{},", n), ",")+`]`, 1)
+
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		var got Batch
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatalf("n=%d: %v", n, err)
+		}
+		runtime.ReadMemStats(&after)
+
+		want := min(n, maxEdges+1)
+		if len(got.Edges) != want {
+			t.Fatalf("n=%d: decoded %d edges, want %d", n, len(got.Edges), want)
+		}
+		err = got.validateAt(time.Unix(0, got.WindowEndUTCNS))
+		if n <= maxEdges && err != nil {
+			t.Fatalf("n=%d: rejected: %v", n, err)
+		}
+		if n > maxEdges && (err == nil || !strings.Contains(err.Error(), "edges")) {
+			t.Fatalf("n=%d: err = %v, want the edge limit", n, err)
+		}
+		// Without the stop, n=1e6 allocates several hundred MB.
+		if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 64<<20 {
+			t.Fatalf("n=%d: decoding allocated %d MB", n, alloc>>20)
+		}
+	}
+}
+
 var v4Re = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 func TestNewRunID(t *testing.T) {
@@ -316,8 +479,8 @@ func TestNewRunID(t *testing.T) {
 		if !v4Re.MatchString(id) {
 			t.Fatalf("not a v4 UUID (version/variant bits): %q", id)
 		}
-		if !isUUID(id) {
-			t.Fatalf("isUUID rejects generated id %q", id)
+		if !IsUUID(id) {
+			t.Fatalf("IsUUID rejects generated id %q", id)
 		}
 		if seen[id] {
 			t.Fatalf("duplicate run_id %q", id)
