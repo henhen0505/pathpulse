@@ -85,6 +85,27 @@ func (s *Store) CreateAgent(ctx context.Context, id string, tokenHash []byte, la
 	return nil
 }
 
+// RotateToken replaces agent id's token hash. The old token stops working
+// at once, since every request looks its token up. An id with no agent
+// returns store.ErrUnknownAgent.
+func (s *Store) RotateToken(ctx context.Context, id string, tokenHash []byte) error {
+	if len(tokenHash) == 0 {
+		return errors.New("postgres: empty token hash")
+	}
+	var agent pgtype.UUID
+	if err := agent.Scan(id); err != nil {
+		return errors.New("postgres: agent id is not a UUID")
+	}
+	tag, err := s.pool.Exec(ctx, "UPDATE agents SET token_hash = $1 WHERE id = $2", tokenHash, agent)
+	if err != nil {
+		return fmt.Errorf("postgres: rotating token: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return fmt.Errorf("%w: %s", store.ErrUnknownAgent, id)
+	}
+	return nil
+}
+
 // edgeRow is one edge converted to the column types, in CopyFrom order.
 type edgeRow struct {
 	cgroupID    int64

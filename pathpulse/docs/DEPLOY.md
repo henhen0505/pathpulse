@@ -72,6 +72,45 @@ make install-collector   # builds, installs binary + systemd unit
 # Then follow the printed post-install checklist.
 ```
 
+## Replacing an agent token
+
+Replace a token when it may have leaked, or to cut an agent off. The
+collector looks the token up on every request, so once the command returns
+every new request with the old token gets 401. A request that was already
+authenticated can still finish (within about 40 seconds).
+
+```sh
+# Find the agent's id.
+sudo sh -c 'set -a; . /etc/pathpulse-collector/env; exec pathpulse-collector list-agents'
+# Issue a new token. The old one is rejected from now on.
+sudo sh -c 'set -a; . /etc/pathpulse-collector/env; exec pathpulse-collector rotate-token --agent-id <agent_id>'
+```
+
+The new token is printed once. On the agent host, put it in
+`/etc/pathpulse/env` as `PATHPULSE_COLLECTOR_TOKEN=...` (root:root, mode
+0600) and run `sudo systemctl restart pathpulse`. Until the agent restarts,
+the collector answers its batches with 401 and the agent drops them
+(counted in `go_batches_failed`), so do both steps together.
+
+To revoke an agent's access, rotate its token, discard the printed one,
+and stop that agent.
+
+## Batch limits
+
+The collector rejects a batch with 422 (the agent drops it and counts it in
+`go_batches_failed`) when:
+
+- it has more than 10,000 edges, a `command` over 64 bytes, more than 256
+  counters, or a counter name over 64 bytes;
+- its window is longer than 1 hour, or ends more than 10 minutes after the
+  collector's current time.
+
+The agent's own batches stay far below the size limits. Keep the agent
+host's clock in sync (NTP or systemd-timesyncd), and keep the agent's
+`--window` (default 5s) at 10 minutes or less: with a longer window, the
+last batch, flushed at shutdown with its end still in the future, is
+rejected.
+
 ## Retention
 
 The collector runs a background goroutine that deletes batches older than
