@@ -3,7 +3,9 @@
 package batch
 
 import (
+	"bytes"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -14,6 +16,23 @@ import (
 
 // SchemaVersion is the current batch wire schema version.
 const SchemaVersion = 1
+
+// Limits on one batch, so that a leaked token cannot make the collector
+// store rows the dashboard then has to load. The agent stays well inside
+// them: a command is the kernel's 16-byte comm (at most 48 bytes even if
+// every byte were replaced as invalid UTF-8), a window holds at most
+// aggregate.DefaultMaxEdges edges, and the agent reports under 100 counters
+// with names under 50 bytes.
+const (
+	maxCommandBytes    = 64
+	maxEdges           = aggregate.DefaultMaxEdges
+	maxCounters        = 256
+	maxCounterKeyBytes = 64
+	maxWindow          = time.Hour
+	// maxAhead is how far window_end may lie past the receive time, for
+	// clock skew between the agent host and the collector.
+	maxAhead = 10 * time.Minute
+)
 
 // AgentCounters carries the agent's cumulative counters (all go_* and bpf_*
 // names from /metrics) since daemon start (per run_id), not deltas. It is a
@@ -152,17 +171,88 @@ func sortEdges(e []BatchEdge) {
 	})
 }
 
-// Validate enforces only what ADR 0006 states: a known schema_version,
-// UUID-formatted agent_id and run_id, sequence >= 1 (sequences start at 1),
-// and window end not before window start.
-func (b *Batch) Validate() error {
+// UnmarshalJSON decodes b as encoding/json would, except that it stops
+// decoding edges once it has maxEdges+1 of them, which Validate then
+// rejects. Without the stop, a 4 MB body of empty edges ("{}," each) decodes
+// into 1.4 million edges and several hundred MB of heap before Validate can
+// count them.
+func (b *Batch) UnmarshalJSON(data []byte) error {
+	type fields Batch // Batch's fields without this method
+	aux := struct {
+		*fields
+		Edges json.RawMessage `json:"edges"`
+	}{fields: (*fields)(b)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Edges == nil {
+		return nil // no "edges" key: leave b.Edges as it was, as encoding/json does
+	}
+	edges, err := decodeEdges(aux.Edges)
+	if err != nil {
+		return err
+	}
+	b.Edges = edges
+	return nil
+}
+
+// decodeEdges decodes the JSON value of "edges", keeping at most maxEdges+1
+// elements. raw is one complete JSON value whose syntax json.Unmarshal has
+// already checked, so stopping early skips only well-formed elements.
+func decodeEdges(raw json.RawMessage) ([]BatchEdge, error) {
+	if v := bytes.TrimLeft(raw, " \t\r\n"); len(v) == 0 || v[0] != '[' {
+		// null, or a non-array that encoding/json reports as a type error.
+		var edges []BatchEdge
+		if err := json.Unmarshal(raw, &edges); err != nil {
+			return nil, edgesFieldError(err, "edges")
+		}
+		return edges, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil { // the opening '['
+		return nil, err
+	}
+	edges := []BatchEdge{}
+	for len(edges) <= maxEdges && dec.More() {
+		var e BatchEdge
+		if err := dec.Decode(&e); err != nil {
+			return nil, edgesFieldError(err, fmt.Sprintf("edges.%d", len(edges)))
+		}
+		edges = append(edges, e)
+	}
+	return edges, nil
+}
+
+// edgesFieldError puts prefix back in front of a type error's field path,
+// which decoding the edges on their own drops, so the path matches what
+// encoding/json reports for the whole batch.
+func edgesFieldError(err error, prefix string) error {
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		if typeErr.Field == "" {
+			typeErr.Field = prefix
+		} else {
+			typeErr.Field = prefix + "." + typeErr.Field
+		}
+	}
+	return err
+}
+
+// Validate checks what ADR 0006 states (a known schema_version,
+// UUID-formatted agent_id and run_id, sequence >= 1, window end not before
+// window start) and the limits above, taking the current time as the
+// receive time. Its messages are fixed text and limits, safe to return to
+// the client.
+func (b *Batch) Validate() error { return b.validateAt(time.Now()) }
+
+func (b *Batch) validateAt(now time.Time) error {
 	if b.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("unsupported schema_version %d (want %d)", b.SchemaVersion, SchemaVersion)
 	}
-	if !isUUID(b.AgentID) {
+	if !IsUUID(b.AgentID) {
 		return errors.New("agent_id is not a UUID")
 	}
-	if !isUUID(b.RunID) {
+	if !IsUUID(b.RunID) {
 		return errors.New("run_id is not a UUID")
 	}
 	if b.Sequence < 1 {
@@ -171,11 +261,35 @@ func (b *Batch) Validate() error {
 	if b.WindowEndUTCNS < b.WindowStartUTCNS {
 		return errors.New("window_end_utc_ns before window_start_utc_ns")
 	}
+	// end >= start, so the unsigned difference is exact even where the
+	// signed one would overflow.
+	if uint64(b.WindowEndUTCNS)-uint64(b.WindowStartUTCNS) > uint64(maxWindow) {
+		return errors.New("window longer than 1 hour")
+	}
+	if b.WindowEndUTCNS > now.Add(maxAhead).UnixNano() {
+		return errors.New("window_end_utc_ns more than 10 minutes ahead of the collector's clock")
+	}
+	if len(b.Edges) > maxEdges {
+		return fmt.Errorf("more than %d edges", maxEdges)
+	}
+	for i := range b.Edges {
+		if len(b.Edges[i].Command) > maxCommandBytes {
+			return fmt.Errorf("command longer than %d bytes", maxCommandBytes)
+		}
+	}
+	if len(b.AgentCounters) > maxCounters {
+		return fmt.Errorf("more than %d agent_counters", maxCounters)
+	}
+	for name := range b.AgentCounters {
+		if len(name) > maxCounterKeyBytes {
+			return fmt.Errorf("agent_counters name longer than %d bytes", maxCounterKeyBytes)
+		}
+	}
 	return nil
 }
 
-// isUUID reports whether s is a canonical 8-4-4-4-12 hex UUID (any case).
-func isUUID(s string) bool {
+// IsUUID reports whether s is a canonical 8-4-4-4-12 hex UUID (any case).
+func IsUUID(s string) bool {
 	if len(s) != 36 {
 		return false
 	}
