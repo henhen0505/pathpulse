@@ -6,6 +6,12 @@ All notable changes to PathPulse. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Built with Go 1.27.5, which fixes four vulnerabilities `govulncheck` found
+  reachable in the standard library under Go 1.27.4 (three in `net/http`, one
+  in `encoding/json`, which the collector uses to decode request bodies).
+  v0.9.0-rc1 was built with Go 1.27.4.
+
 ### Release and testing
 - CI runs the fault lab against the agent it builds and fails unless `top`
   shows the expected diagnosis: retransmits on payments during the fault
