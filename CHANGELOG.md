@@ -6,7 +6,17 @@ All notable changes to PathPulse. The format follows
 
 ## [Unreleased]
 
+### Added
+- `pathpulse-collector rotate-token --agent-id ID` replaces an agent's token,
+  and `list-agents` shows the ids. See "Replacing an agent token" in
+  `docs/DEPLOY.md`.
+
 ### Changed
+- The collector rejects a batch with 422 when it has too many edges or
+  counters, an overlong command or counter name, or a window that is longer
+  than an hour or ends more than 10 minutes ahead of the collector's clock.
+  It stops decoding edges past the limit. See "Batch limits" in
+  `docs/DEPLOY.md`.
 - Built with Go 1.27.5, which fixes four vulnerabilities `govulncheck` found
   reachable in the standard library under Go 1.27.4 (three in `net/http`, one
   in `encoding/json`, which the collector uses to decode request bodies).
