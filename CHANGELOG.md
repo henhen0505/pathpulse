@@ -13,6 +13,8 @@ All notable changes to PathPulse. The format follows
   v0.9.0-rc1 was built with Go 1.27.4.
 
 ### Release and testing
+- CI runs the collector's PostgreSQL tests against PostgreSQL 16. They were
+  skipped before, because CI had no database.
 - CI runs the fault lab against the agent it builds and fails unless `top`
   shows the expected diagnosis: retransmits on payments during the fault
   only, inventory clean throughout (`test/fault-lab-check.sh`).

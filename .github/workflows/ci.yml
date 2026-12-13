@@ -15,6 +15,21 @@ defaults:
 jobs:
   go:
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          # The tests refuse port 5432.
+          - 54329:5432
+        # -h, because the image first starts a temporary server that listens
+        # only on the Unix socket.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v6
@@ -32,6 +47,18 @@ jobs:
       # -short skips the slow and timing-sensitive tests, which flake under
       # -race on a loaded runner; the plain run above still runs them.
       - run: go test -race -short ./...
+      # The steps above skip the PostgreSQL tests, which need
+      # PATHPULSE_TEST_DSN. They run on their own to keep database load away
+      # from the timing tests. A skipped test still passes, so any skip here
+      # is a failure.
+      - name: PostgreSQL tests
+        shell: bash
+        env:
+          PATHPULSE_TEST_DSN: postgres://postgres:postgres@127.0.0.1:54329/postgres?sslmode=disable
+        run: |
+          pkgs=$(git grep -l PATHPULSE_TEST_DSN -- '*_test.go' | xargs dirname | sort -u | sed 's|^|./|')
+          go test -race -count=1 -v $pkgs | tee "$RUNNER_TEMP/postgres-tests.txt"
+          ! grep -E '^ *--- SKIP' "$RUNNER_TEMP/postgres-tests.txt"
       - run: make build
 
   govulncheck:
