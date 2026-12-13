@@ -22,7 +22,10 @@ messages back (ADR 0006).
 - **TLS certificate and key** (`--tls-cert`, `--tls-key`): TLS is mandatory.
   Use Let's Encrypt or your organization's CA. The systemd unit expects
   `/etc/pathpulse-collector/tls/cert.pem` and `key.pem` by default; edit
-  `ExecStart` in the unit if your paths differ.
+  `ExecStart` in the unit if your paths differ. The dashboard sends HSTS: for a
+  year, a browser that has loaded it uses only HTTPS for that host name, on
+  every port, and offers no way past a certificate error. Renew the certificate
+  before it expires, and serve nothing over plain HTTP on the same name.
 
 ### Required for a public dashboard
 

@@ -206,3 +206,44 @@ func TestDashboardDefaultWindow(t *testing.T) {
 		t.Errorf("since = %v ago, want ~%v ago (default)", got, DefaultDashboardWindow)
 	}
 }
+
+// Every response carries the security headers, including the mux's own 404
+// and 405.
+func TestDashboardSecurityHeaders(t *testing.T) {
+	want := map[string]string{
+		"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; " +
+			"frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+		"X-Content-Type-Options":    "nosniff",
+		"Referrer-Policy":           "no-referrer",
+		"Strict-Transport-Security": "max-age=31536000",
+	}
+	failing := newDashboardFake()
+	failing.queryErr = context.DeadlineExceeded
+	cases := []struct {
+		name   string
+		store  *dashboardFakeStore
+		method string
+		path   string
+		status int
+	}{
+		{"page", newDashboardFake(), http.MethodGet, "/agents/" + demoAgent, http.StatusOK},
+		{"redirect", newDashboardFake(), http.MethodGet, "/", http.StatusFound},
+		{"other agent", newDashboardFake(), http.MethodGet, "/agents/55555555-5555-4555-8555-555555555555", http.StatusNotFound},
+		{"unknown path", newDashboardFake(), http.MethodGet, "/favicon.ico", http.StatusNotFound},
+		{"bad window", newDashboardFake(), http.MethodGet, "/agents/" + demoAgent + "?window=x", http.StatusBadRequest},
+		{"bad method", newDashboardFake(), http.MethodPost, "/agents/" + demoAgent, http.StatusMethodNotAllowed},
+		{"store failure", failing, http.MethodGet, "/agents/" + demoAgent, http.StatusServiceUnavailable},
+	}
+	for _, tc := range cases {
+		w := httptest.NewRecorder()
+		NewDashboardHandler(tc.store, demoAgent).ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != tc.status {
+			t.Errorf("%s: status = %d, want %d", tc.name, w.Code, tc.status)
+		}
+		for name, v := range want {
+			if got := w.Result().Header.Values(name); len(got) != 1 || got[0] != v {
+				t.Errorf("%s: %s = %q, want %q", tc.name, name, got, v)
+			}
+		}
+	}
+}

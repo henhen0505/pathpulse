@@ -29,6 +29,11 @@ const (
 	dashboardQueryLimit    = 200
 )
 
+// dashboardCSP allows the page's inline <style> and nothing else: no scripts,
+// no external resources, no framing.
+const dashboardCSP = "default-src 'none'; style-src 'unsafe-inline'; " +
+	"frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+
 // DashboardOption configures the dashboard handler.
 type DashboardOption func(*dashboardHandler)
 
@@ -73,7 +78,20 @@ func NewDashboardHandler(st store.Store, demoAgentID string, opts ...DashboardOp
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", h.handleIndex)
 	mux.HandleFunc("GET /agents/{id}", h.handleAgent)
-	return mux
+	return securityHeaders(mux)
+}
+
+// securityHeaders sets the headers before next runs, so redirects and errors
+// carry them too.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hd := w.Header()
+		hd.Set("Content-Security-Policy", dashboardCSP)
+		hd.Set("X-Content-Type-Options", "nosniff")
+		hd.Set("Referrer-Policy", "no-referrer")
+		hd.Set("Strict-Transport-Security", "max-age=31536000")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (h *dashboardHandler) handleIndex(w http.ResponseWriter, r *http.Request) {
