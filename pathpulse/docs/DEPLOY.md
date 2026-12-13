@@ -24,6 +24,16 @@ messages back (ADR 0006).
   `/etc/pathpulse-collector/tls/cert.pem` and `key.pem` by default; edit
   `ExecStart` in the unit if your paths differ.
 
+### Required for a public dashboard
+
+- **`PATHPULSE_DASHBOARD_DSN`** (same environment file): connection string for
+  the read-only role the dashboard queries through, created in "Database"
+  below. It gives the dashboard its own connection pool, with no write access
+  and no access to token hashes. Without it the dashboard uses the collector's
+  own role, and the collector logs a warning at startup; that is fine for local
+  development only. If it is set and the login fails, the collector does not
+  start.
+
 ### Optional flags
 
 - `--listen` (default `127.0.0.1:8443`): listen address.
@@ -34,21 +44,46 @@ messages back (ADR 0006).
 
 ## One-time setup
 
-### 1. Database
-
-Create a PostgreSQL database. Migrations run automatically on collector
-startup (advisory-locked, idempotent). No manual `migrate` step is needed.
-
-After the first successful startup, run the read-only dashboard role
-recipe as a superuser:
+### 1. Install
 
 ```sh
-psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 \
-     -v dash_password="$PATHPULSE_DASHBOARD_DB_PASSWORD" \
-     -v dbname=pathpulse -f deploy/postgres/roles.sql
+make install-collector   # builds, installs binary + systemd unit
 ```
 
-### 2. Agent provisioning
+The installer prints a short checklist; the details are below. Put the TLS
+certificate and key in place before starting the collector.
+
+### 2. Database
+
+Create a PostgreSQL database and set `PATHPULSE_COLLECTOR_DSN` in
+`/etc/pathpulse-collector/env`. Migrations run automatically on collector
+startup (advisory-locked, idempotent). No manual `migrate` step is needed.
+
+The dashboard's read-only role needs the tables to exist, so set it up after
+the first successful startup:
+
+1. Start the collector (`systemctl start pathpulse-collector`) without
+   `PATHPULSE_DASHBOARD_DSN`. This applies the migrations.
+2. Create the role as a superuser. Use a password that needs no escaping in a
+   URL, such as the output of `openssl rand -hex 24`:
+
+   ```sh
+   psql "$ADMIN_DSN" -v ON_ERROR_STOP=1 \
+        -v dash_password="$PATHPULSE_DASHBOARD_DB_PASSWORD" \
+        -v dbname=pathpulse -f deploy/postgres/roles.sql
+   ```
+
+3. Add the role's DSN to `/etc/pathpulse-collector/env`, with the same host and
+   database as `PATHPULSE_COLLECTOR_DSN`:
+
+   ```sh
+   PATHPULSE_DASHBOARD_DSN="postgres://pathpulse_dashboard:<password>@127.0.0.1:5432/pathpulse"
+   ```
+
+4. Restart the collector. The warning about the ingest database role no longer
+   appears in its log.
+
+### 3. Agent provisioning
 
 ```sh
 pathpulse-collector create-agent --label <descriptive-name>
@@ -64,13 +99,6 @@ Configure the agent with the printed token via environment variable
   (visible only to the agent's UID via `/proc/PID/environ`).
 - **Flag:** `--collector-token` (exposed via `/proc/PID/cmdline`, which is
   world-readable on Linux; avoid in production).
-
-### 3. Install
-
-```sh
-make install-collector   # builds, installs binary + systemd unit
-# Then follow the printed post-install checklist.
-```
 
 ## Replacing an agent token
 

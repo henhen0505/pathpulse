@@ -7,7 +7,8 @@
 //	pathpulse-collector list-agents
 //
 // The database DSN comes only from the PATHPULSE_COLLECTOR_DSN environment
-// variable (it holds a password, so it is never a flag).
+// variable (it holds a password, so it is never a flag). serve also reads
+// PATHPULSE_DASHBOARD_DSN, the dashboard's read-only login.
 package main
 
 import (
@@ -32,7 +33,10 @@ import (
 	"pathpulse/internal/store/postgres"
 )
 
-const dsnEnv = "PATHPULSE_COLLECTOR_DSN"
+const (
+	dsnEnv          = "PATHPULSE_COLLECTOR_DSN"
+	dashboardDSNEnv = "PATHPULSE_DASHBOARD_DSN"
+)
 
 // Retention deletes run in bounded chunks (ADR 0006).
 const (
@@ -86,17 +90,24 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  rotate-token  --agent-id ID   (the old token stops working at once)")
 	fmt.Fprintln(os.Stderr, "  list-agents")
 	fmt.Fprintln(os.Stderr, "database DSN: environment variable "+dsnEnv)
+	fmt.Fprintln(os.Stderr, "dashboard's read-only DSN (serve): environment variable "+dashboardDSNEnv)
 }
 
 // buildMux is the single place routes are registered. demoAgentID configures
 // the read-only dashboard (ADR 0006): it is always mounted, but every
 // GET /agents/{id} 404s until demoAgentID is set to an agent that exists (an
-// empty flag value is the "not configured yet" state, not an error).
-func buildMux(st store.Store, log *slog.Logger, demoAgentID string) *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.Handle(collector.IngestPath, collector.NewIngestHandler(st, collector.WithLogger(log)))
-	mux.Handle("/", collector.NewDashboardHandler(st, demoAgentID, collector.WithDashboardLogger(log)))
-	return mux
+// empty flag value is the "not configured yet" state, not an error). The
+// dashboard reads only through dash: its own pool, or ingest itself when
+// PATHPULSE_DASHBOARD_DSN is unset. The caller closes it.
+func buildMux(ctx context.Context, ingest *postgres.Store, log *slog.Logger, demoAgentID string) (mux *http.ServeMux, dash *postgres.Store, err error) {
+	dash, err = openDashboardStore(ctx, ingest, log)
+	if err != nil {
+		return nil, nil, err
+	}
+	mux = http.NewServeMux()
+	mux.Handle(collector.IngestPath, collector.NewIngestHandler(ingest, collector.WithLogger(log)))
+	mux.Handle("/", collector.NewDashboardHandler(dash, demoAgentID, collector.WithDashboardLogger(log)))
+	return mux, dash, nil
 }
 
 func newServer(addr string, h http.Handler) *http.Server {
@@ -118,6 +129,24 @@ func openStore(ctx context.Context) (*postgres.Store, error) {
 		return nil, fmt.Errorf("%s is not set", dsnEnv)
 	}
 	return postgres.Open(ctx, dsn)
+}
+
+// openDashboardStore returns the store the public dashboard reads through: a
+// separate pool on the read-only role (deploy/postgres/roles.sql) when
+// PATHPULSE_DASHBOARD_DSN is set, otherwise the ingest store. A DSN that is
+// set but does not connect is an error, never a fallback to the ingest role.
+func openDashboardStore(ctx context.Context, ingest *postgres.Store, log *slog.Logger) (*postgres.Store, error) {
+	dsn := os.Getenv(dashboardDSNEnv)
+	if dsn == "" {
+		log.Warn("the dashboard is using the ingest database role, which can write; set " +
+			dashboardDSNEnv + " to the read-only role")
+		return ingest, nil
+	}
+	st, err := postgres.Open(ctx, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", dashboardDSNEnv, err)
+	}
+	return st, nil
 }
 
 func cmdServe(args []string) int {
@@ -161,6 +190,13 @@ func cmdServe(args []string) int {
 		log.Error("migration failed", "err", err)
 		return 1
 	}
+	mux, dash, err := buildMux(startCtx, st, log, *demoAgentID)
+	if err != nil {
+		cancelStart()
+		log.Error("dashboard database connect failed", "err", err)
+		return 1
+	}
+	defer dash.Close() // may be st itself; closing a pool twice is safe
 	cancelStart()
 
 	var wg sync.WaitGroup
@@ -171,7 +207,7 @@ func cmdServe(args []string) int {
 		retentionLoop(retCtx, st, *retention, *interval, log)
 	}()
 
-	srv := newServer(*listen, buildMux(st, log, *demoAgentID))
+	srv := newServer(*listen, mux)
 	errCh := make(chan error, 1)
 	go func() {
 		log.Info("collector listening", "addr", *listen)

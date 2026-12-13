@@ -6,7 +6,9 @@ Documentation=https://github.com/henhen0505/pathpulse
 [Service]
 Type=exec
 # /etc/pathpulse-collector/env (root:pathpulse-collector, mode 0640, never
-# committed) holds PATHPULSE_COLLECTOR_DSN and, optionally, extra serve flags:
+# committed) holds PATHPULSE_COLLECTOR_DSN, PATHPULSE_DASHBOARD_DSN (the
+# dashboard's read-only role, see docs/DEPLOY.md) and, optionally, extra serve
+# flags:
 #   PATHPULSE_COLLECTOR_ARGS=--listen 0.0.0.0:8443 --demo-agent-id UUID
 EnvironmentFile=/etc/pathpulse-collector/env
 ExecStart=/usr/local/bin/pathpulse-collector serve \
