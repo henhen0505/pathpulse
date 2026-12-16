@@ -560,6 +560,15 @@ Where the shipped code differs from the text above:
   the database; there is no `--migrate` flag.
 - The dashboard has no agent list. With one public agent, `GET /` redirects
   to that agent's page and every other agent id returns 404.
+- Token rotation is in V1 after all: `pathpulse-collector rotate-token
+  --agent-id ID` replaces an agent's token, and `list-agents` lists agents.
+  Revoking a token means rotating it and discarding the new one. mTLS and
+  enrollment remain V2 candidates.
+- The dashboard uses the read-only role only when `PATHPULSE_DASHBOARD_DSN`
+  is set. Without it, the dashboard uses the ingest role and the collector
+  logs a warning at startup.
+- `Validate` also enforces per-batch limits on rows, process names, counters
+  and the window (DEPLOY.md, "Batch limits").
 
 ## Consequences
 
